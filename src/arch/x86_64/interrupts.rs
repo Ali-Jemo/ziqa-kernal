@@ -139,7 +139,45 @@ extern "x86-interrupt" fn divide_by_zero_handler(frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
     if is_user_frame(&frame) {
-        println!("INVALID OPCODE in userspace at rip={:#x}", frame.instruction_pointer.as_u64());
+        let rip = frame.instruction_pointer.as_u64();
+        // Read the faulting instruction from the PROCESS's own page tables
+        // (the handler runs with kernel CR3, so a bare user-VA deref is wrong).
+        let mut insn = [0u8; 2];
+        let mut read_ok = false;
+        let mut via = "none";
+        if let Some(pid) = crate::process::scheduler::SCHEDULER.current_pid() {
+            crate::process::scheduler::with_process_mut(pid, |proc| {
+                let pt_frame = proc.page_table_frame;
+                use x86_64::registers::control::{Cr3, Cr3Flags};
+                let old = Cr3::read();
+                let target = match pt_frame {
+                    Some(f) => { via = "proc-pt"; f }
+                    None => { via = "kernel-pt(shared)"; old.0 }
+                };
+                if via != "kernel-pt(shared)" {
+                    unsafe { Cr3::write(target, Cr3Flags::empty()); }
+                }
+                unsafe {
+                    let ptr = rip as *const u8;
+                    insn[0] = *ptr;
+                    insn[1] = *ptr.add(1);
+                }
+                read_ok = true;
+                if via != "kernel-pt(shared)" {
+                    unsafe { Cr3::write(old.0, old.1); }
+                }
+            });
+        }
+        let cr2 = x86_64::registers::control::Cr2::read().as_u64();
+        println!(
+            "INVALID OPCODE in userspace @ rip={:#x} cs={:#x} rsp={:#x} rflags={:#x} ss={:#x} cr2={:#x}",
+            rip, frame.code_segment, frame.stack_pointer.as_u64(), frame.cpu_flags, frame.stack_segment, cr2
+        );
+        println!(
+            "  insn[0..2]={:02x} {:02x} read_ok={} via={} cs_is_user={}",
+            insn[0], insn[1], read_ok, via, (frame.code_segment & 0x3) == 0x3
+        );
+        println!("  full frame: {:#?}", frame);
         terminate_current_user_process(-4);
     }
     println!("EXCEPTION: INVALID OPCODE\n{:#?}", frame);

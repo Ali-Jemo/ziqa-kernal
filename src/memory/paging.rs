@@ -387,16 +387,20 @@ pub fn clone_user_table_tree(
 
     let is_l4 = level == 4;
     for i in 0..512 {
-        // Kernel entries: copy by pointer (share lower-level tables)
-        if is_l4 && i >= 256 {
-            new[i] = src[i].clone();
-            continue;
-        }
         if !src[i].flags().contains(PageTableFlags::PRESENT) {
             continue;
         }
-
-        // Skip non-user entries to avoid cloning kernel identity-mapped pages
+        // At L4, every kernel-only (non-user-accessible) entry must be shared
+        // with the child by reference — not just the upper half. The kernel is
+        // linked at 0x100000 (lower-half L4[0]), so skipping it leaves the child
+        // CR3 with no kernel code/stack/IDT mappings. Any interrupt or fault in
+        // the child then triple-faults (handler unmapped) → silent reboot loop.
+        // User-accessible L4 entries are the process's own space and are cloned
+        // recursively below.
+        if is_l4 && !src[i].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+            new[i] = src[i].clone();
+            continue;
+        }
         if !src[i].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
             continue;
         }
@@ -646,17 +650,32 @@ pub fn map_elf_region(
 ) -> Result<(), &'static str> {
     let start_addr = start.as_u64();
     let page_count = (size + 4095) / 4096;
-
+    // One-shot diagnostic: proves root is dedicated (not kernel shared) + PID.
+    static LOGGED: spin::Once<()> = spin::Once::new();
+    LOGGED.call_once(|| {
+        let raw = crate::arch::x86_64::per_cpu::current_cpu()
+            .current_process_raw
+            .load(core::sync::atomic::Ordering::Acquire);
+        let pid = if raw != 0 {
+            unsafe { (*(raw as *const crate::process::Process)).pid.0 }
+        } else { 0u64 };
+        crate::println!(
+            "[ELF_MAP] PID={} root_frame={:?} vaddr={:#x}..{:#x} size={:#x}",
+            pid,
+            root_frame.map(|f| f.start_address().as_u64()),
+            start_addr,
+            start_addr + size as u64,
+            size
+        );
+    });
     for page_index in 0..page_count {
         let page_addr = VirtAddr::new(start_addr + (page_index as u64 * 4096));
         let page_file_offset = page_index as u64 * 4096;
-
         let frame = {
             let mut fa_guard = FRAME_ALLOCATOR.lock();
             let fa = fa_guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
             fa.allocate_frame().ok_or("OOM mapping ELF region")?
         };
-
         let init_data = if page_file_offset < file_size {
             let binary_offset = (file_offset + page_file_offset) as usize;
             if binary_offset < binary.len() {
@@ -670,7 +689,6 @@ pub fn map_elf_region(
         } else {
             None
         };
-
         fill_frame(frame, init_data);
         map_allocated_frame(
             root_frame,
@@ -679,10 +697,8 @@ pub fn map_elf_region(
             page_flags,
         )?;
     }
-
     Ok(())
 }
-
 pub fn demand_page_for_root(
     root_frame: Option<PhysFrame>,
     fault_addr: VirtAddr,
@@ -842,10 +858,16 @@ pub fn handle_brk(
     Ok(())
 }
 
-/// Create a new page table for a process by copying kernel space L4 entries.
-/// 
-/// Currently returns None to use shared kernel page table (KERNEL_CR3).
-/// This avoids kernel mapping conflicts since kernel is in low half.
+/// Create a new page table for a process by copying the kernel's L4.
+///
+/// Clones user-accessible L4 entries 0–255 into a fresh, isolated table and
+/// shares the kernel's high-half (256–511) by pointer. Returns `None` only if
+/// the frame allocator is exhausted — callers must NOT fall back to the kernel
+/// CR3, since sharing it collides with kernel low-memory mappings (e.g. a
+/// userspace ELF loaded at 0xfff000 would overlay kernel frames → #UD).
 pub fn create_process_page_table() -> Option<PhysFrame> {
-    None
+    let mut fa_guard = FRAME_ALLOCATOR.lock();
+    let fa = fa_guard.as_mut()?;
+    let (kernel_l4, _) = Cr3::read();
+    clone_user_table_tree(kernel_l4, 4, fa)
 }

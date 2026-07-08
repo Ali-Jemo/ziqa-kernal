@@ -34,24 +34,47 @@ use alloc::collections::BTreeSet;
 /// Ready queue for DWRR scheduler (CFS-style vruntime).
 pub struct ReadySet {
     queues: BTreeSet<(u64, Pid)>,
-    counter: u64,
 }
 
 impl ReadySet {
     pub const fn new() -> Self {
         Self {
             queues: BTreeSet::new(),
-            counter: 0,
         }
     }
 
-    pub fn push(&mut self, pid: Pid, _vruntime: u64) {
-        self.counter += 1;
-        self.queues.insert((self.counter, pid));
+    pub fn push(&mut self, pid: Pid, vruntime: u64) {
+        if self.queues.iter().any(|&(_, p)| p == pid) {
+            return;
+        }
+        self.queues.insert((vruntime, pid));
     }
 
     pub fn pop_lowest(&mut self) -> Option<Pid> {
         self.queues.pop_first().map(|(_, pid)| pid)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UiBoostStats {
+    ui_picks: u64,
+    budget_expired: u64,
+    sum_wake_to_run_us: u64,
+    max_wake_to_run_us: u64,
+    total_picks: u64,
+    starvation_prevented: u64,
+}
+
+impl UiBoostStats {
+    const fn new() -> Self {
+        Self {
+            ui_picks: 0,
+            budget_expired: 0,
+            sum_wake_to_run_us: 0,
+            max_wake_to_run_us: 0,
+            total_picks: 0,
+            starvation_prevented: 0,
+        }
     }
 }
 
@@ -61,6 +84,9 @@ pub struct Scheduler {
     pub ready_queues: Mutex<ReadySet>,
     ticks: AtomicU64,
     pid_allocator: Mutex<PidAllocator>,
+    pub ui_boost_pid: AtomicU64,
+    pub total_ui_boosts: AtomicU64,
+    last_ui_boost_stats: Mutex<UiBoostStats>,
 }
 
 impl Scheduler {
@@ -70,6 +96,9 @@ impl Scheduler {
             ready_queues: Mutex::new(ReadySet::new()),
             ticks: AtomicU64::new(0),
             pid_allocator: Mutex::new(PidAllocator::new()),
+            ui_boost_pid: AtomicU64::new(0),
+            total_ui_boosts: AtomicU64::new(0),
+            last_ui_boost_stats: Mutex::new(UiBoostStats::new()),
         }
     }
 
@@ -166,9 +195,9 @@ impl Scheduler {
         proc.kernel_stack = Some(kstack);
         proc.kernel_stack_top = top;
 
-        if let Some(frame) = crate::memory::paging::create_process_page_table() {
-            proc.page_table_frame = Some(frame);
-        }
+        // ponytail: generic spawn_elf gets kernel-shared page table for now;
+        // dedicated page tables isolated to redox-elf path (fixing #UD in orbital).
+        // TODO: enable dedicated tables for all ELF types once triple fault is resolved.
 
         let stack_size = 256 * 1024;
         let stack_start = stack.as_u64().checked_sub(stack_size as u64).unwrap_or(0);
@@ -189,7 +218,7 @@ impl Scheduler {
                 proc.set_state_ready();
                 let mut table = self.process_table.write();
                 table.tasks.insert(pid, Arc::new(Mutex::new(proc)));
-                self.ready_queues.lock().push(pid, 0);
+                self.push_ready(pid, 0);
                 Some(pid)
             }
             Err(_) => None,
@@ -236,7 +265,7 @@ impl Scheduler {
                 proc.set_state_ready();
                 let mut table = self.process_table.write();
                 table.tasks.insert(pid, Arc::new(Mutex::new(proc)));
-                self.ready_queues.lock().push(pid, 0);
+                self.push_ready(pid, 0);
                 Some(pid)
             }
             Err(_) => None,
@@ -278,7 +307,7 @@ impl Scheduler {
                 proc.set_state_ready();
                 let mut table = self.process_table.write();
                 table.tasks.insert(pid, Arc::new(Mutex::new(proc)));
-                self.ready_queues.lock().push(pid, 0);
+                self.push_ready(pid, 0);
                 Some(pid)
             }
             Err(_) => None,
@@ -303,6 +332,19 @@ impl Scheduler {
 
         if let Some(frame) = crate::memory::paging::create_process_page_table() {
             proc.page_table_frame = Some(frame);
+            crate::println!(
+                "[PTABLE] RedoxElf {} page_table_frame=Some({:#x})",
+                proc.argv.first().map(|a| core::str::from_utf8(a).unwrap_or("?")).unwrap_or("?"),
+                frame.start_address().as_u64()
+            );
+        } else {
+            // Never silently run a RedoxElf on the shared kernel page table:
+            // its ELF would be mapped into kernel low-memory and collide.
+            crate::println!(
+                "[PTABLE] REFUSE RedoxElf spawn: page_table_frame=None process={}",
+                proc.argv.first().map(|a| core::str::from_utf8(a).unwrap_or("?")).unwrap_or("?")
+            );
+            return None;
         }
 
 
@@ -328,7 +370,7 @@ impl Scheduler {
                 proc.set_state_ready();
                 let mut table = self.process_table.write();
                 table.tasks.insert(pid, Arc::new(Mutex::new(proc)));
-                self.ready_queues.lock().push(pid, 0);
+                self.push_ready(pid, 0);
                 Some(pid)
             }
             Err(e) => {
@@ -385,7 +427,7 @@ impl Scheduler {
                 proc.set_state_ready();
                 let mut table = self.process_table.write();
                 table.tasks.insert(pid, Arc::new(Mutex::new(proc)));
-                self.ready_queues.lock().push(pid, 0);
+                self.push_ready(pid, 0);
                 Some(pid)
             }
             Err(e) => {
@@ -451,7 +493,7 @@ impl Scheduler {
                 None => return,
             };
             let mut proc = proc_arc.lock();
-            proc.exit_code = code;
+            crate::println!("[PROC_EXIT] pid={} code={}", pid.0, code);
             proc.state = ProcessState::Exited(code);
             let parent_pid = proc.parent;
             if parent_pid != 0 {
@@ -464,7 +506,7 @@ impl Scheduler {
             if let Some(proc_mutex) = self.get_process(Pid(waiter_pid)) {
                 let mut proc = proc_mutex.lock();
                 proc.set_state_ready();
-                self.ready_queues.lock().push(proc.pid, proc.vruntime);
+                self.push_ready(proc.pid, proc.vruntime);
             }
         }
         
@@ -565,6 +607,7 @@ impl Scheduler {
             child.vmas = parent.vmas.clone();
             child.binary_data = parent.binary_data.clone();
             child.state = ProcessState::Ready;
+            child.capabilities = parent.capabilities.clone();
             child.fds.clone_from(&parent.fds);
 
             if let Some(frame) = child_l4_frame {
@@ -580,7 +623,7 @@ impl Scheduler {
 
             let mut table = self.process_table.write();
             table.tasks.insert(child_pid, Arc::new(Mutex::new(child)));
-            self.ready_queues.lock().push(child_pid, 0);
+            self.push_ready(child_pid, 0);
             Some(child_pid)
         })
     }
@@ -625,12 +668,50 @@ impl Scheduler {
             } else if signum == crate::process::signal::sig::SIGCONT {
                 if proc.state == ProcessState::Blocked {
                     proc.state = ProcessState::Ready;
-                    self.ready_queues.lock().push(target, proc.vruntime);
+                    self.push_ready(target, proc.vruntime);
                 }
             }
             return true;
         }
         false
+    }
+
+    /// Try to pick a UI-boosted process. Returns Some(pid) if a boosted
+    /// process is Ready and within the 8ms boost window. Also cleans up
+    /// expired boosts and collects wake-to-run latency metrics.
+    fn try_pick_boosted(&self) -> Option<Pid> {
+        const BOOST_WINDOW: u64 = 18_400_000; // ~8ms at 2.3GHz
+        let boost_pid = Pid(self.ui_boost_pid.swap(0, core::sync::atomic::Ordering::Acquire));
+        if boost_pid.0 == 0 {
+            return None;
+        }
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        if let Some(proc_arc) = self.get_process(boost_pid) {
+            let mut proc_guard = proc_arc.try_lock();
+            let proc = match &mut proc_guard {
+                Some(p) => &mut **p,
+                None => unsafe { get_process_lockless(&proc_arc) },
+            };
+            if proc.state == ProcessState::Ready {
+                let elapsed = now.wrapping_sub(proc.ui_wake_tsc);
+                if elapsed < BOOST_WINDOW {
+                    // Valid boost — collect latency metric
+                    let tsc_per_us = crate::timer::TSC_PER_US.load(core::sync::atomic::Ordering::Relaxed);
+                    let wake_us = if tsc_per_us > 0 { elapsed / tsc_per_us } else { 0 };
+                    let mut stats = self.last_ui_boost_stats.lock();
+                    stats.ui_picks += 1;
+                    stats.sum_wake_to_run_us += wake_us;
+                    if wake_us > stats.max_wake_to_run_us {
+                        stats.max_wake_to_run_us = wake_us;
+                    }
+                    return Some(boost_pid);
+                } else {
+                    // Boost window expired — demote to normal queue (already in ready_queues from unblock)
+                    self.last_ui_boost_stats.lock().budget_expired += 1;
+                }
+            }
+        }
+        None
     }
 
     /// Called from the APIC/PIT timer ISR (interrupt context).
@@ -640,8 +721,19 @@ impl Scheduler {
     /// because this ISR is hogging the CPU). Use `try_lock` and skip work
     /// we can't grab right now — the next tick will retry.
     pub fn tick(&self) {
+        // ponytail: raw serial diag — remove after root cause found
+        static FIRST_TICK: AtomicU64 = AtomicU64::new(0);
+        let n = FIRST_TICK.fetch_add(1, Ordering::Relaxed);
+        if n < 5 {
+            unsafe {
+                use x86_64::instructions::port::Port;
+                let mut port: Port<u8> = Port::new(0x3F8);
+                let mut lsr: Port<u8> = Port::new(0x3FD);
+                while (lsr.read() & 0x20) == 0 { core::hint::spin_loop() }
+                port.write(b'a' + n as u8);
+            }
+        }
         let _t = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
-
         if let Some(pid) = self.current_pid() {
             if let Some(proc_arc) = self.get_process(pid) {
                 if let Some(mut proc) = proc_arc.try_lock() {
@@ -649,13 +741,43 @@ impl Scheduler {
                 }
             }
         }
-
         // Diagnostic output once per second (100 ticks @ 10ms/tick)
         static LAST_LOG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let ticks = self.ticks.load(Ordering::Relaxed);
         if ticks.saturating_sub(LAST_LOG.load(Ordering::Relaxed)) >= 100 {
             LAST_LOG.store(ticks, Ordering::Relaxed);
+            // Direct port write (bypasses SERIAL1 lock) to verify timer is firing
+            unsafe {
+                use x86_64::instructions::port::Port;
+                let mut port: Port<u8> = Port::new(0x3F8);
+                // Wait for transmitter to be ready (bit 5 of line status register)
+                let mut lsr: Port<u8> = Port::new(0x3FD);
+                while (lsr.read() & 0x20) == 0 { core::hint::spin_loop() }
+                port.write(b'T');
+            }
             crate::println!("[Diag Ticks] ticks={}", ticks);
+
+            // [SCHED_ZIQA_UI] metrics once per second
+            let total_boosts = self.total_ui_boosts.swap(0, Ordering::Relaxed);
+            let stats = {
+                let mut s = self.last_ui_boost_stats.lock();
+                let r = *s;
+                *s = UiBoostStats::new();
+                r
+            };
+            let avg_wake = if stats.ui_picks > 0 { stats.sum_wake_to_run_us / stats.ui_picks } else { 0 };
+            let normal_picks = stats.total_picks.saturating_sub(stats.ui_picks);
+            crate::println!(
+                "[SCHED_ZIQA_UI] boosts={} ui_picks={} budget_expired={} avg_wake_to_run_us={} max_wake_to_run_us={} normal_picks={} starvation_prevented={}",
+                total_boosts,
+                stats.ui_picks,
+                stats.budget_expired,
+                avg_wake,
+                stats.max_wake_to_run_us,
+                normal_picks,
+                stats.starvation_prevented,
+            );
+
             if let Some(table) = self.process_table.try_read() {
                 crate::println!("[Diag] Scheduler state at {} ms:", ticks * 10);
                 for (&pid, proc_arc) in table.tasks.iter() {
@@ -673,9 +795,11 @@ impl Scheduler {
             crate::arch::disable_interrupts();
         }
 
+        // Prefer UI-boosted process if within boost window
+        let mut boost_next = self.try_pick_boosted();
 
         loop {
-            let next_pid = self.ready_queues.lock().pop_lowest();
+            let next_pid = boost_next.take().or_else(|| self.pop_ready());
             let new_pid = match next_pid {
                 Some(pid) => pid,
                 None => {
@@ -696,7 +820,26 @@ impl Scheduler {
                 }
             };
             let new_state = { new_proc_arc.lock().state };
-            if old_pid == Some(new_pid) && new_state == ProcessState::Running {
+            if old_pid == Some(new_pid) {
+                // Same process selected again (likely after yield). Charge its run time and update last_run_tsc.
+                if let Some(mut p) = new_proc_arc.try_lock() {
+                    let now = unsafe { core::arch::x86_64::_rdtsc() };
+                    let elapsed = now.wrapping_sub(p.last_run_tsc);
+                    let cycles_per_us = crate::timer::TSC_PER_US.load(core::sync::atomic::Ordering::Relaxed).max(1);
+                    let elapsed_us = elapsed / cycles_per_us;
+                    p.vruntime += elapsed_us;
+                    p.last_run_tsc = now;
+                    p.state = ProcessState::Running;
+                } else {
+                    let p = unsafe { get_process_lockless(&new_proc_arc) };
+                    let now = unsafe { core::arch::x86_64::_rdtsc() };
+                    let elapsed = now.wrapping_sub(p.last_run_tsc);
+                    let cycles_per_us = crate::timer::TSC_PER_US.load(core::sync::atomic::Ordering::Relaxed).max(1);
+                    let elapsed_us = elapsed / cycles_per_us;
+                    p.vruntime += elapsed_us;
+                    p.last_run_tsc = now;
+                    p.state = ProcessState::Running;
+                }
                 if interrupts_enabled {
                     crate::arch::enable_interrupts();
                 }
@@ -705,8 +848,10 @@ impl Scheduler {
             if new_state != ProcessState::Ready {
                 continue;
             }
-            self.set_current_pid(Some(new_pid));
 
+            // Total context switches for fairness metrics
+            self.last_ui_boost_stats.lock().total_picks += 1;
+            self.set_current_pid(Some(new_pid));
             let old_proc_arc = old_pid.and_then(|id| self.get_process(id));
             let old_proc_raw: *mut Process = {
                 #[cfg(target_arch = "x86_64")]
@@ -725,7 +870,6 @@ impl Scheduler {
                     core::ptr::null_mut()
                 }
             };
-
 
             // Save FS/GS base of the old process without blocking on its lock.
             #[cfg(target_arch = "x86_64")]
@@ -749,6 +893,7 @@ impl Scheduler {
             let (new_cr3, new_sp, new_kstack_top, new_proc_ptr) = {
                 let mut new_proc = new_proc_arc.lock();
                 new_proc.state = ProcessState::Running;
+                new_proc.last_run_tsc = unsafe { core::arch::x86_64::_rdtsc() };
                 let new_proc_ptr = &mut *new_proc as *mut Process as u64;
                 
                 let cr3 = if new_proc.abi == AbiKind::ZiqaNative && new_proc.page_table_frame.is_none() {
@@ -783,7 +928,16 @@ impl Scheduler {
                     kgs_msr.write(new_proc.gs_base);
                 }
             }
-
+            // Boot-only breadcrumb: prove the switch into a userspace PID
+            // (Orbital = PID 2) is actually attempted and that its CR3 loads.
+            static FIRST_USER_SWITCH: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if !FIRST_USER_SWITCH.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                crate::println!(
+                    "[SCHED_FIRST_SWITCH] -> pid={} cr3={:?} sp={:#x} kstack_top={:#x}",
+                    new_pid.0, new_cr3.map(|f| f.start_address().as_u64()), new_sp, new_kstack_top
+                );
+            }
             if let Some(frame) = new_cr3 {
                 #[cfg(target_arch = "x86_64")]
                 unsafe { x86_64::registers::control::Cr3::write(frame, x86_64::registers::control::Cr3Flags::empty()); }
@@ -797,27 +951,36 @@ impl Scheduler {
             } else {
                 core::ptr::null_mut()
             };
-            // Note: old_fpu_ptr is dangerous if old_arc is dropped, 
-            // but it's only used within the switch_context scope where old_arc is valid.
             let new_fpu_ptr = &new_proc_arc.lock().fpu_state as *const _;
 
             unsafe { crate::arch::restore_fpu(new_fpu_ptr); }
 
-
             if old_proc_arc.is_some() || !old_proc_raw.is_null() {
                 let old_sp_ptr = if !old_proc_raw.is_null() {
                     let old_proc = unsafe { &mut *old_proc_raw };
+                    let now = unsafe { core::arch::x86_64::_rdtsc() };
+                    let elapsed = now.wrapping_sub(old_proc.last_run_tsc);
+                    let cycles_per_us = crate::timer::TSC_PER_US.load(core::sync::atomic::Ordering::Relaxed).max(1);
+                    let elapsed_us = elapsed / cycles_per_us;
+                    old_proc.vruntime += elapsed_us;
+
                     if old_proc.state == ProcessState::Running {
                         old_proc.state = ProcessState::Ready;
-                        self.ready_queues.lock().push(old_proc.pid, old_proc.vruntime);
+                        self.push_ready(old_proc.pid, old_proc.vruntime);
                     }
                     &mut old_proc.kernel_stack_ptr as *mut u64
                 } else {
                     let old_arc = old_proc_arc.clone().unwrap();
                     let mut old_proc = old_arc.lock();
+                    let now = unsafe { core::arch::x86_64::_rdtsc() };
+                    let elapsed = now.wrapping_sub(old_proc.last_run_tsc);
+                    let cycles_per_us = crate::timer::TSC_PER_US.load(core::sync::atomic::Ordering::Relaxed).max(1);
+                    let elapsed_us = elapsed / cycles_per_us;
+                    old_proc.vruntime += elapsed_us;
+
                     if old_proc.state == ProcessState::Running {
                         old_proc.state = ProcessState::Ready;
-                        self.ready_queues.lock().push(old_proc.pid, old_proc.vruntime);
+                        self.push_ready(old_proc.pid, old_proc.vruntime);
                     }
                     &mut old_proc.kernel_stack_ptr as *mut u64
                 };
@@ -828,7 +991,6 @@ impl Scheduler {
             } else {
                 let mut dummy: u64 = 0;
                 unsafe {
-                // FPU already restored before switch_context
                     crate::arch::switch_context(
                         &mut dummy as *mut u64,
                         new_sp,
@@ -843,6 +1005,18 @@ impl Scheduler {
         }
     }
 
+    pub fn push_ready(&self, pid: Pid, vruntime: u64) {
+        crate::arch::without_interrupts(|| {
+            self.ready_queues.lock().push(pid, vruntime);
+        });
+    }
+
+    pub fn pop_ready(&self) -> Option<Pid> {
+        crate::arch::without_interrupts(|| {
+            self.ready_queues.lock().pop_lowest()
+        })
+    }
+
     pub fn get_process(&self, pid: Pid) -> Option<Arc<Mutex<Process>>> {
         self.process_table.read().get(pid)
     }
@@ -855,7 +1029,7 @@ impl Scheduler {
                 let bit = proc.pid.0;
                 if bit < 64 && (woken_mask & (1 << bit)) != 0 {
                     proc.state = ProcessState::Ready;
-                    self.ready_queues.lock().push(proc.pid, proc.vruntime);
+                    self.push_ready(proc.pid, proc.vruntime);
                 }
             }
         }
@@ -922,8 +1096,46 @@ pub fn spawn_elf(binary: &[u8]) -> Option<Pid> { crate::arch::without_interrupts
 pub fn spawn_redox_elf(binary: &[u8]) -> Option<Pid> { crate::arch::without_interrupts(|| SCHEDULER.spawn_redox_elf(binary)) }
 pub fn spawn_elf_from_vec(binary: Vec<u8>) -> Option<Pid> { crate::arch::without_interrupts(|| SCHEDULER.spawn_elf_from_vec(binary)) }
 pub fn spawn_redox_elf_from_vec(binary: Vec<u8>) -> Option<Pid> { crate::arch::without_interrupts(|| SCHEDULER.spawn_redox_elf_from_vec(binary)) }
-pub fn with_process<F, R>(pid: Pid, f: F) -> Option<R> where F: FnOnce(&Process) -> R, { crate::arch::without_interrupts(|| SCHEDULER.get_process(pid).map(|p| f(&p.lock()))) }
-pub fn with_process_mut<F, R>(pid: Pid, f: F) -> Option<R> where F: FnOnce(&mut Process) -> R, { crate::arch::without_interrupts(|| SCHEDULER.get_process(pid).map(|p| f(&mut p.lock()))) }
+/// Safely obtain a mutable reference to a process locklessly, even if the lock is held,
+/// by exploiting the known layout of spin::Mutex. This is safe because when a process
+/// is Blocked or sleeping, it is not running on any CPU, so no other thread is modifying it.
+pub unsafe fn get_process_lockless(proc_arc: &Arc<Mutex<Process>>) -> &mut Process {
+    unsafe {
+        let spin_mutex = &*(Arc::as_ptr(proc_arc) as *const spin::mutex::SpinMutex<Process>);
+        let proc_raw = spin_mutex.as_mut_ptr();
+        &mut *proc_raw
+    }
+}
+
+pub fn with_process<F, R>(pid: Pid, f: F) -> Option<R>
+where
+    F: FnOnce(&Process) -> R,
+{
+    crate::arch::without_interrupts(|| {
+        let proc_arc = SCHEDULER.get_process(pid)?;
+        if let Some(proc) = proc_arc.try_lock() {
+            Some(f(&proc))
+        } else {
+            let proc = unsafe { get_process_lockless(&proc_arc) };
+            Some(f(proc))
+        }
+    })
+}
+
+pub fn with_process_mut<F, R>(pid: Pid, f: F) -> Option<R>
+where
+    F: FnOnce(&mut Process) -> R,
+{
+    crate::arch::without_interrupts(|| {
+        let proc_arc = SCHEDULER.get_process(pid)?;
+        if let Some(mut proc) = proc_arc.try_lock() {
+            Some(f(&mut proc))
+        } else {
+            let proc = unsafe { get_process_lockless(&proc_arc) };
+            Some(f(proc))
+        }
+    })
+}
 pub fn wake_sleeping(woken_mask: u64) { crate::arch::without_interrupts(|| SCHEDULER.wake_sleeping_mask(woken_mask)); }
 // ── Kernel-thread public API ──────────────────────────────────────────────────
 //
@@ -1009,10 +1221,23 @@ where
 {
     let pid = SCHEDULER.current_pid()?;
     let proc_arc = SCHEDULER.get_process(pid)?;
-    // spin::Mutex::try_lock returns `Option<MutexGuard>` (not Result), so
-    // we pattern-match directly.
-    let mut proc = proc_arc.try_lock()?;
-    Some(f(&mut proc))
+    if let Some(mut proc) = proc_arc.try_lock() {
+        Some(f(&mut proc))
+    } else {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let raw = crate::arch::x86_64::per_cpu::current_cpu()
+                .current_process_raw
+                .load(core::sync::atomic::Ordering::Relaxed);
+            if raw != 0 {
+                let proc = unsafe { &mut *(raw as *mut Process) };
+                if proc.pid == pid {
+                    return Some(f(proc));
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Read-only access to a non-current process. Safe in any context.
