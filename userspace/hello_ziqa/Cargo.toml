@@ -1,0 +1,13 @@
+[package]
+name = "hello-ziqa"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "First Ziqa-native userspace program — proves the ELF loader + syscall dispatch work"
+
+[dependencies]
+ziqa-crt0 = { path = "../../libs/ziqa_crt0" }
+ziqa-sys = { path = "../../libs/ziqa_sys" }
+
+# Build for the Ziqa userspace target.
+# cargo build -p hello-ziqa --target ../../userspace/ziqa-unknown-x86_64.json

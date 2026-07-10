@@ -1,0 +1,14 @@
+[package]
+name = "ziqa-sys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+license = "MIT OR Apache-2.0"
+description = "ZiqaKernel userspace syscall ABI wrappers"
+
+[lib]
+name = "ziqa_sys"
+path = "src/lib.rs"
+
+[features]
+default = []

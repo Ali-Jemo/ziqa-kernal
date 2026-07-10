@@ -1,0 +1,25 @@
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master" && $CI_PROJECT_NAMESPACE == "redox-os"'
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master"'
+
+build:linux:
+  image: "rust:latest"
+  before_script:
+  - apt-get update && apt-get -y install cmake
+  - rustup toolchain add stable
+  script:
+  - cargo +stable build
+
+build:redox:
+  image: "redoxos/redoxer"
+  script:
+  - redoxer build
+
+build:no_std:
+  image: "rust:latest"
+  before_script:
+  - rustup toolchain add stable --target thumbv6m-none-eabi
+  script:
+  - cargo +stable build --no-default-features --features=no-std --target thumbv6m-none-eabi

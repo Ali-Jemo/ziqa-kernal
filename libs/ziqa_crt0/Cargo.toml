@@ -1,0 +1,19 @@
+[package]
+name = "ziqa-crt0"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "Ziqa-native userspace CRT0 — _start entry, stack init, main calling convention"
+
+[lib]
+name = "ziqa_crt0"
+path = "src/lib.rs"
+
+# Userspace binaries are no_std with direct syscalls.
+# No libc, no relibc — just the kernel ABI.
+[features]
+default = []
+
+# Target: ziqa-unknown-x86_64 (custom target for Ziqa userspace ELFs)
+# Build with:
+#   cargo build -p ziqa-crt0 --target userspace/ziqa-unknown-x86_64.json
