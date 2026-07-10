@@ -1,0 +1,11 @@
+[package]
+name = "you-shell-host"
+version = "0.1.0"
+edition = "2021"
+description = "Host preview runner for YOU Shell — opens a desktop window and renders the Ziqa UI without booting the kernel."
+
+[dependencies]
+you-shell-core = { path = "../you-shell-core" }
+sdl2 = { version = "0.38", default-features = false }
+# Reuse the kernel's bitmap font asset so host text matches the kernel exactly.
+orbclient = { path = "../../third_party/orbclient", default-features = false, features = ["unifont"] }

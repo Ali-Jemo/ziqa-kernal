@@ -1,0 +1,7 @@
+[package]
+name = "you-shell-core"
+version = "0.1.0"
+edition = "2021"
+description = "YOU Shell pure UI core — no kernel, no syscalls. Draws into an XRGB8888 framebuffer."
+
+[dependencies]
