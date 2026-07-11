@@ -1,3 +1,4 @@
 [workspace]
 resolver = "2"
 members = ["you-shell-core", "you-shell-host"]
+default-members = ["you-shell-core"]

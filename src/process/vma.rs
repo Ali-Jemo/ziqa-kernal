@@ -1,6 +1,6 @@
+use crate::memory::MemoryRegion;
 use crate::memory::MemoryRegionFlags;
 use x86_64::VirtAddr;
-use crate::memory::MemoryRegion;
 
 #[derive(Debug, Clone)]
 pub struct Vma {
@@ -62,7 +62,7 @@ pub fn is_range_free(vmas: &[Vma], start: VirtAddr, size: usize) -> bool {
 /// Helper to find a free range of virtual addresses for mmap.
 pub fn find_free_range(vmas: &[Vma], size: usize, start_hint: VirtAddr) -> Option<VirtAddr> {
     let size = size as u64;
-    
+
     // If start_hint is non-zero, check if the requested range is already free
     if start_hint.as_u64() != 0 && start_hint.is_aligned(4096u64) {
         if is_range_free(vmas, start_hint, size as usize) {

@@ -17,13 +17,13 @@ use ziqa_kernel::println;
 
 extern crate alloc;
 
-
 entry_point!(kernel_main);
-
 
 fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // Enable early heap for very early allocations (e.g. VFS init if called here)
-    unsafe { ziqa_kernel::memory::heap::init_early_heap(); }
+    unsafe {
+        ziqa_kernel::memory::heap::init_early_heap();
+    }
 
     // Enable SSE support in CR4 early
     unsafe {
@@ -37,7 +37,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial.init();
     let _ = core::fmt::Write::write_str(&mut serial, "=== KERNEL_MAIN ENTRY ===\n");
     let (frame, _) = x86_64::registers::control::Cr3::read();
-    ziqa_kernel::process::scheduler::KERNEL_CR3.store(frame.start_address().as_u64(), core::sync::atomic::Ordering::SeqCst);
+    ziqa_kernel::process::scheduler::KERNEL_CR3.store(
+        frame.start_address().as_u64(),
+        core::sync::atomic::Ordering::SeqCst,
+    );
     // 1. Core Init
     ziqa_kernel::init(boot_info);
 
@@ -53,8 +56,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // 3. Service/FS Setup
     init_services();
 
-// ── GPU Display / Compositor Init ───────────────────────────────────
+    // ── GPU Display / Compositor Init ───────────────────────────────────
     section("Display");
+    #[cfg(not(feature = "you-shell-checkpoint"))]
     let mut compositor_display = false;
     let _display_ok = if ziqa_kernel::drivers::virtio_gpu::init_display() {
         ziqa_kernel::process::scheduler::spawn_kthread(
@@ -62,7 +66,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             core::ptr::null(),
         );
         crate::println!(" ~ VirtIO GPU display ................... ready");
-        compositor_display = true;
+        #[cfg(not(feature = "you-shell-checkpoint"))]
+        {
+            compositor_display = true;
+        }
         true
     } else if ziqa_kernel::drivers::framebuffer::is_bga_available()
         || ziqa_kernel::drivers::framebuffer::init_bga()
@@ -73,17 +80,23 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         crate::println!(" ~ VirtIO GPU / BGA Display ............ not available");
         false
     };
+    #[cfg(feature = "you-shell-checkpoint")]
+    {
+        ziqa_kernel::you_shell_checkpoint::run_shell_loop();
+    }
     // When the `orbital` feature is enabled, the embedded Orbital userspace
     // compositor owns the BGA framebuffer directly (ziqa-bga-direct). Spawning
     // the in-kernel compositor here too leaves both renderers painting the same
     // framebuffer → flicker/tearing and two cursors fighting over the cursor
     // sprite. Only spawn the kernel compositor for the headless/no-orbital path.
+    #[cfg(not(feature = "you-shell-checkpoint"))]
     if compositor_display && !cfg!(feature = "orbital") {
         ziqa_kernel::process::scheduler::spawn_kthread(
             ziqa_kernel::userspace::compositor::compositor_main,
             core::ptr::null(),
         );
-        ziqa_kernel::drivers::fb_console::GPU_CONSOLE_ACTIVE.store(false, core::sync::atomic::Ordering::SeqCst);
+        ziqa_kernel::drivers::fb_console::GPU_CONSOLE_ACTIVE
+            .store(false, core::sync::atomic::Ordering::SeqCst);
     }
     set_fg(Color::White);
 
@@ -199,7 +212,10 @@ fn init_services() {
         block_registry::print_devices();
         if let Some(entry) = block_registry::first() {
             let disk = entry.device.clone();
-            println!(" ~ root disk .......................... /dev/{} ({})", entry.name, entry.driver);
+            println!(
+                " ~ root disk .......................... /dev/{} ({})",
+                entry.name, entry.driver
+            );
             #[cfg(feature = "fat32")]
             let fat32_mounted = {
                 use ziqa_kernel::fs::fat32;
@@ -207,13 +223,22 @@ fn init_services() {
                     println!(" ~ FAT32 partition found at sector {}", start);
                     match fat32::mount_fat32(disk.clone(), start, "/fat") {
                         Ok(()) => {
-                            ziqa_kernel::fs::vfs::register_mount(&alloc::format!("/dev/{}", entry.name), "/fat", "fat32");
+                            ziqa_kernel::fs::vfs::register_mount(
+                                &alloc::format!("/dev/{}", entry.name),
+                                "/fat",
+                                "fat32",
+                            );
                             println!(" ~ FAT32 ............................. mounted at /fat");
                             true
                         }
-                        Err(e) => { println!(" ~ FAT32 mount failed: {}", e); false }
+                        Err(e) => {
+                            println!(" ~ FAT32 mount failed: {}", e);
+                            false
+                        }
                     }
-                } else { false }
+                } else {
+                    false
+                }
             };
             #[cfg(not(feature = "fat32"))]
             let fat32_mounted = false;
@@ -222,15 +247,27 @@ fn init_services() {
                 let ziqafs_result = ZiqaFs::mount(disk.clone());
                 if let Ok(ziqafs) = ziqafs_result {
                     ziqa_kernel::fs::ziqafs::mount_into_vfs(&ziqafs);
-                    ziqa_kernel::fs::vfs::register_mount(&alloc::format!("/dev/{}", entry.name), "/disk", "ziqafs");
+                    ziqa_kernel::fs::vfs::register_mount(
+                        &alloc::format!("/dev/{}", entry.name),
+                        "/disk",
+                        "ziqafs",
+                    );
                     println!(" ~ ZiqaFS ............................. mounted at /disk");
                 } else if !fat32_mounted {
                     let ziqafs = ZiqaFs::format(disk.clone()).expect("Failed to format ZiqaFS");
                     ziqa_kernel::fs::ziqafs::mount_into_vfs(&ziqafs);
-                    ziqa_kernel::fs::vfs::register_mount(&alloc::format!("/dev/{}", entry.name), "/disk", "ziqafs");
-                    println!(" ~ ZiqaFS ............................. formatted and mounted at /disk");
+                    ziqa_kernel::fs::vfs::register_mount(
+                        &alloc::format!("/dev/{}", entry.name),
+                        "/disk",
+                        "ziqafs",
+                    );
+                    println!(
+                        " ~ ZiqaFS ............................. formatted and mounted at /disk"
+                    );
                 } else {
-                    println!(" ~ ZiqaFS ............................. skipped (FAT32 detected; disk protected from formatting)");
+                    println!(
+                        " ~ ZiqaFS ............................. skipped (FAT32 detected; disk protected from formatting)"
+                    );
                 }
             }
             #[cfg(not(feature = "ziqafs"))]
@@ -264,7 +301,6 @@ fn init_services() {
 }
 
 fn run_verification() {
-    
     section("Verification");
     // Verification logic omitted for brevity, but this is now encapsulated
 }
@@ -289,7 +325,6 @@ fn run_startup() {
     ziqa_kernel::drivers::uart::VGA_ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
     section("Startup");
     set_fg(Color::LightGreen);
-
 
     // Spawn the built-in test ELF as a user process during normal self-test boots.
     #[cfg(all(not(feature = "skip-self-tests"), not(feature = "orbital")))]
@@ -347,13 +382,30 @@ fn run_startup() {
         if let Some(pid) = ziqa_kernel::process::scheduler::spawn_redox_elf_from_vec(orbital_data) {
             ziqa_kernel::process::scheduler::with_process_mut(pid, |proc| {
                 let full = ziqa_kernel::capability::Permissions::full();
-                proc.capabilities.grant(ziqa_kernel::capability::ResourceKind::File, full, 0, None);
-                proc.capabilities.grant(ziqa_kernel::capability::ResourceKind::Memory, full, 0, None);
-                proc.capabilities.grant(ziqa_kernel::capability::ResourceKind::DeviceIo, full, 0, None);
-                proc.capabilities.grant(ziqa_kernel::capability::ResourceKind::IpcChannel, full, 0, None);
+                proc.capabilities
+                    .grant(ziqa_kernel::capability::ResourceKind::File, full, 0, None);
+                proc.capabilities.grant(
+                    ziqa_kernel::capability::ResourceKind::Memory,
+                    full,
+                    0,
+                    None,
+                );
+                proc.capabilities.grant(
+                    ziqa_kernel::capability::ResourceKind::DeviceIo,
+                    full,
+                    0,
+                    None,
+                );
+                proc.capabilities.grant(
+                    ziqa_kernel::capability::ResourceKind::IpcChannel,
+                    full,
+                    0,
+                    None,
+                );
             });
             // Orbital owns the display — stop FbConsole writes to avoid corruption.
-            ziqa_kernel::drivers::fb_console::GPU_CONSOLE_ACTIVE.store(false, core::sync::atomic::Ordering::SeqCst);
+            ziqa_kernel::drivers::fb_console::GPU_CONSOLE_ACTIVE
+                .store(false, core::sync::atomic::Ordering::SeqCst);
             println!(" ✓ Orbital GUI spawned (PID={})", pid.0);
             true
         } else {
@@ -369,15 +421,38 @@ fn run_startup() {
         {
             let compressed = include_bytes!("../assets/orbital.elf.lz4");
             if let Ok(decompressed) = lz4_flex::decompress_size_prepended(compressed) {
-                if let Some(pid) = ziqa_kernel::process::scheduler::spawn_redox_elf_from_vec(decompressed) {
+                if let Some(pid) =
+                    ziqa_kernel::process::scheduler::spawn_redox_elf_from_vec(decompressed)
+                {
                     ziqa_kernel::process::scheduler::with_process_mut(pid, |proc| {
                         let full = ziqa_kernel::capability::Permissions::full();
-                        proc.capabilities.grant(ziqa_kernel::capability::ResourceKind::File, full, 0, None);
-                        proc.capabilities.grant(ziqa_kernel::capability::ResourceKind::Memory, full, 0, None);
-                        proc.capabilities.grant(ziqa_kernel::capability::ResourceKind::DeviceIo, full, 0, None);
-                        proc.capabilities.grant(ziqa_kernel::capability::ResourceKind::IpcChannel, full, 0, None);
+                        proc.capabilities.grant(
+                            ziqa_kernel::capability::ResourceKind::File,
+                            full,
+                            0,
+                            None,
+                        );
+                        proc.capabilities.grant(
+                            ziqa_kernel::capability::ResourceKind::Memory,
+                            full,
+                            0,
+                            None,
+                        );
+                        proc.capabilities.grant(
+                            ziqa_kernel::capability::ResourceKind::DeviceIo,
+                            full,
+                            0,
+                            None,
+                        );
+                        proc.capabilities.grant(
+                            ziqa_kernel::capability::ResourceKind::IpcChannel,
+                            full,
+                            0,
+                            None,
+                        );
                     });
-                    ziqa_kernel::drivers::fb_console::GPU_CONSOLE_ACTIVE.store(false, core::sync::atomic::Ordering::SeqCst);
+                    ziqa_kernel::drivers::fb_console::GPU_CONSOLE_ACTIVE
+                        .store(false, core::sync::atomic::Ordering::SeqCst);
                     println!(" ✓ Embedded Ziqa Orbital GUI spawned (PID={})", pid.0);
                 } else {
                     println!(" ✗ Failed to spawn embedded Ziqa Orbital GUI");
@@ -387,7 +462,9 @@ fn run_startup() {
     }
     #[cfg(all(not(feature = "orbital"), not(feature = "skip-self-tests")))]
     {
-        let restored = ziqa_kernel::process::snapshot::restore_all_at_boot(include_bytes!("../assets/test_elf.bin"));
+        let restored = ziqa_kernel::process::snapshot::restore_all_at_boot(include_bytes!(
+            "../assets/test_elf.bin"
+        ));
         if restored > 0 {
             set_fg(Color::LightGreen);
             println!(

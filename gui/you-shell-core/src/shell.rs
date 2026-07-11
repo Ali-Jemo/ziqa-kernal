@@ -55,7 +55,7 @@ pub struct Shell {
     pulse_ns: u64,
     now_ns: u64,
     last_geom: (u32, u32),
-    last_title_click_ns: Option<u64>,
+    last_title_click: Option<(Kind, u8, u64)>,
     /// Currently active space (0 = Home, 1-9 = Free workspaces)
     active_space: u8,
     /// Whether Space Map overlay (Super+Tab) is open
@@ -113,7 +113,7 @@ impl Shell {
             pulse_ns: 0,
             now_ns: 0,
             last_geom: (w, h),
-            last_title_click_ns: None,
+            last_title_click: None,
             active_space: 0,
             space_map_open: false,
             super_held: false,
@@ -436,17 +436,18 @@ impl Shell {
                 return;
             }
             if win.in_title_bar(px, py) {
-                let dbl = self
-                    .last_title_click_ns
-                    .map_or(false, |t| now.saturating_sub(t) < DOUBLE_CLICK_NS);
+                let click_id = (self.windows[i].kind, self.windows[i].space_id);
+                let dbl = self.last_title_click.map_or(false, |(kind, space, t)| {
+                    (kind, space) == click_id && now.saturating_sub(t) < DOUBLE_CLICK_NS
+                });
                 if dbl {
                     let (sw, sh) = self.last_geom;
                     self.windows[i].toggle_maximize(sw, sh);
                     self.raise(i);
-                    self.last_title_click_ns = None;
+                    self.last_title_click = None;
                     return;
                 }
-                self.last_title_click_ns = Some(now);
+                self.last_title_click = Some((click_id.0, click_id.1, now));
                 self.raise(i);
                 let top = self.windows.len() - 1;
                 let win = &mut self.windows[top];
@@ -1652,6 +1653,41 @@ mod tests {
             ),
             old,
             "restore returns previous size/position"
+        );
+    }
+
+    #[test]
+    fn title_click_on_different_window_does_not_double_click_maximize() {
+        fn click_title(shell: &mut Shell, kind: Kind, now: u64) {
+            let i = shell.windows.iter().position(|w| w.kind == kind).unwrap();
+            let x = shell.windows[i].x + 40;
+            let y = shell.windows[i].y + 8;
+            shell.on_press(x, y, now);
+            if let Some(i) = shell.dragging.take() {
+                shell.windows[i].dragging = false;
+            }
+        }
+
+        let mut shell = Shell::new(1024, 768, DUMMY_FONT);
+        shell.last_geom = (1024, 768);
+
+        click_title(&mut shell, Kind::Terminal, 0);
+        click_title(&mut shell, Kind::Files, DOUBLE_CLICK_NS + 100_000_000);
+        click_title(&mut shell, Kind::Terminal, DOUBLE_CLICK_NS + 200_000_000);
+
+        let terminal = shell
+            .windows
+            .iter()
+            .position(|w| w.kind == Kind::Terminal)
+            .unwrap();
+        let files = shell.windows.iter().position(|w| w.kind == Kind::Files).unwrap();
+        assert!(
+            !shell.windows[terminal].maximized,
+            "returning to a different window must not reuse the previous window's click"
+        );
+        assert!(
+            !shell.windows[files].maximized,
+            "intermediate single click on Files must remain a single click"
         );
     }
 

@@ -28,6 +28,7 @@ busybox = []
 skip-self-tests = []
 diagnostic-demo-client = []
 redox-debug = []
+you-shell-checkpoint = ["dep:you-shell-core"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
@@ -52,6 +53,7 @@ libm = { version = "0.2.16", default-features = false }
 rmm = { path = "third_party/rmm" }
 bitflags = "2"
 
+you-shell-core = { path = "gui/you-shell-core", optional = true }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 bootloader = { version = "0.9.23", features = ["map_physical_memory"] }
 pc-keyboard = { version = "0.7.0" }

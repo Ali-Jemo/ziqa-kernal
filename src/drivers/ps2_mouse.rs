@@ -50,6 +50,14 @@ pub fn get_mouse_btn() -> u8 {
     (state.left_pressed as u8) | ((state.right_pressed as u8) << 2)
 }
 
+/// Current (left, right) press state, parsed from PS/2 packet byte 0
+/// (bit 0 = left, bit 1 = right) in `on_interrupt()`. Additive accessor;
+/// `get_mouse_btn()` above is unchanged for existing callers.
+pub fn get_mouse_buttons() -> (bool, bool) {
+    let state = MOUSE_STATE.lock();
+    (state.left_pressed, state.right_pressed)
+}
+
 /// Initialize PS/2 Mouse
 pub fn init() {
     let mut port_64 = Port::<u8>::new(0x64);

@@ -10,6 +10,8 @@ use spin::Mutex;
 pub const TICKS_PER_SEC: u64 = 100;
 pub const MS_PER_TICK: u64 = 1000 / TICKS_PER_SEC;
 
+pub static TSC_PER_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 const MAX_SLEEPERS: usize = 256;
 
 #[derive(Clone, Copy)]
@@ -109,16 +111,12 @@ pub fn tick() {
 
 /// Current tick count (lock-free read via brief lock)
 pub fn uptime_ticks() -> u64 {
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        TIMER.lock().ticks()
-    })
+    x86_64::instructions::interrupts::without_interrupts(|| TIMER.lock().ticks())
 }
 
 /// Uptime in milliseconds
 pub fn uptime_ms() -> u64 {
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        TIMER.lock().uptime_ms()
-    })
+    x86_64::instructions::interrupts::without_interrupts(|| TIMER.lock().uptime_ms())
 }
 
 /// Block a process for `ms` milliseconds

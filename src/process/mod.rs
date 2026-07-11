@@ -316,6 +316,10 @@ pub struct Process {
     pub total_ticks: u64,
     /// Virtual runtime for CFS-style scheduling
     pub vruntime: u64,
+    /// TSC at the last scheduler dispatch.
+    pub last_run_tsc: u64,
+    /// TSC when this process was last made ready after blocking.
+    pub ui_wake_tsc: u64,
     /// FS base for thread-local storage (TLS)
     pub fs_base: u64,
     /// GS base for thread-local storage (TLS)
@@ -382,6 +386,8 @@ impl Process {
             kernel_stack_top: kstack_top,
             total_ticks: 0,
             vruntime: 0,
+            last_run_tsc: 0,
+            ui_wake_tsc: 0,
             fs_base: 0,
             gs_base: 0,
             timed_out: false,
@@ -395,7 +401,9 @@ impl Process {
     }
 
     pub fn add_region(&mut self, vma: Vma) {
-        let pos = self.vmas.binary_search_by_key(&vma.start, |v| v.start)
+        let pos = self
+            .vmas
+            .binary_search_by_key(&vma.start, |v| v.start)
             .unwrap_or_else(|e| e);
         self.vmas.insert(pos, vma);
     }
@@ -410,7 +418,9 @@ impl Process {
                 let node = crate::fs::vfs::VFS.read().resolve_node(path).ok()?;
                 let guard = node.read();
                 match &*guard {
-                    crate::fs::vfs::VfsNode::File { handle } => Some(crate::fs::vfs::VfsHandle::File(handle.clone())),
+                    crate::fs::vfs::VfsNode::File { handle } => {
+                        Some(crate::fs::vfs::VfsHandle::File(handle.clone()))
+                    }
                     _ => None,
                 }
             }
@@ -433,8 +443,12 @@ impl Process {
     }
 
     pub fn schedule_ready(&mut self) {
+        self.ui_wake_tsc = unsafe { core::arch::x86_64::_rdtsc() };
         self.set_state_ready();
-        crate::process::scheduler::SCHEDULER.ready_queues.lock().push(self.pid, self.vruntime);
+        crate::process::scheduler::SCHEDULER
+            .ready_queues
+            .lock()
+            .push(self.pid, self.vruntime);
     }
     pub fn exit(&mut self, code: i64) {
         self.state = ProcessState::Exited(code);

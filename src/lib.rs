@@ -42,6 +42,8 @@ pub mod shell;
 pub mod zig_ffi;
 #[cfg(feature = "zig-hotpaths")]
 pub mod zig_kernel_ops;
+#[cfg(feature = "you-shell-checkpoint")]
+pub mod you_shell_checkpoint;
 
 // tests always available but some test bodies may be cfg-gated
 pub mod tests;

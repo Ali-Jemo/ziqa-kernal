@@ -1,3 +1,6 @@
+use crate::fs::vfs::VFS;
+use crate::memory::PAGE_SIZE;
+use crate::process::{AbiKind, CpuState, FdTable, FdTarget, FileDesc, Process};
 /// Process Snapshotting — Instant-On Persistence Backend
 ///
 /// Serializes a full process state (registers, VMAs, mapped page contents,
@@ -20,12 +23,11 @@
 ///     [fd_index: u32] [target_tag: u8] [target_data: u32] [flags: u32] [offset: u64]
 ///     [path_len: u8] [path: path_len bytes]
 /// ```
-
 use alloc::vec::Vec;
-use crate::process::{Process, CpuState, AbiKind, FdTarget, FdTable, FileDesc};
-use crate::fs::vfs::VFS;
-use crate::memory::PAGE_SIZE;
-use x86_64::{VirtAddr, structures::paging::{Page, PageTableFlags, Mapper, OffsetPageTable}};
+use x86_64::{
+    structures::paging::{Mapper, OffsetPageTable, Page, PageTableFlags},
+    VirtAddr,
+};
 
 /// Magic bytes at the start of every snapshot file
 const SNAP_MAGIC: &[u8; 4] = b"ZSNP";
@@ -42,16 +44,22 @@ impl SnapshotManager {
     /// Save a process snapshot to FAT32 storage
     pub fn save(proc: &Process) -> bool {
         let snapshot = proc.snapshot();
-        
-        if let Some(compressed) = crate::memory::compression::COMPRESSION_ENGINE.compress(&snapshot) {
+
+        if let Some(compressed) = crate::memory::compression::COMPRESSION_ENGINE.compress(&snapshot)
+        {
             let path = alloc::format!("/fat/snapshots/{}.snap", proc.pid.0);
             VFS.write().mkdir("/fat/snapshots");
             let mut vfs = VFS.write();
             vfs.create(&path);
             match vfs.write_raw(&path, &compressed, 0) {
                 Ok(bytes) => {
-                    crate::println!("[Snapshot] Saved PID {} → {} ({} bytes, compressed from {})",
-                        proc.pid.0, path, bytes, snapshot.len());
+                    crate::println!(
+                        "[Snapshot] Saved PID {} → {} ({} bytes, compressed from {})",
+                        proc.pid.0,
+                        path,
+                        bytes,
+                        snapshot.len()
+                    );
                     true
                 }
                 Err(e) => {
@@ -80,9 +88,16 @@ impl SnapshotManager {
         drop(vfs);
 
         // lz4_flex stores original_size in the prepended header, so pass 0
-        if let Some(snapshot) = crate::memory::compression::COMPRESSION_ENGINE.decompress(&compressed, 0) {
+        if let Some(snapshot) =
+            crate::memory::compression::COMPRESSION_ENGINE.decompress(&compressed, 0)
+        {
             if proc.restore(&snapshot) {
-                crate::println!("[Snapshot] Restored PID {} from {} ({} bytes)", pid, path, snapshot.len());
+                crate::println!(
+                    "[Snapshot] Restored PID {} from {} ({} bytes)",
+                    pid,
+                    path,
+                    snapshot.len()
+                );
                 true
             } else {
                 crate::println!("[Snapshot] Failed to restore process state for PID {}", pid);
@@ -122,7 +137,11 @@ impl SnapshotManager {
                 true
             }
             Err(e) => {
-                crate::println!("[Snapshot] Failed to delete snapshot for PID {}: {:?}", pid, e);
+                crate::println!(
+                    "[Snapshot] Failed to delete snapshot for PID {}: {:?}",
+                    pid,
+                    e
+                );
                 false
             }
         }
@@ -152,7 +171,10 @@ pub fn restore_all_at_boot(placeholder_binary: &[u8]) -> usize {
         let new_pid = match crate::process::scheduler::spawn_elf(placeholder_binary) {
             Some(pid) => pid,
             None => {
-                crate::println!("[Snapshot] Failed to spawn placeholder for PID {}", snap_pid);
+                crate::println!(
+                    "[Snapshot] Failed to spawn placeholder for PID {}",
+                    snap_pid
+                );
                 continue;
             }
         };
@@ -160,19 +182,32 @@ pub fn restore_all_at_boot(placeholder_binary: &[u8]) -> usize {
         // Restore the snapshot state into the placeholder
         let ok = crate::process::scheduler::with_process_mut(new_pid, |proc| {
             SnapshotManager::load(*snap_pid, proc)
-        }).unwrap_or(false);
+        })
+        .unwrap_or(false);
 
         if ok {
-            crate::println!("[Snapshot] Restored PID {} (new PID={})", snap_pid, new_pid.0);
+            crate::println!(
+                "[Snapshot] Restored PID {} (new PID={})",
+                snap_pid,
+                new_pid.0
+            );
             restored += 1;
         } else {
-            crate::println!("[Snapshot] Failed to restore PID {} into {}", snap_pid, new_pid.0);
+            crate::println!(
+                "[Snapshot] Failed to restore PID {} into {}",
+                snap_pid,
+                new_pid.0
+            );
             // Kill the failed placeholder
             crate::process::scheduler::SCHEDULER.send_signal(new_pid, 9);
         }
     }
 
-    crate::println!("[Snapshot] Restored {}/{} processes from boot snapshots", restored, pids.len());
+    crate::println!(
+        "[Snapshot] Restored {}/{} processes from boot snapshots",
+        restored,
+        pids.len()
+    );
     restored
 }
 
@@ -187,29 +222,42 @@ fn push_u64(buf: &mut Vec<u8>, v: u64) {
 }
 
 fn read_u32(data: &[u8], offset: &mut usize) -> Option<u32> {
-    if *offset + 4 > data.len() { return None; }
-    let v = u32::from_le_bytes([data[*offset], data[*offset+1], data[*offset+2], data[*offset+3]]);
+    if *offset + 4 > data.len() {
+        return None;
+    }
+    let v = u32::from_le_bytes([
+        data[*offset],
+        data[*offset + 1],
+        data[*offset + 2],
+        data[*offset + 3],
+    ]);
     *offset += 4;
     Some(v)
 }
 
 fn read_u64(data: &[u8], offset: &mut usize) -> Option<u64> {
-    if *offset + 8 > data.len() { return None; }
-    let bytes: [u8; 8] = data[*offset..*offset+8].try_into().ok()?;
+    if *offset + 8 > data.len() {
+        return None;
+    }
+    let bytes: [u8; 8] = data[*offset..*offset + 8].try_into().ok()?;
     let v = u64::from_le_bytes(bytes);
     *offset += 8;
     Some(v)
 }
 
 fn read_u8(data: &[u8], offset: &mut usize) -> Option<u8> {
-    if *offset >= data.len() { return None; }
+    if *offset >= data.len() {
+        return None;
+    }
     let v = data[*offset];
     *offset += 1;
     Some(v)
 }
 
 fn read_bytes<'a>(data: &'a [u8], offset: &mut usize, len: usize) -> Option<&'a [u8]> {
-    if *offset + len > data.len() { return None; }
+    if *offset + len > data.len() {
+        return None;
+    }
     let slice = &data[*offset..*offset + len];
     *offset += len;
     Some(slice)
@@ -219,21 +267,31 @@ fn read_bytes<'a>(data: &'a [u8], offset: &mut usize, len: usize) -> Option<&'a 
 
 fn encode_flags(flags: &crate::memory::paging::MemoryRegionFlags) -> u8 {
     let mut v = 0u8;
-    if flags.readable       { v |= 0x01; }
-    if flags.writable       { v |= 0x02; }
-    if flags.executable     { v |= 0x04; }
-    if flags.user_accessible { v |= 0x08; }
-    if flags.copy_on_write  { v |= 0x10; }
+    if flags.readable {
+        v |= 0x01;
+    }
+    if flags.writable {
+        v |= 0x02;
+    }
+    if flags.executable {
+        v |= 0x04;
+    }
+    if flags.user_accessible {
+        v |= 0x08;
+    }
+    if flags.copy_on_write {
+        v |= 0x10;
+    }
     v
 }
 
 fn decode_flags(v: u8) -> crate::memory::paging::MemoryRegionFlags {
     crate::memory::paging::MemoryRegionFlags {
-        readable:        v & 0x01 != 0,
-        writable:        v & 0x02 != 0,
-        executable:      v & 0x04 != 0,
+        readable: v & 0x01 != 0,
+        writable: v & 0x02 != 0,
+        executable: v & 0x04 != 0,
         user_accessible: v & 0x08 != 0,
-        copy_on_write:   v & 0x10 != 0,
+        copy_on_write: v & 0x10 != 0,
     }
 }
 
@@ -241,12 +299,12 @@ fn decode_flags(v: u8) -> crate::memory::paging::MemoryRegionFlags {
 
 fn encode_fd_target(target: &FdTarget) -> (u8, u32) {
     match target {
-        FdTarget::Stdin      => (0, 0),
-        FdTarget::Stdout     => (1, 0),
-        FdTarget::Stderr     => (2, 0),
-        FdTarget::PipeRead(id)  => (3, *id),
+        FdTarget::Stdin => (0, 0),
+        FdTarget::Stdout => (1, 0),
+        FdTarget::Stderr => (2, 0),
+        FdTarget::PipeRead(id) => (3, *id),
         FdTarget::PipeWrite(id) => (4, *id),
-        FdTarget::File(idx)     => (5, *idx as u32),
+        FdTarget::File(idx) => (5, *idx as u32),
         FdTarget::Scheme(idx, handle) => (6, ((*idx as u32) << 16) | (*handle as u32)),
     }
 }
@@ -273,56 +331,58 @@ fn decode_fd_target(tag: u8, data: u32) -> Option<FdTarget> {
 impl Snapshotable for Process {
     fn snapshot(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(4096);
-        
+
         // Header
         buf.extend_from_slice(SNAP_MAGIC);
         push_u32(&mut buf, SNAP_VERSION);
-        
+
         // CPU state — all 20 u64 fields in struct order
         let cpu = &self.cpu_state;
         for &val in &[
-            cpu.r15, cpu.r14, cpu.r13, cpu.r12, cpu.r11,
-            cpu.r10, cpu.r9,  cpu.r8,  cpu.rdi, cpu.rsi,
-            cpu.rbp, cpu.rbx, cpu.rdx, cpu.rcx, cpu.rax,
-            cpu.rip, cpu.cs,  cpu.rflags, cpu.rsp, cpu.ss,
+            cpu.r15, cpu.r14, cpu.r13, cpu.r12, cpu.r11, cpu.r10, cpu.r9, cpu.r8, cpu.rdi, cpu.rsi,
+            cpu.rbp, cpu.rbx, cpu.rdx, cpu.rcx, cpu.rax, cpu.rip, cpu.cs, cpu.rflags, cpu.rsp,
+            cpu.ss,
         ] {
             push_u64(&mut buf, val);
         }
-        
+
         // Metadata
         push_u64(&mut buf, self.pid.0);
-        push_u64(&mut buf, match self.abi {
-            AbiKind::LinuxElf => 0,
-            AbiKind::Wasm => 1,
-            AbiKind::ZiqaNative => 2,
-            AbiKind::RedoxElf => 3,
-        });
+        push_u64(
+            &mut buf,
+            match self.abi {
+                AbiKind::LinuxElf => 0,
+                AbiKind::Wasm => 1,
+                AbiKind::ZiqaNative => 2,
+                AbiKind::RedoxElf => 3,
+            },
+        );
         push_u64(&mut buf, self.priority as u64);
         push_u64(&mut buf, self.brk);
         push_u64(&mut buf, self.mmap_bump);
         push_u64(&mut buf, self.entry_point.as_u64());
         push_u64(&mut buf, self.stack_top.as_u64());
-        
+
         // CWD
         push_u32(&mut buf, self.cwd_len as u32);
         buf.extend_from_slice(&self.cwd[..self.cwd_len]);
-        
+
         // VMAs — for each, snapshot the actual page contents
         push_u32(&mut buf, self.vmas.len() as u32);
         for vma in &self.vmas {
             push_u64(&mut buf, vma.start.as_u64());
             push_u64(&mut buf, vma.end.as_u64());
             buf.push(encode_flags(&vma.flags));
-            
+
             // Read the actual mapped memory pages for this VMA.
             let vma_size = (vma.end.as_u64() - vma.start.as_u64()) as usize;
             let page_count = (vma_size + PAGE_SIZE - 1) / PAGE_SIZE;
-            
+
             // Collect page data: for each page, store a presence byte + contents
             let mut page_data = Vec::new();
             for page_idx in 0..page_count {
                 let page_addr = VirtAddr::new(vma.start.as_u64() + (page_idx * PAGE_SIZE) as u64);
-                
+
                 // Check if this page is actually mapped in the process's own page table
                 let entry = if let Some(frame) = self.page_table_frame {
                     crate::memory::paging::get_leaf_entry_mut_in(frame, page_addr)
@@ -335,7 +395,7 @@ impl Snapshotable for Process {
                         let phys_addr = entry.addr();
                         let virt = crate::memory::paging::phys_offset() + phys_addr.as_u64();
                         let src = virt.as_ptr::<u8>();
-                        
+
                         page_data.push(1u8); // present
                         unsafe {
                             let page_bytes = core::slice::from_raw_parts(src, PAGE_SIZE);
@@ -346,16 +406,16 @@ impl Snapshotable for Process {
                 }
                 page_data.push(0u8); // not present / not mapped
             }
-            
+
             push_u32(&mut buf, page_data.len() as u32);
             buf.extend_from_slice(&page_data);
         }
-        
+
         // FD table — only open fds
         let mut fd_count = 0u32;
         let fd_count_pos = buf.len();
         push_u32(&mut buf, 0); // placeholder
-        
+
         for fd_idx in 0..8 {
             if let Some(desc) = self.fds.get(fd_idx) {
                 fd_count += 1;
@@ -365,7 +425,7 @@ impl Snapshotable for Process {
                 push_u32(&mut buf, target_data);
                 push_u32(&mut buf, desc.flags);
                 push_u64(&mut buf, desc.offset as u64);
-                
+
                 // Path data
                 let path_len = self.fds.path_lens[fd_idx];
                 buf.push(path_len as u8);
@@ -374,14 +434,14 @@ impl Snapshotable for Process {
                 }
             }
         }
-        
+
         // Patch fd_count
         let count_bytes = fd_count.to_le_bytes();
-        buf[fd_count_pos..fd_count_pos+4].copy_from_slice(&count_bytes);
-        
+        buf[fd_count_pos..fd_count_pos + 4].copy_from_slice(&count_bytes);
+
         buf
     }
-    
+
     fn restore(&mut self, data: &[u8]) -> bool {
         self.restore_inner(data).is_some()
     }
@@ -391,34 +451,49 @@ impl Snapshotable for Process {
 impl Process {
     fn restore_inner(&mut self, data: &[u8]) -> Option<()> {
         let mut off = 0usize;
-        
+
         // Verify magic
         let magic = read_bytes(data, &mut off, 4)?;
         if magic != SNAP_MAGIC {
             crate::println!("[Snapshot] Bad magic: {:?}", magic);
             return None;
         }
-        
+
         // Version
         let version = read_u32(data, &mut off)?;
         if version != SNAP_VERSION {
             crate::println!("[Snapshot] Unsupported snapshot version: {}", version);
             return None;
         }
-        
+
         // CPU state — read all 20 u64 fields
         let mut regs = [0u64; 20];
         for reg in regs.iter_mut() {
             *reg = read_u64(data, &mut off)?;
         }
         self.cpu_state = CpuState {
-            r15: regs[0],  r14: regs[1],  r13: regs[2],  r12: regs[3],
-            r11: regs[4],  r10: regs[5],  r9:  regs[6],  r8:  regs[7],
-            rdi: regs[8],  rsi: regs[9],  rbp: regs[10], rbx: regs[11],
-            rdx: regs[12], rcx: regs[13], rax: regs[14], rip: regs[15],
-            cs:  regs[16], rflags: regs[17], rsp: regs[18], ss: regs[19],
+            r15: regs[0],
+            r14: regs[1],
+            r13: regs[2],
+            r12: regs[3],
+            r11: regs[4],
+            r10: regs[5],
+            r9: regs[6],
+            r8: regs[7],
+            rdi: regs[8],
+            rsi: regs[9],
+            rbp: regs[10],
+            rbx: regs[11],
+            rdx: regs[12],
+            rcx: regs[13],
+            rax: regs[14],
+            rip: regs[15],
+            cs: regs[16],
+            rflags: regs[17],
+            rsp: regs[18],
+            ss: regs[19],
         };
-        
+
         // Metadata
         let snap_pid = read_u64(data, &mut off)?;
         let abi_val = read_u64(data, &mut off)?;
@@ -433,113 +508,122 @@ impl Process {
         self.mmap_bump = read_u64(data, &mut off)?;
         self.entry_point = x86_64::VirtAddr::new(read_u64(data, &mut off)?);
         self.stack_top = x86_64::VirtAddr::new(read_u64(data, &mut off)?);
-        
+
         // CWD
         let cwd_len = read_u32(data, &mut off)? as usize;
-        if cwd_len > 128 { return None; }
+        if cwd_len > 128 {
+            return None;
+        }
         let cwd_bytes = read_bytes(data, &mut off, cwd_len)?;
         self.cwd[..cwd_len].copy_from_slice(cwd_bytes);
         self.cwd_len = cwd_len;
-        
-            // VMAs — restore virtual memory mappings and page contents
-            let vma_count = read_u32(data, &mut off)? as usize;
-            self.vmas.clear();
-            
-            // Ensure we have a page table frame
-            if self.page_table_frame.is_none() {
-                self.page_table_frame = crate::memory::paging::create_process_page_table();
-            }
-            let root_frame = self.page_table_frame?;
-            
-            // Build a mapper from the process's root page table
-            let po = crate::memory::paging::phys_offset();
-            let l4_virt = po + root_frame.start_address().as_u64();
-            let l4 = unsafe { &mut *(l4_virt.as_mut_ptr()) };
-            let mut mapper = unsafe { OffsetPageTable::new(l4, po) };
 
-            for _ in 0..vma_count {
-                let start = read_u64(data, &mut off)?;
-                let end = read_u64(data, &mut off)?;
-                let flags_byte = read_u8(data, &mut off)?;
-                let flags = decode_flags(flags_byte);
-                
-                let page_data_len = read_u32(data, &mut off)? as usize;
-                let page_data = read_bytes(data, &mut off, page_data_len)?;
-                
-                let vma = crate::process::vma::Vma::new(
-                    VirtAddr::new(start),
-                    (end - start) as usize,
-                    flags,
-                );
-                self.add_region(vma);
-                
-                // Restore page contents: walk the page data and map each present page
-                let page_count = ((end - start) as usize + PAGE_SIZE - 1) / PAGE_SIZE;
-                let mut pd_off = 0usize;
-                
-                for page_idx in 0..page_count {
-                    if pd_off >= page_data.len() { break; }
-                    
-                    let present = page_data[pd_off];
-                    pd_off += 1;
-                    
-                    if present == 1 {
-                        if pd_off + PAGE_SIZE > page_data.len() {
-                            crate::println!("[Snapshot] Truncated page data at VMA 0x{:x}", start);
+        // VMAs — restore virtual memory mappings and page contents
+        let vma_count = read_u32(data, &mut off)? as usize;
+        self.vmas.clear();
+
+        // Ensure we have a page table frame
+        if self.page_table_frame.is_none() {
+            self.page_table_frame = crate::memory::paging::create_process_page_table();
+        }
+        let root_frame = self.page_table_frame?;
+
+        // Build a mapper from the process's root page table
+        let po = crate::memory::paging::phys_offset();
+        let l4_virt = po + root_frame.start_address().as_u64();
+        let l4 = unsafe { &mut *(l4_virt.as_mut_ptr()) };
+        let mut mapper = unsafe { OffsetPageTable::new(l4, po) };
+
+        for _ in 0..vma_count {
+            let start = read_u64(data, &mut off)?;
+            let end = read_u64(data, &mut off)?;
+            let flags_byte = read_u8(data, &mut off)?;
+            let flags = decode_flags(flags_byte);
+
+            let page_data_len = read_u32(data, &mut off)? as usize;
+            let page_data = read_bytes(data, &mut off, page_data_len)?;
+
+            let vma =
+                crate::process::vma::Vma::new(VirtAddr::new(start), (end - start) as usize, flags);
+            self.add_region(vma);
+
+            // Restore page contents: walk the page data and map each present page
+            let page_count = ((end - start) as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+            let mut pd_off = 0usize;
+
+            for page_idx in 0..page_count {
+                if pd_off >= page_data.len() {
+                    break;
+                }
+
+                let present = page_data[pd_off];
+                pd_off += 1;
+
+                if present == 1 {
+                    if pd_off + PAGE_SIZE > page_data.len() {
+                        crate::println!("[Snapshot] Truncated page data at VMA 0x{:x}", start);
+                        return None;
+                    }
+                    let page_contents = &page_data[pd_off..pd_off + PAGE_SIZE];
+                    pd_off += PAGE_SIZE;
+
+                    let page_vaddr = VirtAddr::new(start + (page_idx * PAGE_SIZE) as u64);
+
+                    // Allocate a physical frame
+                    let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
+                    let fa = fa_guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
+                    use x86_64::structures::paging::FrameAllocator;
+                    let frame = match fa.allocate_frame() {
+                        Some(f) => f,
+                        None => {
+                            crate::println!("[Snapshot] OOM restoring page at {:?}", page_vaddr);
                             return None;
                         }
-                        let page_contents = &page_data[pd_off..pd_off + PAGE_SIZE];
-                        pd_off += PAGE_SIZE;
-                        
-                        let page_vaddr = VirtAddr::new(start + (page_idx * PAGE_SIZE) as u64);
-                        
-                        // Allocate a physical frame
-                        let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
-                        let fa = fa_guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
-                        use x86_64::structures::paging::FrameAllocator;
-                        let frame = match fa.allocate_frame() {
-                            Some(f) => f,
-                            None => {
-                                crate::println!("[Snapshot] OOM restoring page at {:?}", page_vaddr);
-                                return None;
-                            }
-                        };
-                        drop(fa_guard);
-                        
-                        // Copy page data into the frame via phys offset
-                        let phys_addr = frame.start_address();
-                        let dst_virt = crate::memory::paging::phys_offset() + phys_addr.as_u64();
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                page_contents.as_ptr(),
-                                dst_virt.as_mut_ptr::<u8>(),
-                                PAGE_SIZE,
-                            );
-                        }
-                        
-                        // Build PTE flags from VMA flags
-                        let mut ptflags = PageTableFlags::PRESENT;
-                        if flags.writable        { ptflags |= PageTableFlags::WRITABLE; }
-                        if flags.user_accessible { ptflags |= PageTableFlags::USER_ACCESSIBLE; }
-                        if !flags.executable     { ptflags |= PageTableFlags::NO_EXECUTE; }
-                        
-                        let page = Page::<x86_64::structures::paging::Size4KiB>::containing_address(page_vaddr);
-                        
-                        // Map via the process-specific mapper we built
-                        let mut fa_guard2 = crate::memory::FRAME_ALLOCATOR.lock();
-                        let fa2 = fa_guard2.as_mut().expect("FRAME_ALLOCATOR not initialized");
-                        unsafe {
-                            // Ignore AlreadyMapped — page may already exist from a prior snapshot
-                            let _ = mapper.map_to(page, frame, ptflags, fa2);
-                        }
+                    };
+                    drop(fa_guard);
+
+                    // Copy page data into the frame via phys offset
+                    let phys_addr = frame.start_address();
+                    let dst_virt = crate::memory::paging::phys_offset() + phys_addr.as_u64();
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            page_contents.as_ptr(),
+                            dst_virt.as_mut_ptr::<u8>(),
+                            PAGE_SIZE,
+                        );
+                    }
+
+                    // Build PTE flags from VMA flags
+                    let mut ptflags = PageTableFlags::PRESENT;
+                    if flags.writable {
+                        ptflags |= PageTableFlags::WRITABLE;
+                    }
+                    if flags.user_accessible {
+                        ptflags |= PageTableFlags::USER_ACCESSIBLE;
+                    }
+                    if !flags.executable {
+                        ptflags |= PageTableFlags::NO_EXECUTE;
+                    }
+
+                    let page = Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+                        page_vaddr,
+                    );
+
+                    // Map via the process-specific mapper we built
+                    let mut fa_guard2 = crate::memory::FRAME_ALLOCATOR.lock();
+                    let fa2 = fa_guard2.as_mut().expect("FRAME_ALLOCATOR not initialized");
+                    unsafe {
+                        // Ignore AlreadyMapped — page may already exist from a prior snapshot
+                        let _ = mapper.map_to(page, frame, ptflags, fa2);
                     }
                 }
             }
-        
+        }
+
         // FD table
         let fd_count = read_u32(data, &mut off)? as usize;
         self.fds = FdTable::new();
-        
+
         for _ in 0..fd_count {
             let fd_idx = read_u32(data, &mut off)? as usize;
             let tag = read_u8(data, &mut off)?;
@@ -552,7 +636,7 @@ impl Process {
             } else {
                 &[][..]
             };
-            
+
             if let Some(target) = decode_fd_target(tag, target_data) {
                 if fd_idx < 8 {
                     if fd_idx < 3 {
@@ -563,7 +647,11 @@ impl Process {
                         }
                     } else {
                         // Restore file/pipe fd at exact index
-                        let desc = FileDesc { target, flags, offset };
+                        let desc = FileDesc {
+                            target,
+                            flags,
+                            offset,
+                        };
                         let n = path_len.min(63);
                         if n > 0 {
                             self.fds.paths[fd_idx][..n].copy_from_slice(&path_bytes[..n]);
@@ -576,11 +664,15 @@ impl Process {
                 }
             }
         }
-        
+
         if snap_pid != self.pid.0 {
-            crate::println!("[Snapshot] Note: original PID {} → current PID {}", snap_pid, self.pid.0);
+            crate::println!(
+                "[Snapshot] Note: original PID {} → current PID {}",
+                snap_pid,
+                self.pid.0
+            );
         }
-        
+
         Some(())
     }
 }

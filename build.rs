@@ -33,6 +33,4 @@ fn main() {
     // Always re-run on build config changes
     println!("cargo:rerun-if-changed=build.zig");
     println!("cargo:rerun-if-changed=build.rs");
-
 }
-
