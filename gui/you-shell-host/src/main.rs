@@ -12,11 +12,11 @@ use sdl2::render::Canvas;
 use sdl2::video::Window as SdlWindow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use you_shell_core::{
-    DisplayBackend, InputBackend, TimeBackend, ZiqaInputEvent, EVENT_KEY,
-    EVENT_MOUSE_BTN, EVENT_MOUSE_MOVE, EVENT_MOUSE_WHEEL, MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT,
-};
 use you_shell_core::shell::Shell;
+use you_shell_core::{
+    DisplayBackend, InputBackend, TimeBackend, ZiqaInputEvent, EVENT_KEY, EVENT_MOUSE_BTN,
+    EVENT_MOUSE_MOVE, EVENT_MOUSE_WHEEL, MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT,
+};
 
 const WIDTH: u32 = 1024;
 const HEIGHT: u32 = 768;
@@ -36,7 +36,11 @@ impl<'a> HostDisplay<'a> {
             .position_centered()
             .build()
             .expect("window");
-        let canvas = window.into_canvas().present_vsync().build().expect("canvas");
+        let canvas = window
+            .into_canvas()
+            .present_vsync()
+            .build()
+            .expect("canvas");
         let window_size = canvas.window().size();
         let output_size = canvas.output_size().expect("canvas output size");
         println!(
@@ -142,8 +146,12 @@ fn main() {
                     c: 0,
                     timestamp_ns: time.now_ns(),
                 }),
-                Event::MouseButtonDown { x, y, mouse_btn, .. } => input.push(mouse_btn_ev(x, y, mouse_btn, 1)),
-                Event::MouseButtonUp { x, y, mouse_btn, .. } => input.push(mouse_btn_ev(x, y, mouse_btn, 0)),
+                Event::MouseButtonDown {
+                    x, y, mouse_btn, ..
+                } => input.push(mouse_btn_ev(x, y, mouse_btn, 1)),
+                Event::MouseButtonUp {
+                    x, y, mouse_btn, ..
+                } => input.push(mouse_btn_ev(x, y, mouse_btn, 0)),
                 Event::MouseWheel { x, y, .. } => input.push(ZiqaInputEvent {
                     kind: EVENT_MOUSE_WHEEL,
                     code: 0,

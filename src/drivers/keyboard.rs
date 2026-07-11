@@ -164,8 +164,9 @@ pub fn init() {
     } else {
         0
     };
-    if cfg!(feature = "orbital") {
-        config |= 0x01; // IRQ1 enabled: GUI PS/2 keys go to Orbital input:.
+    if cfg!(feature = "orbital") || cfg!(feature = "you-shell-checkpoint") {
+        config |= 0x01; // IRQ1 enabled: PS/2 keys delivered via IRQ1 (Orbital
+                         // compositor, or the you-shell checkpoint's IRQ-driven loop).
     } else {
         config &= !0x01; // Text shell path polls PS/2 from read_stdin().
     }
@@ -216,6 +217,16 @@ fn store_compositor_key(keycode: u8, payload: u16) {
 
 /// Called from the keyboard ISR with the raw scancode.
 pub fn push_scancode(scancode: u8) {
+    // TEMP diagnostic (you-shell-checkpoint feature only): log every raw
+    // scancode the PS/2 ISR delivers, plus the current modifier byte, to prove
+    // the keyboard IRQ path survives real modifier+digit combos. mods bits:
+    // 1=Shift 2=Ctrl 4=Alt 8=Super. Additive + cfg-gated — no logic change.
+    #[cfg(feature = "you-shell-checkpoint")]
+    crate::println!(
+        "[KBD] raw=0x{:02x} mods=0x{:02x}",
+        scancode,
+        COMPOSITOR_MODS.load(Ordering::Relaxed)
+    );
     let mut kb = KB.lock();
     if let Ok(Some(key_event)) = kb.add_byte(scancode) {
         let pressed = key_event.state == pc_keyboard::KeyState::Down;

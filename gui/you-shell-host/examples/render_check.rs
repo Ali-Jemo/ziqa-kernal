@@ -7,9 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use you_shell_core::shell::Shell;
 use you_shell_core::theme;
-use you_shell_core::{
-    DisplayBackend, InputBackend, TimeBackend, ZiqaInputEvent,
-};
+use you_shell_core::{DisplayBackend, InputBackend, TimeBackend, ZiqaInputEvent};
 
 const W: u32 = 1024;
 const H: u32 = 768;
@@ -94,11 +92,17 @@ fn main() {
     println!("close_btn_pixels={close_btn}");
 
     assert!(rail_text > 20, "top rail 'ZiqaOS' text should be drawn");
-    assert!(bg_top != bg_bottom, "background gradient should vary top vs bottom");
+    assert!(
+        bg_top != bg_bottom,
+        "background gradient should vary top vs bottom"
+    );
     assert!(nucleus > 50, "centered nucleus mark should be drawn");
     assert!(dock_icon > 20, "dock Terminal icon should be drawn");
     assert!(dock_settings > 20, "dock Settings icon should be drawn");
-    assert!(focused_body > 200, "focused window body should use focus color");
+    assert!(
+        focused_body > 200,
+        "focused window body should use focus color"
+    );
     assert!(close_btn > 0, "window close button should be drawn");
     println!("OK: kernel-desktop parity + sprint2 rendered");
 }

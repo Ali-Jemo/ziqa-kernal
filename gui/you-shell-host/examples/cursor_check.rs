@@ -4,7 +4,7 @@
 //! design contract requires (pixels, bbox, hotspot). Run:
 //! `cargo run -p you-shell-host --example cursor_check`
 
-use you_shell_core::cursor::{TRAIL_LEN, CursorFrame, CursorMode, draw_cursor};
+use you_shell_core::cursor::{draw_cursor, CursorFrame, CursorMode, TRAIL_LEN};
 use you_shell_core::cursor_math;
 use you_shell_core::theme;
 
@@ -58,15 +58,31 @@ fn render_frame(f: &CursorFrame) -> (u32, u32, u32, u64) {
             if p != BG {
                 count += 1;
                 lum += ((p >> 16) & 0xFF) as u64 + ((p >> 8) & 0xFF) as u64 + (p & 0xFF) as u64;
-                if x < minx { minx = x; }
-                if x > maxx { maxx = x; }
-                if y < miny { miny = y; }
-                if y > maxy { maxy = y; }
+                if x < minx {
+                    minx = x;
+                }
+                if x > maxx {
+                    maxx = x;
+                }
+                if y < miny {
+                    miny = y;
+                }
+                if y > maxy {
+                    maxy = y;
+                }
             }
         }
     }
-    let w = if count == 0 { 0 } else { (maxx - minx + 1) as u32 };
-    let h = if count == 0 { 0 } else { (maxy - miny + 1) as u32 };
+    let w = if count == 0 {
+        0
+    } else {
+        (maxx - minx + 1) as u32
+    };
+    let h = if count == 0 {
+        0
+    } else {
+        (maxy - miny + 1) as u32
+    };
     (count, w, h, lum)
 }
 
@@ -107,16 +123,38 @@ fn main() {
     assert!(n_px > 8, "normal cursor should draw pixels");
     assert!(hotspot, "hotspot dot must be visible at the click point");
     assert!(n_w <= 20 && n_h <= 20, "normal bbox should stay near 18x18");
-    assert!(h_app_px > h_px, "in-app hover should have energy spike (more pixels)");
-    assert!(h_mv_px > h_px, "moving hover should have forward energy field (more pixels)");
+    assert!(
+        h_app_px > h_px,
+        "in-app hover should have energy spike (more pixels)"
+    );
+    assert!(
+        h_mv_px > h_px,
+        "moving hover should have forward energy field (more pixels)"
+    );
     assert!(d_px > 4, "drag cursor should draw pixels");
     assert!(t_px > 4, "text cursor should draw pixels");
 
     // Enhanced physics — smooth sinusoidal breathing varies by phase.
     // Compared via luminance: brightness changes the tip color, not the count.
     let brea_ns = 900_000_000u64; // matches BREATHE_NS in cursor.rs
-    let lum_peak = render_frame(&build_frame(CursorMode::Normal, 0, 0, false, brea_ns / 4, false)).3;
-    let lum_trough = render_frame(&build_frame(CursorMode::Normal, 0, 0, false, brea_ns * 3 / 4, false)).3;
+    let lum_peak = render_frame(&build_frame(
+        CursorMode::Normal,
+        0,
+        0,
+        false,
+        brea_ns / 4,
+        false,
+    ))
+    .3;
+    let lum_trough = render_frame(&build_frame(
+        CursorMode::Normal,
+        0,
+        0,
+        false,
+        brea_ns * 3 / 4,
+        false,
+    ))
+    .3;
     println!("cursor_breathe_lum_peak={lum_peak}");
     println!("cursor_breathe_lum_trough={lum_trough}");
     assert!(
@@ -125,11 +163,30 @@ fn main() {
     );
 
     // Enhanced physics — speed-scaled energy field: faster draws more pixels.
-    let slow = render_frame(&build_frame(CursorMode::Hover, 1, 0, true, 1_000_000, false)).0;
-    let fast = render_frame(&build_frame(CursorMode::Hover, 6, 0, true, 1_000_000, false)).0;
+    let slow = render_frame(&build_frame(
+        CursorMode::Hover,
+        1,
+        0,
+        true,
+        1_000_000,
+        false,
+    ))
+    .0;
+    let fast = render_frame(&build_frame(
+        CursorMode::Hover,
+        6,
+        0,
+        true,
+        1_000_000,
+        false,
+    ))
+    .0;
     println!("cursor_field_slow_px={slow}");
     println!("cursor_field_fast_px={fast}");
-    assert!(fast > slow, "faster speed should stretch the field (more pixels)");
+    assert!(
+        fast > slow,
+        "faster speed should stretch the field (more pixels)"
+    );
 
     println!("OK: Ziqa Living Nucleus cursor renders per contract");
 }

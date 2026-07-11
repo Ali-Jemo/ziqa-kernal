@@ -90,7 +90,7 @@ pub const ICON_MONITOR: u32 = rgb(0xe0, 0xaf, 0x68);
 pub const ICON_ABOUT: u32 = rgb(0x9a, 0xc6, 0xe0);
 
 // --- Spacing / geometry (px) --------------------------------------------
-pub const BAR_H: u32 = 32;
+pub const BAR_H: u32 = 38;
 pub const DOCK_H: u32 = 40;
 pub const DOCK_PAD: u32 = 24;
 pub const DOCK_BOTTOM_GAP: u32 = 16;
@@ -167,7 +167,7 @@ pub const MINIMIZE_NS: u64 = 180_000_000;
 pub const BRAND_ICON_X: i32 = 8;
 pub const BRAND_ICON_SIZE: u32 = 16;
 pub const BRAND_TEXT_X: i32 = 28;
-pub const RAIL_TEXT_Y: i32 = 8;
+pub const RAIL_TEXT_Y: i32 = 10;
 
 pub const LAUNCHER_BUTTON_X: i32 = 92;
 pub const LAUNCHER_BUTTON_X0: i32 = 86;
@@ -200,12 +200,21 @@ pub const DOUBLE_CLICK_NS: u64 = 300_000_000;
 // --- Space/Workspace constants -------------------------------------------
 pub const SPACE_MAX: u8 = 9;
 pub const SPACE_HOME: u8 = 0;
-pub const SPACE_RAIL_MAX_VISIBLE: usize = 5; // Show 0-4 normally, expand for 5-9
-pub const SPACE_ICON_SIZE: u32 = 14;
-pub const SPACE_ICON_SPACING: u32 = 24;
-pub const SPACE_ICON_Y: i32 = 8;
+pub const SPACE_RAIL_CORE_COUNT: usize = 5; // First 5 workspaces always visible
+pub const SPACE_ICON_SIZE: u32 = 14; // Inactive diamond size
+pub const SPACE_ICON_ACTIVE_SIZE: u32 = 18; // Active diamond size
+pub const SPACE_ICON_Y: i32 = 8; // Vertical position (upper part of bar)
+pub const SPACE_RAIL_LINE_COLOR: u32 = rgb(0x3a, 0x4a, 0x5a); // Connector line color
+pub const SPACE_RAIL_LINE_ACTIVE: u32 = rgb(0x5a, 0x7a, 0x9a); // Active connector line
+pub const SPACE_RAIL_LINE_EXTENDED: u32 = rgb(0x3a, 0x4a, 0x5a); // Extended line
+pub const SPACE_RAIL_SPACING: i32 = 30; // Space between diamonds (wider for clarity)
+pub const SPACE_RAIL_EXTENDED_GAP: i32 = 24; // Gap before extended workspace
+pub const SPACE_RAIL_EXTENDED_LINE_LEN: i32 = 60; // Length of extended connector line
+pub const SPACE_RAIL_GLOW_SIZE: u32 = 18; // Glow effect size for active workspace
 pub const SPACE_ACTIVE_DOT_SIZE: u32 = 4;
-pub const SPACE_DOT_Y_OFFSET: i32 = 18;
+pub const SPACE_RAIL_GLOW_COLOR: u32 = rgb(0x2a, 0x4a, 0x6a); // Subtle glow color
+pub const SPACE_RAIL_HIGHLIGHT: u32 = rgb(0x9a, 0xd0, 0xff); // Diamond highlight color
+pub const SPACE_RAIL_SHADOW: u32 = rgb(0x1a, 0x2a, 0x3a); // Diamond shadow color
 pub const SPACE_MAP_CARD_W: u32 = 120;
 pub const SPACE_MAP_CARD_H: u32 = 80;
 pub const SPACE_MAP_PADDING: u32 = 16;
@@ -216,3 +225,14 @@ pub const SPACE_RAIL_MIN_SPACING: u32 = 8; // Minimum px between space indicator
 pub const SPACE_RAIL_TITLE_RESERVE: u32 = 200; // Pixels reserved for centered title
 pub const SPACE_RAIL_LAUNCHER_GAP: u32 = 8; // Gap after launcher button
 pub const SPACE_RAIL_MIN_AVAILABLE: u32 = 20; // Minimum available width to draw
+                                              // --- Network status indicator ---------------------------------------------
+pub const NET_STATUS_ONLINE: u32 = rgb(0x5a, 0xc6, 0x7a); // Green for online
+pub const NET_STATUS_OFFLINE: u32 = rgb(0x9a, 0x9a, 0x9a); // Gray for offline
+pub const NET_STATUS_SIZE: u32 = 8; // Status dot size
+
+// --- Tiling layout ---------------------------------------------------------
+pub const TILE_GAP: u32 = 8;
+pub const TILE_MASTER_PERCENT: u32 = 58;
+pub const TILE_MASTER_MIN_PERCENT: u32 = 35;
+pub const TILE_MASTER_MAX_PERCENT: u32 = 75;
+pub const TILE_MASTER_STEP_PERCENT: u32 = 5;
