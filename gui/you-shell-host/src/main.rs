@@ -6,7 +6,7 @@
 //! no QEMU, no syscalls.
 
 use sdl2::event::Event;
-use sdl2::keyboard::Keycode;
+use sdl2::keyboard::Scancode;
 use sdl2::pixels::PixelFormatEnum;
 use sdl2::render::Canvas;
 use sdl2::video::Window as SdlWindow;
@@ -133,11 +133,13 @@ fn main() {
             match event {
                 Event::Quit { .. } => break 'run,
                 Event::KeyDown {
-                    keycode: Some(k), ..
-                } => input.push(key_ev(k, 1)),
+                    scancode: Some(scancode),
+                    ..
+                } => input.push(key_ev(scancode, 1)),
                 Event::KeyUp {
-                    keycode: Some(k), ..
-                } => input.push(key_ev(k, 0)),
+                    scancode: Some(scancode),
+                    ..
+                } => input.push(key_ev(scancode, 0)),
                 Event::MouseMotion { x, y, .. } => input.push(ZiqaInputEvent {
                     kind: EVENT_MOUSE_MOVE,
                     code: 0,
@@ -180,11 +182,12 @@ fn main() {
     }
 }
 
-fn key_ev(k: Keycode, down: i64) -> ZiqaInputEvent {
+fn key_ev(scancode: Scancode, down: i64) -> ZiqaInputEvent {
+    let code = scancode as i32 as i64;
     ZiqaInputEvent {
         kind: EVENT_KEY,
-        code: unsafe { core::mem::transmute::<Keycode, i32>(k) } as i64,
-        a: unsafe { core::mem::transmute::<Keycode, i32>(k) } as i64,
+        code,
+        a: code,
         b: down,
         c: 0,
         timestamp_ns: SystemTime::now()
@@ -210,5 +213,18 @@ fn mouse_btn_ev(x: i32, y: i32, btn: sdl2::mouse::MouseButton, down: i64) -> Ziq
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use you_shell_core::{SCANCODE_LEFT_GUI, SCANCODE_NUM_1, SCANCODE_SPACE};
+
+    #[test]
+    fn key_events_use_physical_scancodes() {
+        assert_eq!(key_ev(Scancode::LGui, 1).code, SCANCODE_LEFT_GUI);
+        assert_eq!(key_ev(Scancode::Num2, 1).code, SCANCODE_NUM_1 + 1);
+        assert_eq!(key_ev(Scancode::Space, 0).code, SCANCODE_SPACE);
     }
 }

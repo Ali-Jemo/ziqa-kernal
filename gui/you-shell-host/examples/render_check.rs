@@ -63,16 +63,16 @@ fn main() {
     };
     let time = MemTime;
     let mut shell = Shell::new(W, H, orbclient::FONT);
-    // Render one frame with the cursor parked off-screen.
+    // Render one frame with the cursor centered over the focused window.
     shell.run_frame(&mut display, &mut MemInput, &time);
 
     let fb = &display.fb;
     let rail_text = count_color(fb, theme::TEXT, 24, 8, 140, 24);
     let bg_top = fb[0];
     let bg_bottom = fb[((H - 1) * W) as usize];
-    let nucleus = count_color(
+    let cursor_field = count_color(
         fb,
-        theme::NUCLEUS,
+        theme::CURSOR_FIELD_STRONG,
         W / 2 - 40,
         H / 2 - 40,
         W / 2 + 40,
@@ -85,7 +85,7 @@ fn main() {
 
     println!("rail_text_pixels={rail_text}");
     println!("bg_top=0x{bg_top:08X} bg_bottom=0x{bg_bottom:08X}");
-    println!("nucleus_pixels={nucleus}");
+    println!("cursor_field_pixels={cursor_field}");
     println!("dock_terminal_pixels={dock_icon}");
     println!("dock_settings_pixels={dock_settings}");
     println!("focused_body_pixels={focused_body}");
@@ -96,7 +96,7 @@ fn main() {
         bg_top != bg_bottom,
         "background gradient should vary top vs bottom"
     );
-    assert!(nucleus > 50, "centered nucleus mark should be drawn");
+    assert!(cursor_field > 0, "centered hover cursor should be drawn");
     assert!(dock_icon > 20, "dock Terminal icon should be drawn");
     assert!(dock_settings > 20, "dock Settings icon should be drawn");
     assert!(

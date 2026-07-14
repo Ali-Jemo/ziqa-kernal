@@ -32,6 +32,11 @@ impl ShmManager {
         }
     }
 
+    /// Get a shared memory region by ID
+    pub fn get_region(&self, id: u32) -> Option<&ShmRegion> {
+        self.regions.get(&id)
+    }
+
     /// Create a new shared memory region
     pub fn create(&mut self, owner: Pid, size: usize) -> Result<u32, AbiError> {
         let mut frames = alloc::vec::Vec::new();

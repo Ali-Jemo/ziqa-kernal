@@ -412,7 +412,7 @@ impl Shell {
         } else {
             // Try spawning as ELF
             let resolved = self.resolve_path(name);
-            let mut buf = [0u8; 65536];
+            let mut buf = alloc::vec![0u8; 65536];
             match VFS.read().read_raw(&resolved, &mut buf, 0) {
                 Ok(n) if n > 0 => {
                     match crate::process::scheduler::spawn_elf(&buf[..n]) {
@@ -453,10 +453,6 @@ impl Shell {
             crate::process::scheduler::yield_now();
         }
 
-        crate::println!("[Diag Shell] interrupts_enabled = {}, cpu_id = {}, cpu_ticks = {}", 
-            crate::arch::interrupts_enabled(),
-            crate::arch::x86_64::per_cpu::current_cpu().cpu_id,
-            crate::arch::x86_64::per_cpu::current_cpu().total_ticks());
 
         let ms = crate::timer::uptime_ms();
         println!("\x1b[36m\x1b[1m  ⚡ ZiqaKernel v0.1 ⚡\x1b[0m");

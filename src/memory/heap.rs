@@ -13,16 +13,30 @@ struct TrackedAllocator(LockedHeap);
 
 unsafe impl core::alloc::GlobalAlloc for TrackedAllocator {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 { unsafe {
+        let interrupts_enabled = x86_64::instructions::interrupts::are_enabled();
+        if interrupts_enabled {
+            x86_64::instructions::interrupts::disable();
+        }
         let ptr = self.0.alloc(layout);
         if !ptr.is_null() {
             crate::memory::heapstats::record_alloc(layout.size() as u64);
+        }
+        if interrupts_enabled {
+            x86_64::instructions::interrupts::enable();
         }
         ptr
     }}
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) { unsafe {
+        let interrupts_enabled = x86_64::instructions::interrupts::are_enabled();
+        if interrupts_enabled {
+            x86_64::instructions::interrupts::disable();
+        }
         self.0.dealloc(ptr, layout);
         crate::memory::heapstats::record_dealloc(layout.size() as u64);
+        if interrupts_enabled {
+            x86_64::instructions::interrupts::enable();
+        }
     }}
 }
 

@@ -25,6 +25,7 @@ pub mod window;
 pub struct ZiqaInputEvent {
     /// 0 = key, 1 = mouse move, 2 = mouse button, 3 = wheel.
     pub kind: u32,
+    /// SDL/USB physical scancode for key events.
     pub code: i64,
     /// mouse x | key scancode
     pub a: i64,
@@ -38,6 +39,18 @@ pub const EVENT_KEY: u32 = 0;
 pub const EVENT_MOUSE_MOVE: u32 = 1;
 pub const EVENT_MOUSE_BTN: u32 = 2;
 pub const EVENT_MOUSE_WHEEL: u32 = 3;
+
+pub const SCANCODE_H: i64 = 11;
+pub const SCANCODE_J: i64 = 13;
+pub const SCANCODE_K: i64 = 14;
+pub const SCANCODE_L: i64 = 15;
+pub const SCANCODE_NUM_1: i64 = 30;
+pub const SCANCODE_NUM_9: i64 = 38;
+pub const SCANCODE_NUM_0: i64 = 39;
+pub const SCANCODE_TAB: i64 = 43;
+pub const SCANCODE_SPACE: i64 = 44;
+pub const SCANCODE_LEFT_GUI: i64 = 227;
+pub const SCANCODE_RIGHT_GUI: i64 = 231;
 
 pub const MOUSE_BTN_LEFT: i64 = 1;
 pub const MOUSE_BTN_RIGHT: i64 = 3;

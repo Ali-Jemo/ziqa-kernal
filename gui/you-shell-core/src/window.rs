@@ -4,7 +4,7 @@
 //! how the window is *drawn*; hit-testing always uses the real rect so input
 //! stays stable mid-animation.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::font::{draw_text, measure};
@@ -56,6 +56,7 @@ pub enum Anim {
     Launch, // grow from dock then settle
 }
 
+#[repr(C)]
 pub struct Window {
     pub kind: Kind,
     pub x: i32,
@@ -80,6 +81,8 @@ pub struct Window {
     pub anim: Option<(Anim, u64, u64)>,
     // Space/workspace this window belongs to
     pub space_id: u8,
+    // Dynamic console lines for Terminal
+    pub terminal_lines: Vec<String>,
 }
 
 impl Window {
@@ -104,6 +107,7 @@ impl Window {
             saved: None,
             anim: None,
             space_id: 0,
+            terminal_lines: Vec::new(),
         }
     }
 }
@@ -500,24 +504,55 @@ impl Window {
         _ww: u32,
         _hh: u32,
     ) {
-        let lines = [
-            "ziqa> status",
-            "Shell: host preview",
-            "Backend: host",
-            "Kernel: not loaded",
-            "Display: 1024x768 XRGB8888",
-        ];
         let mut yy = y + TITLE_H as i32 + CONTENT_PAD_Y;
-        for l in lines {
+        let max_chars = ((_ww - 16) / 8).max(1) as usize;
+
+        let mut lines_to_draw = Vec::new();
+        if self.terminal_lines.is_empty() {
+            let lines = [
+                "ziqa> status",
+                "Shell: YOU Shell",
+                "Backend: framebuffer",
+                "Input: connected",
+                "Display: XRGB8888",
+            ];
+            for l in lines {
+                lines_to_draw.push(l.to_string());
+            }
+        } else {
+            for line in self.terminal_lines.iter() {
+                let mut s = line.as_str();
+                while !s.is_empty() {
+                    let mut len = s.len().min(max_chars);
+                    // Ensure we don't slice in the middle of a multi-byte UTF-8 char
+                    while len > 0 && !s.is_char_boundary(len) {
+                        len -= 1;
+                    }
+                    if len == 0 { break; }
+                    lines_to_draw.push(s[..len].to_string());
+                    s = &s[len..];
+                }
+            }
+        }
+
+        // Only draw the last N lines that fit in the window height
+        let max_visible_lines = ((_hh - TITLE_H - 16) as i32 / CONTENT_LINE_H).max(1) as usize;
+        let len = lines_to_draw.len();
+        let start_idx = if len > max_visible_lines { len - max_visible_lines } else { 0 };
+
+        for l in &lines_to_draw[start_idx..] {
             draw_text(fb, w, h, font, x + CONTENT_PAD_X, yy, l, TEXT_MAIN);
             yy += CONTENT_LINE_H;
         }
+
+        // Draw cursor at the end of the last line
+        let last_line = lines_to_draw.last().map(|s| s.as_str()).unwrap_or("");
         draw_text(
             fb,
             w,
             h,
             font,
-            x + 8 + measure("ziqa> status"),
+            x + CONTENT_PAD_X + (last_line.len() * 8) as i32,
             yy - CONTENT_LINE_H,
             "_",
             CURSOR,

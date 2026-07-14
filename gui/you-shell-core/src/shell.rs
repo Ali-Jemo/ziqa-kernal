@@ -12,7 +12,9 @@ use crate::theme::*;
 use crate::window::{Anim, Kind, Window};
 use crate::{
     DisplayBackend, InputBackend, TimeBackend, ZiqaInputEvent, EVENT_KEY, EVENT_MOUSE_BTN,
-    EVENT_MOUSE_MOVE, MOUSE_BTN_LEFT,
+    EVENT_MOUSE_MOVE, MOUSE_BTN_LEFT, SCANCODE_H, SCANCODE_J, SCANCODE_K, SCANCODE_L,
+    SCANCODE_LEFT_GUI, SCANCODE_NUM_0, SCANCODE_NUM_1, SCANCODE_NUM_9, SCANCODE_RIGHT_GUI,
+    SCANCODE_SPACE, SCANCODE_TAB,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -27,6 +29,7 @@ pub enum SpaceKind {
 /// Cursor mode used for rendering. The shell derives this from pointer state
 /// (drag/resize/hover) unless an app overrides it via `set_cursor_mode`
 /// (Text/Loading/Denied).
+#[repr(C)]
 pub struct Shell {
     cursor_x: i32,
     cursor_y: i32,
@@ -46,7 +49,7 @@ pub struct Shell {
     wobble_amp: u32,
     wobble_phase: u8,
     cursor_override: Option<CursorMode>,
-    windows: Vec<Window>,
+    pub windows: Vec<Window>,
     focused: usize,
     dragging: Option<usize>,
     resizing: Option<usize>,
@@ -258,96 +261,48 @@ impl Shell {
     }
 
     fn handle_key(&mut self, code: i64, down: bool, _now_ns: u64) {
-        // SDL keycodes/scancodes: Super 125/126, Tab 43, J 13/106, K 14/107, H 11/104, L 15/108, Space 44, 0..9 below.
         match code {
-            125 | 126 => {
-                // Super (LGUI/RGUI)
+            SCANCODE_LEFT_GUI | SCANCODE_RIGHT_GUI => {
                 self.super_held = down;
                 if !down && self.space_map_open {
                     self.space_map_open = false;
                 }
             }
-            43 => {
-                // Tab
+            SCANCODE_TAB => {
                 if self.super_held && down {
                     self.space_map_open = true;
                 }
             }
-            39 => {
+            SCANCODE_NUM_0 => {
                 if self.super_held && down {
                     self.switch_space(0);
                 }
-            } // 0
-            30 => {
+            }
+            SCANCODE_NUM_1..=SCANCODE_NUM_9 => {
                 if self.super_held && down {
-                    self.switch_space(1);
+                    self.switch_space((code - SCANCODE_NUM_1 + 1) as u8);
                 }
-            } // 1
-            31 => {
-                if self.super_held && down {
-                    self.switch_space(2);
-                }
-            } // 2
-            32 => {
-                if self.super_held && down {
-                    self.switch_space(3);
-                }
-            } // 3
-            33 => {
-                if self.super_held && down {
-                    self.switch_space(4);
-                }
-            } // 4
-            34 => {
-                if self.super_held && down {
-                    self.switch_space(5);
-                }
-            } // 5
-            35 => {
-                if self.super_held && down {
-                    self.switch_space(6);
-                }
-            } // 6
-            36 => {
-                if self.super_held && down {
-                    self.switch_space(7);
-                }
-            } // 7
-            37 => {
-                if self.super_held && down {
-                    self.switch_space(8);
-                }
-            } // 8
-            38 => {
-                if self.super_held && down {
-                    self.switch_space(9);
-                }
-            } // 9
-            13 | 106 => {
+            }
+            SCANCODE_J | SCANCODE_SPACE => {
                 if self.super_held && down {
                     self.focus_tile(1);
                 }
-            } // J
-            14 | 107 => {
+            }
+            SCANCODE_K => {
                 if self.super_held && down {
                     self.focus_tile(-1);
                 }
-            } // K
-            44 => {
-                if self.super_held && down {
-                    self.focus_tile(1);
-                }
-            } // Space
-            11 | 104 => {
+            }
+            SCANCODE_H => {
                 if self.super_held && down {
                     self.adjust_master_split(-1);
                 }
-            } // H
-            15 | 108 => {
+            }
+            SCANCODE_L => {
                 if self.super_held && down {
                     self.adjust_master_split(1);
                 }
-            } // L
+            }
             _ => {}
         }
     }
@@ -1912,14 +1867,14 @@ mod tests {
         assert_eq!(shell.windows[terminal].kind, Kind::Terminal);
         assert_eq!(shell.windows[terminal].x, TILE_GAP as i32);
 
-        shell.handle_key(125, true, 0);
-        shell.handle_key(13, true, 0);
+        shell.handle_key(SCANCODE_LEFT_GUI, true, 0);
+        shell.handle_key(SCANCODE_J, true, 0);
         shell.apply_tiling(w, h);
         let files = shell.focused;
         assert_eq!(shell.windows[files].kind, Kind::Files);
         assert_eq!(shell.windows[files].x, TILE_GAP as i32);
 
-        shell.handle_key(14, true, 0);
+        shell.handle_key(SCANCODE_K, true, 0);
         shell.apply_tiling(w, h);
         let terminal = shell.focused;
         assert_eq!(shell.windows[terminal].kind, Kind::Terminal);
@@ -1934,14 +1889,14 @@ mod tests {
         shell.apply_tiling(w, h);
         let base_w = shell.windows[shell.focused].w;
 
-        shell.handle_key(125, true, 0);
-        shell.handle_key(15, true, 0);
+        shell.handle_key(SCANCODE_LEFT_GUI, true, 0);
+        shell.handle_key(SCANCODE_L, true, 0);
         shell.apply_tiling(w, h);
         let wider = shell.windows[shell.focused].w;
         assert!(wider > base_w, "Super+L widens master tile");
 
-        shell.handle_key(11, true, 0);
-        shell.handle_key(11, true, 0);
+        shell.handle_key(SCANCODE_H, true, 0);
+        shell.handle_key(SCANCODE_H, true, 0);
         shell.apply_tiling(w, h);
         let narrower = shell.windows[shell.focused].w;
         assert!(narrower < wider, "Super+H narrows master tile");

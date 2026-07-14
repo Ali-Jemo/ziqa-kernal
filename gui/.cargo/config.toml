@@ -1,5 +1,2 @@
-# gui workspace builds for the host (desktop), NOT the kernel target set by
-# the repo-root .cargo/config.toml. This keeps YOU Shell host preview a normal
-# Linux app — no bootimage, no freestanding target.
-[build]
-target = "x86_64-unknown-linux-gnu"
+# Empty configuration to prevent cargo target overrides for path dependencies.
+# The host preview defaults to the host target automatically.

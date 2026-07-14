@@ -1128,8 +1128,19 @@ impl Scheduler {
             proc.kernel_stack_top = top;
             proc.state = ProcessState::Running;
 
+            let proc_arc = Arc::new(Mutex::new(proc));
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut p = proc_arc.lock();
+                let new_proc_ptr = &mut *p as *mut Process as u64;
+                crate::arch::x86_64::per_cpu::current_cpu()
+                    .current_process_raw
+                    .store(new_proc_ptr, core::sync::atomic::Ordering::Relaxed);
+            }
+
             let mut table = self.process_table.write();
-            table.tasks.insert(pid, Arc::new(Mutex::new(proc)));
+            table.tasks.insert(pid, proc_arc);
             self.set_current_pid(Some(pid));
         });
     }

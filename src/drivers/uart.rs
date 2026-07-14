@@ -27,6 +27,28 @@ impl<'a> core::fmt::Write for SerialWrapper<'a> {
     }
 }
 
+lazy_static! {
+    pub static ref CONSOLE_OUT: Mutex<alloc::vec::Vec<u8>> = Mutex::new(alloc::vec::Vec::new());
+}
+
+pub fn append_console_out(data: &[u8]) {
+    let mut buf = CONSOLE_OUT.lock();
+    buf.extend_from_slice(data);
+    if buf.len() > 8192 {
+        let keep = 4096;
+        let remove = buf.len() - keep;
+        buf.drain(0..remove);
+    }
+}
+
+struct ConsoleOutWrapper;
+impl core::fmt::Write for ConsoleOutWrapper {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        append_console_out(s.as_bytes());
+        Ok(())
+    }
+}
+
 #[doc(hidden)]
 pub fn _print(args: ::core::fmt::Arguments) {
     use core::fmt::Write;
@@ -38,6 +60,10 @@ pub fn _print(args: ::core::fmt::Arguments) {
         let mut serial = SERIAL1.lock();
         let mut wrapper = SerialWrapper(&mut serial);
         wrapper.write_fmt(args).expect("Printing to serial failed");
+
+        // Also write to the global console output buffer for the GUI Terminal
+        let mut console_out = ConsoleOutWrapper;
+        let _ = console_out.write_fmt(args);
 
         if VGA_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
             crate::drivers::vga::WRITER.lock().write_fmt(args).unwrap();

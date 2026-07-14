@@ -535,6 +535,62 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         return map_redox_anonymous(ctx, map);
     }
 
+    // Option A: Check if this file descriptor is a window scheme handle and map its SHM instead of BGA
+    let mut shm_id_opt = None;
+    if let Some(desc) = ctx.process.fds.get(fd) {
+        if let crate::process::FdTarget::Scheme(_, handle_id) = desc.target {
+            if let Some(path_bytes) = ctx.process.fds.path_of(fd) {
+                if let Ok(path) = core::str::from_utf8(path_bytes) {
+                    if path.starts_with("orbital:") || path.starts_with("display:") || path.starts_with("display_v2:") {
+                        let windows = crate::scheme::orbital_bridge::WINDOWS.lock();
+                        if let Some(w) = windows.get(&handle_id) {
+                            shm_id_opt = Some(w.lock().shm_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(shm_id) = shm_id_opt {
+        if shm_id > 0 {
+            let res = crate::ipc::shm::SHM.lock().attach(shm_id, ctx.process.pid);
+            match res {
+                Ok(vaddr) => {
+                    let size = crate::ipc::shm::SHM.lock().get_region(shm_id).map(|r| r.size).unwrap_or(0);
+                    ctx.process.add_region(crate::process::vma::Vma {
+                        start: crate::memory::VirtAddr::new(vaddr),
+                        end: crate::memory::VirtAddr::new(vaddr + size as u64),
+                        flags: crate::memory::paging::MemoryRegionFlags {
+                            readable: true,
+                            writable: true,
+                            executable: false,
+                            user_accessible: true,
+                            copy_on_write: false,
+                        },
+                        is_file_backed: false,
+                        file_path: None,
+                        file_offset: 0,
+                        file_size: 0,
+                        bco_hook: None,
+                    });
+                    println!("[SYS_FMAP] SUCCESS: attached window shm_id={} at user address {:#x}", shm_id, vaddr);
+                    return Ok(vaddr);
+                }
+                Err(crate::abi::AbiError::Other("SHM slot already mapped")) => {
+                    // Statically, the virtual address slot for a shm_id is 0x8000_0000 + (id * 16MB)
+                    let vaddr = 0x8000_0000 + (shm_id as u64 * 0x100_0000);
+                    println!("[SYS_FMAP] SUCCESS: window shm_id={} already attached; returning existing address {:#x}", shm_id, vaddr);
+                    return Ok(vaddr);
+                }
+                Err(e) => {
+                    println!("[SYS_FMAP] ERROR: failed to attach window shm_id={}: {:?}", shm_id, e);
+                    return Ok(neg_errno(ERR_ENOMEM));
+                }
+            }
+        }
+    }
+
     // Orbital's ziqa-bga-direct path calls fmap on fd 0.  Treat any
     // non-anonymous fmap as the current display framebuffer until ZiqaKernel
     // has real file-backed mmap support.
