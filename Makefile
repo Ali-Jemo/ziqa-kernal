@@ -2,7 +2,7 @@
 
 SHELL := /bin/zsh
 
-.PHONY: build run run-gui run-headless run-vnc clean test profile fat-disk
+.PHONY: build run run-gui run-headless run-vnc clean test profile fat-disk ul-test
 # Ensure rustup nightly is used (distro cargo/rustc may shadow it).
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
@@ -18,11 +18,11 @@ default: build
 
 # Fast debug build
 build:
-	cargo build --bin ziqa-kernel
+	cargo build --bin ziqa-kernel --target x86_64-unknown-none
 
 # Release build
 release:
-	cargo build --release --bin ziqa-kernel
+	cargo build --release --bin ziqa-kernel --target x86_64-unknown-none
 
 # Kill any leftover QEMU from interrupted runs (avoids "Failed to get write lock")
 kill-qemu:
@@ -67,7 +67,12 @@ clean:
 
 # Test
 test:
-	cargo test
+	cargo test --target x86_64-unknown-none
+
+# Headless userland acceptance test: boots QEMU, runs a static-musl binary
+# from a FAT image and asserts its marker on the serial console.
+ul-test:
+	./scripts/ul-test.sh
 
 # Profile build (with sccache if available)
 profile:
@@ -83,11 +88,23 @@ boot-gui:
 	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage --release --target x86_64-unknown-none --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
 
 boot: build
-	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage
+	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage --target x86_64-unknown-none
+
+# Profile build (with sccache if available)
+profile:
+	rustc --version && cargo build --release --target x86_64-unknown-none
+
+# Incremental rebuild (fast after changes)
+inc:
+	cargo build --bin ziqa-kernel --incremental --target x86_64-unknown-none
 
 # Install sccache for faster rebuilds
 install-sccache:
 	cargo install sccache
+
+# Fast parallel build
+fast:
+	cargo build --bin ziqa-kernel -j $$(nproc) --target x86_64-unknown-none
 	export PATH="$$HOME/.cargo/bin:$$PATH"
 
 # Parallel build with max jobs

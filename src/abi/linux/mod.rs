@@ -20,16 +20,16 @@
 ///   - sys_uname (63)   — system identification
 pub mod elf_loader;
 
+#[cfg(feature = "ebpf")]
+pub(crate) mod ebpf;
 pub(crate) mod fs;
 pub(crate) mod memory;
 pub(crate) mod misc;
 #[cfg(feature = "net")]
 pub(crate) mod net;
-#[cfg(feature = "ebpf")]
-pub(crate) mod ebpf;
 pub(crate) mod process;
-pub(crate) mod time;
 pub(crate) mod signal;
+pub(crate) mod time;
 
 use crate::abi::syscall::SyscallContext;
 use crate::abi::usercopy::{UserSliceRo, UserSliceWo};
@@ -54,6 +54,9 @@ pub(crate) mod nr {
     pub const SYS_MPROTECT: u64 = 10;
     pub const SYS_MUNMAP: u64 = 11;
     pub const SYS_BRK: u64 = 12;
+    pub const SYS_MREMAP: u64 = 25;
+    pub const SYS_WAIT4: u64 = 61;
+    pub const SYS_SET_ROBUST_LIST: u64 = 273;
     pub const SYS_RT_SIGACTION: u64 = 13;
     pub const SYS_RT_SIGPROCMASK: u64 = 14;
     pub const SYS_RT_SIGRETURN: u64 = 15;
@@ -144,8 +147,8 @@ pub(crate) mod nr {
     pub const SYS_MKNOD: u64 = 133;
     // x32 ABI syscalls (high bit 0x20000000)
     pub const X32_BASE: u64 = 0x20000000;
-    pub const SYS_X32_IOPRIO_SET: u64 = X32_BASE + 87;  // 536870967
-    pub const SYS_X32_FORK: u64 = X32_BASE + 38;  // 536870918
+    pub const SYS_X32_IOPRIO_SET: u64 = X32_BASE + 87; // 536870967
+    pub const SYS_X32_FORK: u64 = X32_BASE + 38; // 536870918
     pub const SYS_PERSONALITY: u64 = 135;
     pub const SYS_SCHED_GETPARAM: u64 = 143;
     pub const SYS_SCHED_SETPARAM: u64 = 144;
@@ -289,7 +292,11 @@ fn sys_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
         Some(crate::process::FdTarget::PipeWrite(chan_id)) => {
             // Pipe writes require IpcChannel capability
-            if !ctx.process.capabilities.has_permission(ResourceKind::IpcChannel, true, false) {
+            if !ctx
+                .process
+                .capabilities
+                .has_permission(ResourceKind::IpcChannel, true, false)
+            {
                 return Err(AbiError::PermissionDenied);
             }
             let pid = ctx.process.pid;
@@ -299,7 +306,11 @@ fn sys_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             }
         }
         Some(crate::process::FdTarget::File(_)) | Some(crate::process::FdTarget::Scheme(_, _)) => {
-            if !ctx.process.capabilities.has_permission(ResourceKind::File, true, false) {
+            if !ctx
+                .process
+                .capabilities
+                .has_permission(ResourceKind::File, true, false)
+            {
                 return Err(AbiError::PermissionDenied);
             }
             let handle = match ctx.process.get_vfs_handle(fd) {
@@ -307,7 +318,10 @@ fn sys_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 None => return Ok((-9_i64) as u64), // -EBADF
             };
             let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
-            match crate::fs::vfs::VFS.read().write_handle(&handle, &buf, offset) {
+            match crate::fs::vfs::VFS
+                .read()
+                .write_handle(&handle, &buf, offset)
+            {
                 Ok(n) => {
                     if let Some(desc) = ctx.process.fds.get_mut(fd) {
                         desc.offset += n;
@@ -348,23 +362,25 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             }
             return Ok(n as u64);
         }
-        Some(crate::process::FdTarget::PipeRead(chan_id)) => {
-            match crate::ipc::recv(chan_id) {
-                Ok(msg) => {
-                    let n = msg.len.min(count);
-                    if n > 0 {
-                        UserSliceWo::wo(ctx.args[1], n)
-                            .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
-                            .copy_from_slice(&msg.data[..n])
-                            .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
-                    }
-                    return Ok(n as u64);
+        Some(crate::process::FdTarget::PipeRead(chan_id)) => match crate::ipc::recv(chan_id) {
+            Ok(msg) => {
+                let n = msg.len.min(count);
+                if n > 0 {
+                    UserSliceWo::wo(ctx.args[1], n)
+                        .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
+                        .copy_from_slice(&msg.data[..n])
+                        .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
                 }
-                Err(_) => return Ok(0),
+                return Ok(n as u64);
             }
-        }
+            Err(_) => return Ok(0),
+        },
         Some(crate::process::FdTarget::File(_)) | Some(crate::process::FdTarget::Scheme(_, _)) => {
-            if !ctx.process.capabilities.has_permission(ResourceKind::File, false, false) {
+            if !ctx
+                .process
+                .capabilities
+                .has_permission(ResourceKind::File, false, false)
+            {
                 return Err(AbiError::PermissionDenied);
             }
             let handle = match ctx.process.get_vfs_handle(fd) {
@@ -372,9 +388,12 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 None => return Ok((-9_i64) as u64), // -EBADF
             };
             let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
-            
+
             let mut tmp = alloc::vec![0u8; count];
-            match crate::fs::vfs::VFS.read().read_handle(&handle, &mut tmp, offset) {
+            match crate::fs::vfs::VFS
+                .read()
+                .read_handle(&handle, &mut tmp, offset)
+            {
                 Ok(n) => {
                     if let Some(desc) = ctx.process.fds.get_mut(fd) {
                         desc.offset += n;
@@ -412,14 +431,14 @@ fn sys_exit(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 fn sys_brk(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let new_brk = ctx.args[0];
     let old_brk = ctx.process.brk;
-    
+
     // Query current brk (new_brk == 0 or less than heap start)
     if new_brk == 0 || new_brk < 0x2000_0000 {
         return Ok(old_brk);
     }
-    
+
     let aligned_new_brk = (new_brk + 0xFFF) & !0xFFF;
-    
+
     // Map pages for expanded heap
     if aligned_new_brk > old_brk {
         if let Err(e) = crate::memory::paging::handle_brk(
@@ -431,7 +450,7 @@ fn sys_brk(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             return Ok(old_brk); // Return old brk on failure
         }
     }
-    
+
     ctx.process.brk = aligned_new_brk;
     Ok(aligned_new_brk)
 }
@@ -445,7 +464,14 @@ fn sys_getpid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// Writes a Linux utsname struct (6 × 65-byte null-terminated fields):
 ///   sysname, nodename, release, version, machine, domainname
 fn sys_uname(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fields: &[&[u8]] = &[b"Linux", b"ziqa", b"6.1.0-ziqa", b"#1 SMP ZiqaKernel", b"x86_64", b"(none)"];
+    let fields: &[&[u8]] = &[
+        b"Linux",
+        b"ziqa",
+        b"6.1.0-ziqa",
+        b"#1 SMP ZiqaKernel",
+        b"x86_64",
+        b"(none)",
+    ];
     let mut buf = [0u8; 390]; // 6 × 65
     for (i, s) in fields.iter().enumerate() {
         let n = s.len().min(64);
@@ -469,44 +495,135 @@ fn sys_msync(_ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(0)
 }
 
-
 /// sys_mmap — handled by core dispatcher; this is a fallback
 fn sys_mmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // Check Memory capability before mapping
-    if !ctx.process.capabilities.has_permission(ResourceKind::Memory, false, false) {
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::Memory, false, false)
+    {
         return Err(AbiError::PermissionDenied);
     }
 
-    let length = ctx.args[1] as usize;
+    let raw_len = ctx.args[1] as usize;
     let prot = ctx.args[2];
     let flags = ctx.args[3];
-    
-    if length == 0 {
+    let fd = ctx.args[4] as i64;
+    let offset = ctx.args[5];
+
+    if raw_len == 0 {
         return Ok((-22_i64) as u64); // -EINVAL
     }
-    
-    let is_anonymous = (flags & 0x20) != 0; // MAP_ANONYMOUS
-    
-    let start_hint = crate::memory::VirtAddr::new(ctx.args[0]);
-    let base = crate::process::vma::find_free_range(&ctx.process.vmas, length, start_hint)
-        .ok_or(AbiError::Other("mmap: no free address space"))?;
+    let length = raw_len.saturating_add(0xFFF) & !0xFFF;
+
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    let is_fixed = (flags & MAP_FIXED) != 0;
+    let is_anonymous = (flags & MAP_ANONYMOUS) != 0 || fd < 0;
+
+    let base = if is_fixed {
+        if ctx.args[0] & 0xFFF != 0 {
+            return Ok((-22_i64) as u64); // -EINVAL
+        }
+        crate::memory::VirtAddr::new(ctx.args[0])
+    } else {
+        let start_hint = crate::memory::VirtAddr::new(ctx.args[0]);
+        crate::process::vma::find_free_range(&ctx.process.vmas, length, start_hint)
+            .ok_or(AbiError::Other("mmap: no free address space"))?
+    };
+
+    if base.as_u64().saturating_add(length as u64) > 0x0000_7FFF_FFFF_FFFF {
+        return Ok((-12_i64) as u64); // -ENOMEM
+    }
+
+    // MAP_FIXED replaces whatever occupied the range; drop the stale VMAs.
+    // Page-table entries are left in place — callers (musl's loader) use
+    // MAP_FIXED over PROT_NONE reservations that have no pages yet.
+    if is_fixed {
+        let (start, end) = (base.as_u64(), base.as_u64() + length as u64);
+        ctx.process
+            .vmas
+            .retain(|v| v.end.as_u64() <= start || v.start.as_u64() >= end);
+    }
+
+    let (file_path, file_size, file_offset) = if is_anonymous {
+        (None, 0, 0)
+    } else {
+        match ctx
+            .process
+            .fds
+            .path_of(fd as usize)
+            .and_then(|p| core::str::from_utf8(p).ok())
+        {
+            Some(path) => {
+                let size = crate::fs::vfs::VFS.read().file_size(path).unwrap_or(0);
+                (
+                    Some(alloc::string::String::from(path)),
+                    size,
+                    offset & !0xFFF,
+                )
+            }
+            None => (None, 0, 0),
+        }
+    };
 
     let region_flags = prot_to_region_flags(prot);
-    
+
     ctx.process.add_region(Vma {
         start: base,
         end: base + length as u64,
         flags: region_flags,
         is_file_backed: !is_anonymous,
-        file_path: None,
-        file_offset: 0,
-        file_size: 0,
+        file_path,
+        file_offset,
+        file_size: file_size as u64,
         bco_hook: None,
     });
-    
+
     Ok(base.as_u64())
 }
 
+/// mremap(old, old_size, new_size, flags[, new_addr]).
+///
+/// Only in-place grow/shrink is supported; libc falls back to
+/// malloc+memcpy+free when this returns -ENOMEM.
+fn sys_mremap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let old_addr = ctx.args[0];
+    let old_size = (ctx.args[1] as usize).saturating_add(0xFFF) & !0xFFF;
+    let new_size = (ctx.args[2] as usize).saturating_add(0xFFF) & !0xFFF;
+    if old_addr == 0 || new_size == 0 || old_size == 0 {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+
+    let start = crate::memory::VirtAddr::new(old_addr);
+    let Some(idx) = ctx.process.vmas.iter().position(|v| v.start == start) else {
+        return Ok((-22_i64) as u64); // -EINVAL
+    };
+
+    if new_size <= old_size {
+        ctx.process.vmas[idx].end = start + new_size as u64;
+        return Ok(old_addr);
+    }
+
+    let new_end = old_addr.saturating_add(new_size as u64);
+    let old_end = old_addr.saturating_add(old_size as u64);
+    let overlaps = ctx.process.vmas.iter().enumerate().any(|(i, v)| {
+        i != idx && v.start.as_u64() < new_end && v.end.as_u64() > old_end
+    });
+    if !overlaps && new_end <= 0x0000_7FFF_FFFF_FFFF {
+        ctx.process.vmas[idx].end = crate::memory::VirtAddr::new(new_end);
+        return Ok(old_addr);
+    }
+
+    Ok((-12_i64) as u64) // -ENOMEM
+}
+
+/// set_robust_list(head, len): retained for future owner-death handling.
+fn sys_set_robust_list(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    ctx.process.robust_list_head = ctx.args[0];
+    Ok(0)
+}
 
 
 /// Convert Linux PROT flags to MemoryRegionFlags
@@ -525,20 +642,22 @@ fn prot_to_region_flags(prot: u64) -> crate::memory::paging::MemoryRegionFlags {
 /// Create an OffsetPageTable for the given root frame (or current CR3 if None).
 unsafe fn mapper_for_root(
     root_frame: Option<x86_64::structures::paging::PhysFrame>,
-) -> x86_64::structures::paging::mapper::OffsetPageTable<'static> { unsafe {
-    use crate::memory::paging::phys_offset;
-    use x86_64::structures::paging::mapper::OffsetPageTable;
+) -> x86_64::structures::paging::mapper::OffsetPageTable<'static> {
+    unsafe {
+        use crate::memory::paging::phys_offset;
+        use x86_64::structures::paging::mapper::OffsetPageTable;
 
-    let po = phys_offset();
-    match root_frame {
-        Some(frame) => {
-            let l4_virt = po + frame.start_address().as_u64();
-            let l4 = &mut *(l4_virt.as_mut_ptr());
-            OffsetPageTable::new(l4, po)
+        let po = phys_offset();
+        match root_frame {
+            Some(frame) => {
+                let l4_virt = po + frame.start_address().as_u64();
+                let l4 = &mut *(l4_virt.as_mut_ptr());
+                OffsetPageTable::new(l4, po)
+            }
+            None => crate::memory::paging::current_mapper(),
         }
-        None => crate::memory::paging::current_mapper(),
     }
-}}
+}
 
 /// Apply new page-table flags to every mapped page in [start, end).
 /// Skips unmapped pages (demand paging will use the VMA flags).
@@ -548,8 +667,8 @@ fn update_range_page_flags(
     end: u64,
     pte_flags: x86_64::structures::paging::PageTableFlags,
 ) {
-    use x86_64::structures::paging::{Mapper, Page, Size4KiB, Translate};
     use x86_64::VirtAddr;
+    use x86_64::structures::paging::{Mapper, Page, Size4KiB, Translate};
 
     let mut mapper = unsafe { mapper_for_root(root_frame) };
 
@@ -568,8 +687,8 @@ fn unmap_range_pages(
     start: u64,
     end: u64,
 ) {
-    use x86_64::structures::paging::{Mapper, Page, Size4KiB, Translate};
     use x86_64::VirtAddr;
+    use x86_64::structures::paging::{Mapper, Page, Size4KiB, Translate};
 
     let mut mapper = unsafe { mapper_for_root(root_frame) };
 
@@ -597,7 +716,11 @@ fn sys_mprotect(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // Align to page boundaries
     let start_addr = addr & !0xFFF;
     let range_end = addr + len;
-    let end_addr = if range_end == 0 { 0xFFFF_FFFF_FFFF_F000 } else { (range_end + 0xFFF) & !0xFFF };
+    let end_addr = if range_end == 0 {
+        0xFFFF_FFFF_FFFF_F000
+    } else {
+        (range_end + 0xFFF) & !0xFFF
+    };
     if start_addr >= end_addr || len == 0 {
         return Ok((-22i64) as u64); // -EINVAL
     }
@@ -733,12 +856,12 @@ fn sys_fstat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     };
 
     let mut stat = [0u8; 72];
-    stat[0..8].copy_from_slice(&1u64.to_ne_bytes());       // st_dev
+    stat[0..8].copy_from_slice(&1u64.to_ne_bytes()); // st_dev
     stat[8..16].copy_from_slice(&(fd as u64).to_ne_bytes()); // st_ino
-    stat[16..24].copy_from_slice(&1u64.to_ne_bytes());     // st_nlink
-    stat[24..28].copy_from_slice(&mode.to_ne_bytes());     // st_mode
-    stat[48..56].copy_from_slice(&size.to_ne_bytes());     // st_size
-    stat[56..64].copy_from_slice(&4096u64.to_ne_bytes());   // st_blksize
+    stat[16..24].copy_from_slice(&1u64.to_ne_bytes()); // st_nlink
+    stat[24..28].copy_from_slice(&mode.to_ne_bytes()); // st_mode
+    stat[48..56].copy_from_slice(&size.to_ne_bytes()); // st_size
+    stat[56..64].copy_from_slice(&4096u64.to_ne_bytes()); // st_blksize
     stat[64..72].copy_from_slice(&((size + 511) / 512).to_ne_bytes()); // st_blocks
     UserSliceWo::wo(ctx.args[1], 72)
         .map_err(|_| AbiError::Other("EFAULT"))?
@@ -758,7 +881,11 @@ fn sys_ioctl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
 
     // All other ioctls require DeviceIo capability
-    if !ctx.process.capabilities.has_permission(ResourceKind::DeviceIo, true, false) {
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::DeviceIo, true, false)
+    {
         return Err(AbiError::PermissionDenied);
     }
 
@@ -799,12 +926,18 @@ fn sys_writev(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
 
         let base = u64::from_ne_bytes([
-            iov_buf[0], iov_buf[1], iov_buf[2], iov_buf[3],
-            iov_buf[4], iov_buf[5], iov_buf[6], iov_buf[7],
+            iov_buf[0], iov_buf[1], iov_buf[2], iov_buf[3], iov_buf[4], iov_buf[5], iov_buf[6],
+            iov_buf[7],
         ]);
         let len = u64::from_ne_bytes([
-            iov_buf[8], iov_buf[9], iov_buf[10], iov_buf[11],
-            iov_buf[12], iov_buf[13], iov_buf[14], iov_buf[15],
+            iov_buf[8],
+            iov_buf[9],
+            iov_buf[10],
+            iov_buf[11],
+            iov_buf[12],
+            iov_buf[13],
+            iov_buf[14],
+            iov_buf[15],
         ]) as usize;
         if len == 0 || base == 0 {
             continue;
@@ -844,7 +977,11 @@ fn sys_access(_ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_open(pathname, flags, mode) → fd/-ENOENT
 fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // Enforcement: Check File capability for all open calls
-    if !ctx.process.capabilities.has_permission(ResourceKind::File, false, false) {
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::File, false, false)
+    {
         return Err(AbiError::PermissionDenied);
     }
 
@@ -861,7 +998,7 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             Some(pos) => {
                 let mut s = alloc::string::String::from(&rest[..pos]);
                 s.push(':');
-                s.push_str(&rest[pos+1..]);
+                s.push_str(&rest[pos + 1..]);
                 s
             }
             None => {
@@ -875,10 +1012,17 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     };
 
     // NEW: Check for Redox-style Scheme prefix first (e.g. "debug:", "pipe:")
-    if let Some(res) = crate::fs::vfs::VFS.read().handle_scheme(&translated_path, flags as usize) {
+    if let Some(res) = crate::fs::vfs::VFS
+        .read()
+        .handle_scheme(&translated_path, flags as usize)
+    {
         match res {
             Ok(id) => {
-                let fd = ctx.process.fds.alloc_scheme(translated_path.as_bytes(), flags, id).ok_or(AbiError::Other("EMFILE"))?;
+                let fd = ctx
+                    .process
+                    .fds
+                    .alloc_scheme(translated_path.as_bytes(), flags, id)
+                    .ok_or(AbiError::Other("EMFILE"))?;
                 return Ok(fd as u64);
             }
             Err(e) => return Err(e),
@@ -922,7 +1066,11 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             .read_raw(&translated_path, &mut [0u8; 1], 0)
             .is_ok()
     {
-        let fd = ctx.process.fds.alloc_file(translated_path.as_bytes(), flags).ok_or(AbiError::Other("EMFILE"))?;
+        let fd = ctx
+            .process
+            .fds
+            .alloc_file(translated_path.as_bytes(), flags)
+            .ok_or(AbiError::Other("EMFILE"))?;
         return Ok(fd as u64);
     }
     Ok((-2_i64) as u64) // -ENOENT
@@ -1062,7 +1210,13 @@ fn sys_pipe2(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_pipe(pipefd[2]) → 0
 /// pipefd is a *mut [i32; 2] in user memory: [read_fd, write_fd]
 fn sys_pipe(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::IpcChannel, true, false) { return Err(AbiError::PermissionDenied); }
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::IpcChannel, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
 
     let chan_id = match crate::ipc::create_channel() {
         Some(id) => id,
@@ -1130,8 +1284,8 @@ fn sys_chdir(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 fn sys_kill(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let target_pid = ctx.args[0];
     let signum = ctx.args[1] as u8;
-    let ok = crate::process::scheduler::SCHEDULER
-        .send_signal(crate::process::Pid(target_pid), signum);
+    let ok =
+        crate::process::scheduler::SCHEDULER.send_signal(crate::process::Pid(target_pid), signum);
     if ok {
         println!("[Linux ABI] kill(pid={}, sig={}) → 0", target_pid, signum);
         Ok(0)
@@ -1146,7 +1300,7 @@ fn sys_waitpid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let child_pid = ctx.args[0] as i64;
     let options = ctx.args[2] as i32;
     let parent = ctx.process.pid;
-    match crate::process::scheduler::SCHEDULER.waitpid(parent, child_pid, options) {
+    match crate::process::scheduler::SCHEDULER.waitpid_blocking(parent, child_pid, options) {
         Some((pid, code)) => {
             if ctx.args[1] != 0 {
                 let status = (code as i32 & 0xFF) << 8;
@@ -1158,7 +1312,13 @@ fn sys_waitpid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             println!("[Linux ABI] waitpid → child {} exited with {}", pid.0, code);
             Ok(pid.0)
         }
-        None => Ok((-10_i64) as u64), // -ECHILD
+        None => {
+            if options & 1 != 0 && crate::process::scheduler::SCHEDULER.has_child(parent, child_pid)
+            {
+                return Ok(0); // WNOHANG: children still running
+            }
+            Ok((-10_i64) as u64) // -ECHILD
+        }
     }
 }
 
@@ -1192,36 +1352,126 @@ fn sys_nanosleep(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(0)
 }
 
-/// sys_poll(fds, nfds, timeout_ms) → 0 (timeout) or >0 (ready fds)
+/// sys_poll(fds, nfds, timeout_ms) → count of ready fds
+///
+/// pollfd layout (8 bytes): { i32 fd; i16 events; i16 revents }.
+/// readiness per FdTarget: stdin → keyboard buffer, pipes → IPC ring state,
+/// files → always ready, stdout/stderr → always writable.
 fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let nfds = ctx.args[1] as usize;
-    let timeout_ms = ctx.args[2] as i64;
+    use crate::process::FdTarget;
 
-    // For now, just check stdin (fd=0) for readability
-    // In a real implementation, we'd iterate over all fds
-    if nfds > 0 {
-        // Check if we have data on stdin
-        let mut tmp = [0u8; 256];
-        let n = crate::drivers::keyboard::read_stdin(&mut tmp);
-        if n > 0 {
-            return Ok(1); // One fd ready
-        }
+    const POLLIN: u16 = 0x001;
+    const POLLPRI: u16 = 0x002;
+    const POLLOUT: u16 = 0x004;
+    const POLLNVAL: u16 = 0x020;
+    const MAX_POLL_FDS: usize = 1024;
+
+    let fds_ptr = ctx.args[0];
+    let nfds = (ctx.args[1] as usize).min(MAX_POLL_FDS);
+    let timeout_ms = ctx.args[2] as i32;
+    if nfds == 0 {
+        return Ok(0);
     }
 
-    // Handle timeout
-    if timeout_ms > 0 {
-        crate::timer::sleep_ms(ctx.process.pid, timeout_ms as u64);
-        // Blocking poll must yield like nanosleep/futex; otherwise the
-        // process is marked Blocked but never descheduled.
+    let mut raw = alloc::vec![0u8; nfds * 8];
+    UserSliceRo::ro(fds_ptr, raw.len())
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_to_slice(&mut raw)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+
+    let mut remaining_ms: i64 = timeout_ms as i64;
+    loop {
+        let mut ready = 0u64;
+        for i in 0..nfds {
+            let off = i * 8;
+            let fd = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            let events = u16::from_le_bytes(raw[off + 4..off + 6].try_into().unwrap());
+            let mut revents: u16 = 0;
+
+            if fd >= 0 {
+                match ctx.process.fds.get(fd as usize) {
+                    None => revents = POLLNVAL,
+                    Some(desc) => {
+                        let mut mask: u16 = 0;
+                        match desc.target {
+                            FdTarget::Stdin => {
+                                if crate::drivers::keyboard::has_input() {
+                                    mask |= POLLIN;
+                                }
+                            }
+                            FdTarget::Stdout | FdTarget::Stderr => {
+                                mask |= POLLOUT;
+                            }
+                            FdTarget::PipeRead(chan) => {
+                                if !crate::ipc::channel_is_empty(chan) {
+                                    mask |= POLLIN;
+                                }
+                            }
+                            FdTarget::PipeWrite(chan) => {
+                                if !crate::ipc::channel_is_full(chan) {
+                                    mask |= POLLOUT;
+                                }
+                            }
+                            FdTarget::File(_) | FdTarget::Scheme(_, _) => {
+                                mask |= POLLIN | POLLOUT;
+                            }
+                        }
+                        // Only report bits the caller asked for; POLLNVAL is
+                        // set above regardless of events per poll(2) semantics.
+                        revents = mask & events;
+                    }
+                }
+            }
+            // fd < 0 → revents stays 0 (ignored entry)
+            if revents != 0 {
+                ready += 1;
+            }
+            raw[off + 6..off + 8].copy_from_slice(&revents.to_le_bytes());
+        }
+
+        // Always write back revents before returning.
+        let write_back = |raw: &[u8]| -> Result<(), AbiError> {
+            UserSliceWo::wo(fds_ptr, raw.len())
+                .map_err(|_| AbiError::Other("EFAULT"))?
+                .copy_from_slice(raw)
+                .map_err(|_| AbiError::Other("EFAULT"))
+        };
+
+        if ready > 0 {
+            write_back(&raw)?;
+            return Ok(ready);
+        }
+        if timeout_ms == 0 {
+            write_back(&raw)?;
+            return Ok(0);
+        }
+
+        // Block until the next timer slice, then re-evaluate. Negative
+        // timeout means wait indefinitely — 50 ms slices give event latency
+        // bounded by the timer tick without a dedicated wakeup mechanism.
+        // ponytail: no per-fd wakeup; poll latency ≤ 50 ms for infinite waits.
+        let slice = if remaining_ms < 0 {
+            50
+        } else {
+            remaining_ms.min(50)
+        };
+        crate::timer::sleep_ms(ctx.process.pid, slice as u64);
         crate::process::scheduler::SCHEDULER.schedule();
         ctx.process.state = crate::process::ProcessState::Running;
         ctx.process.timed_out = false;
-    } else if timeout_ms == 0 {
-        // poll with timeout=0 is non-blocking
+        if remaining_ms >= 0 {
+            remaining_ms -= slice;
+            if remaining_ms <= 0 {
+                write_back(&raw)?;
+                return Ok(0);
+            }
+        }
+        // Re-read the pollfd array: userspace may have changed it.
+        UserSliceRo::ro(fds_ptr, raw.len())
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_to_slice(&mut raw)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
     }
-    // timeout < 0 means wait forever (not implemented)
-
-    Ok(0) // No fds ready or timeout
 }
 
 /// sys_futex(uaddr, op, val, ...) → 0
@@ -1234,7 +1484,7 @@ fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 ///   9 = FUTEX_WAKE_BITSET - wake with bitset match
 fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     use x86_64::VirtAddr;
-    
+
     let op = ctx.args[1] as u32 & 0x7F; // mask off FUTEX_PRIVATE_FLAG
     let uaddr = ctx.args[0];
     let val = ctx.args[2] as i32;
@@ -1256,13 +1506,20 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     match op {
         0 | 5 => {
             // FUTEX_WAIT (0) or FUTEX_WAIT_BITSET (5)
-            let bitset = if op == 5 { ctx.args[5] as u32 } else { 0xFFFFFFFF };
+            let bitset = if op == 5 {
+                ctx.args[5] as u32
+            } else {
+                0xFFFFFFFF
+            };
             let timeout_ptr = ctx.args[3];
             let mut timeout_ms = None;
-            
+
             if timeout_ptr != 0 {
                 let mut ts_buf = [0u8; 16];
-                if UserSliceRo::ro(timeout_ptr, 16).and_then(|s| s.copy_to_slice(&mut ts_buf)).is_ok() {
+                if UserSliceRo::ro(timeout_ptr, 16)
+                    .and_then(|s| s.copy_to_slice(&mut ts_buf))
+                    .is_ok()
+                {
                     let tv_sec = i64::from_le_bytes(ts_buf[0..8].try_into().unwrap());
                     let tv_nsec = i64::from_le_bytes(ts_buf[8..16].try_into().unwrap());
                     let ms = (tv_sec.max(0) as u64 * 1000) + (tv_nsec.max(0) as u64 / 1_000_000);
@@ -1272,16 +1529,20 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 }
             }
 
-            let blocked = crate::sync::futex::FUTEX_MANAGER.lock().wait(phys_addr, val as u32, bitset);
+            let blocked = crate::sync::futex::FUTEX_MANAGER
+                .lock()
+                .wait(phys_addr, val as u32, bitset);
             if blocked {
                 if let Some(ms) = timeout_ms {
                     crate::timer::TIMER.lock().sleep_ms(ctx.process.pid, ms);
                 }
-                
+
                 crate::process::scheduler::SCHEDULER.schedule();
-                
+
                 if ctx.process.timed_out {
-                    crate::sync::futex::FUTEX_MANAGER.lock().cancel_wait(phys_addr, ctx.process.pid);
+                    crate::sync::futex::FUTEX_MANAGER
+                        .lock()
+                        .cancel_wait(phys_addr, ctx.process.pid);
                     return Ok((-110_i64) as u64); // -ETIMEDOUT
                 }
             } else {
@@ -1291,8 +1552,15 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
         1 | 9 => {
             // FUTEX_WAKE (1) or FUTEX_WAKE_BITSET (9)
-            let bitset = if op == 9 { ctx.args[5] as u32 } else { 0xFFFFFFFF };
-            let woken = crate::sync::futex::FUTEX_MANAGER.lock().wake(phys_addr, val as usize, bitset);
+            let bitset = if op == 9 {
+                ctx.args[5] as u32
+            } else {
+                0xFFFFFFFF
+            };
+            let woken =
+                crate::sync::futex::FUTEX_MANAGER
+                    .lock()
+                    .wake(phys_addr, val as usize, bitset);
             Ok(woken as u64)
         }
         3 | 4 => {
@@ -1317,13 +1585,19 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 Some(e) => e,
                 None => return Ok((-14_i64) as u64), // -EFAULT
             };
-            if !entry2.flags().contains(x86_64::structures::paging::PageTableFlags::PRESENT) {
+            if !entry2
+                .flags()
+                .contains(x86_64::structures::paging::PageTableFlags::PRESENT)
+            {
                 return Ok((-14_i64) as u64); // -EFAULT
             }
             let phys_addr2 = entry2.addr().as_u64() + (uaddr2 & 0xFFF);
 
             let total = crate::sync::futex::FUTEX_MANAGER.lock().requeue(
-                phys_addr, phys_addr2, val as usize, val2
+                phys_addr,
+                phys_addr2,
+                val as usize,
+                val2,
             );
             Ok(total as u64)
         }
@@ -1363,7 +1637,7 @@ fn sys_rt_sigaction(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             .copy_to_slice(&mut words)
             .map_err(|_| AbiError::Other("EFAULT"))?;
         let sa_handler = u64::from_ne_bytes(words[..8].try_into().unwrap());
-        let _sa_flags  = u64::from_ne_bytes(words[8..16].try_into().unwrap());
+        let _sa_flags = u64::from_ne_bytes(words[8..16].try_into().unwrap());
 
         let action = match sa_handler {
             0 => SignalAction::Default,
@@ -1372,8 +1646,12 @@ fn sys_rt_sigaction(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         };
 
         ctx.process.signals.set_action(signum, action);
-        crate::klog!(crate::klog::Level::Debug,
-            "rt_sigaction: sig={} handler=0x{:x}", signum, sa_handler);
+        crate::klog!(
+            crate::klog::Level::Debug,
+            "rt_sigaction: sig={} handler=0x{:x}",
+            signum,
+            sa_handler
+        );
     }
 
     Ok(0)
@@ -1404,24 +1682,26 @@ fn sys_rt_sigprocmask(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         let new_mask = u32::from_ne_bytes(words[..4].try_into().unwrap());
 
         match how {
-            0 => { // SIG_BLOCK
+            0 => {
+                // SIG_BLOCK
                 ctx.process.signals.blocked |= new_mask;
             }
-            1 => { // SIG_UNBLOCK
+            1 => {
+                // SIG_UNBLOCK
                 ctx.process.signals.blocked &= !new_mask;
             }
-            2 => { // SIG_SETMASK
+            2 => {
+                // SIG_SETMASK
                 ctx.process.signals.blocked = new_mask;
             }
             _ => return Ok((-22_i64) as u64), // -EINVAL
         }
         // Ensure unblockable signals are NOT blocked
-        ctx.process.signals.blocked &= !( (1 << (sig::SIGKILL-1)) | (1 << (sig::SIGSTOP-1)) );
+        ctx.process.signals.blocked &= !((1 << (sig::SIGKILL - 1)) | (1 << (sig::SIGSTOP - 1)));
     }
 
     Ok(0)
 }
-
 
 /// sys_clone(flags, stack, ptid, ctid, regs) → child_pid
 /// Clone flags:
@@ -1545,10 +1825,17 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         alloc::string::String::from(path_str)
     };
 
-    if let Some(res) = crate::fs::vfs::VFS.read().handle_scheme(&translated_path, flags as usize) {
+    if let Some(res) = crate::fs::vfs::VFS
+        .read()
+        .handle_scheme(&translated_path, flags as usize)
+    {
         match res {
             Ok(id) => {
-                let fd = ctx.process.fds.alloc_scheme(translated_path.as_bytes(), flags, id).ok_or(AbiError::Other("EMFILE"))?;
+                let fd = ctx
+                    .process
+                    .fds
+                    .alloc_scheme(translated_path.as_bytes(), flags, id)
+                    .ok_or(AbiError::Other("EMFILE"))?;
                 return Ok(fd as u64);
             }
             Err(e) => return Err(e),
@@ -1591,7 +1878,11 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             .read_raw(path_str, &mut [0u8; 1], 0)
             .is_ok()
     {
-        let fd = ctx.process.fds.alloc_file(path_str.as_bytes(), flags).ok_or(AbiError::Other("EMFILE"))?;
+        let fd = ctx
+            .process
+            .fds
+            .alloc_file(path_str.as_bytes(), flags)
+            .ok_or(AbiError::Other("EMFILE"))?;
         return Ok(fd as u64);
     }
     Ok((-2_i64) as u64) // -ENOENT
@@ -1601,8 +1892,7 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 fn sys_tgkill(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let tid = ctx.args[1];
     let sig = ctx.args[2] as u8;
-    let ok = crate::process::scheduler::SCHEDULER
-        .send_signal(crate::process::Pid(tid), sig);
+    let ok = crate::process::scheduler::SCHEDULER.send_signal(crate::process::Pid(tid), sig);
     if ok {
         return Ok(0);
     } else {
@@ -1702,7 +1992,13 @@ fn sys_prlimit64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_socket(domain, type, protocol) → fd
 #[cfg(feature = "net")]
 fn sys_socket(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::Network, true, false) { return Err(AbiError::PermissionDenied); }
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::Network, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
     let domain = ctx.args[0] as u32;
     let socktype = ctx.args[1] as u32;
     let protocol = ctx.args[2] as u32;
@@ -1711,14 +2007,22 @@ fn sys_socket(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         .fds
         .alloc_file(b"socket:", socktype)
         .ok_or(AbiError::Other("EMFILE"))?;
-    crate::net::socket::SOCKETS.lock().create(fd, domain, socktype, protocol);
+    crate::net::socket::SOCKETS
+        .lock()
+        .create(fd, domain, socktype, protocol);
     Ok(fd as u64)
 }
 
 /// sys_sendto(sockfd, buf, len, flags, dest_addr, addrlen) → bytes_sent
 #[cfg(feature = "net")]
 fn sys_sendto(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::Network, true, false) { return Err(AbiError::PermissionDenied); }
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::Network, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
     let fd = ctx.args[0] as usize;
     let len = ctx.args[2] as usize;
     let mut socks = crate::net::socket::SOCKETS.lock();
@@ -1750,22 +2054,25 @@ fn sys_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let fd = ctx.args[0] as usize;
     let cmd = ctx.args[1];
     let arg = ctx.args[2];
-    
+
     match cmd {
-        0 => { // F_DUPFD
+        0 => {
+            // F_DUPFD
             match ctx.process.fds.dup(fd, None) {
                 Some(newfd) => Ok(newfd as u64),
                 None => Ok((-9_i64) as u64),
             }
         }
-        1 => { // F_GETFD
+        1 => {
+            // F_GETFD
             if let Some(desc) = ctx.process.fds.get(fd) {
                 Ok((desc.flags & 0x1) as u64)
             } else {
                 Ok((-9_i64) as u64)
             }
         }
-        2 => { // F_SETFD
+        2 => {
+            // F_SETFD
             if let Some(desc) = ctx.process.fds.get_mut(fd) {
                 desc.flags = (desc.flags & !0x1) | (arg as u32 & 0x1);
                 Ok(0)
@@ -1773,14 +2080,16 @@ fn sys_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 Ok((-9_i64) as u64)
             }
         }
-        3 => { // F_GETFL
+        3 => {
+            // F_GETFL
             if let Some(desc) = ctx.process.fds.get(fd) {
                 Ok(desc.flags as u64)
             } else {
                 Ok((-9_i64) as u64)
             }
         }
-        4 => { // F_SETFL
+        4 => {
+            // F_SETFL
             if let Some(desc) = ctx.process.fds.get_mut(fd) {
                 desc.flags = arg as u32;
                 Ok(0)
@@ -1788,14 +2097,15 @@ fn sys_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 Ok((-9_i64) as u64)
             }
         }
-        1030 => { // F_DUPFD_CLOEXEC
+        1030 => {
+            // F_DUPFD_CLOEXEC
             match ctx.process.fds.dup(fd, None) {
                 Some(newfd) => {
                     if let Some(desc) = ctx.process.fds.get_mut(newfd) {
                         desc.flags |= 0x1;
                     }
                     Ok(newfd as u64)
-                },
+                }
                 None => Ok((-9_i64) as u64),
             }
         }
@@ -1806,7 +2116,13 @@ fn sys_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_recvfrom(sockfd, buf, len, flags, src_addr, addrlen) → bytes_read
 #[cfg(feature = "net")]
 fn sys_recvfrom(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::Network, true, false) { return Err(AbiError::PermissionDenied); }
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::Network, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
     let fd = ctx.args[0] as usize;
     let len = ctx.args[2] as usize;
     if ctx.args[1] == 0 || len == 0 {
@@ -1860,7 +2176,6 @@ fn sys_readlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(n as u64)
 }
 
-
 /// === NEW SYSCALLS (100+ coverage) ===
 
 /// sys_getdents64(fd, dirp, count) → bytes_written / -ENOTDIR
@@ -1881,18 +2196,20 @@ fn sys_getdents64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
 
     let entries = vfs.list_dir(path);
-    
+
     const DT_REG: u8 = 8;
     const DT_DIR: u8 = 4;
-    
+
     let mut out = alloc::vec::Vec::new();
-    
+
     // "." and ".."
     for name in [".", ".."].iter() {
         let name_bytes = name.as_bytes();
         let reclen = (19 + name_bytes.len() + 8) & !7;
-        if out.len() + reclen > count { break; }
-        
+        if out.len() + reclen > count {
+            break;
+        }
+
         let pos = out.len();
         out.resize(out.len() + reclen, 0);
         let slot = &mut out[pos..pos + reclen];
@@ -1907,9 +2224,15 @@ fn sys_getdents64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         let name = entry_path.rsplit('/').next().unwrap_or(entry_path);
         let name_bytes = name.as_bytes();
         let reclen = (19 + name_bytes.len() + 8) & !7;
-        if out.len() + reclen > count { break; }
+        if out.len() + reclen > count {
+            break;
+        }
 
-        let d_type = if vfs.is_dir(entry_path) { DT_DIR } else { DT_REG };
+        let d_type = if vfs.is_dir(entry_path) {
+            DT_DIR
+        } else {
+            DT_REG
+        };
         let pos = out.len();
         out.resize(out.len() + reclen, 0);
         let slot = &mut out[pos..pos + reclen];
@@ -1926,17 +2249,21 @@ fn sys_getdents64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             .copy_from_slice(&out)
             .map_err(|_| AbiError::Other("EFAULT"))?;
     }
-    
+
     Ok(out.len() as u64)
 }
 
 /// sys_mkdir(pathname, mode) → 0 / -EINVAL
 fn sys_mkdir(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // Enforcement: Check File capability for filesystem modification
-    if !ctx.process.capabilities.has_permission(ResourceKind::File, true, false) {
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::File, true, false)
+    {
         return Err(AbiError::PermissionDenied);
     }
-    
+
     let _mode = ctx.args[1];
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
@@ -1948,10 +2275,15 @@ fn sys_mkdir(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(0)
 }
 
-
 /// sys_rmdir(pathname) → 0 / -ENOENT
 fn sys_rmdir(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::File, true, false) { return Err(AbiError::PermissionDenied); }
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::File, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
     let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
@@ -1963,7 +2295,13 @@ fn sys_rmdir(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// sys_unlink(pathname) → 0 / -ENOENT
 fn sys_unlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::File, true, false) { return Err(AbiError::PermissionDenied); }
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::File, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
     let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
@@ -1975,7 +2313,13 @@ fn sys_unlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// sys_rename(oldpath, newpath) → 0 / -ENOENT
 fn sys_rename(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::File, true, false) { return Err(AbiError::PermissionDenied); }
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::File, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
     let old_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
     let new_buf = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
@@ -1991,7 +2335,13 @@ fn sys_rename(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_creat(pathname, mode) → fd / -ENOENT
 /// Equivalent to open(path, O_CREAT|O_WRONLY|O_TRUNC, mode)
 fn sys_creat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::File, true, false) { return Err(AbiError::PermissionDenied); }
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::File, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
     let _mode = ctx.args[1];
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
@@ -2005,7 +2355,11 @@ fn sys_creat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             vfs.create(path_str);
         }
     }
-    let fd = ctx.process.fds.alloc_file(&tmp[..n], 0x0041).ok_or(AbiError::Other("EMFILE"))?; // O_CREAT|O_WRONLY
+    let fd = ctx
+        .process
+        .fds
+        .alloc_file(&tmp[..n], 0x0041)
+        .ok_or(AbiError::Other("EMFILE"))?; // O_CREAT|O_WRONLY
     Ok(fd as u64)
 }
 
@@ -2200,7 +2554,11 @@ fn sys_epoll_create1(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     if let Some(res) = crate::fs::vfs::VFS.read().handle_scheme("event:", 0) {
         match res {
             Ok(id) => {
-                let fd = ctx.process.fds.alloc_scheme(b"event:", 0, id).ok_or(AbiError::Other("EMFILE"))?;
+                let fd = ctx
+                    .process
+                    .fds
+                    .alloc_scheme(b"event:", 0, id)
+                    .ok_or(AbiError::Other("EMFILE"))?;
                 return Ok(fd as u64);
             }
             Err(e) => return Err(e),
@@ -2211,20 +2569,32 @@ fn sys_epoll_create1(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// sys_eventfd(initval, flags) → fd
 fn sys_eventfd(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx.process.fds.alloc_file(b"eventfd:", 0).ok_or(AbiError::Other("EMFILE"))?;
+    let fd = ctx
+        .process
+        .fds
+        .alloc_file(b"eventfd:", 0)
+        .ok_or(AbiError::Other("EMFILE"))?;
     Ok(fd as u64)
 }
 /// sys_signalfd(fd, mask, flags) → fd
 fn sys_signalfd(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let _fd = ctx.args[0] as i32;
-    let fd = ctx.process.fds.alloc_file(b"signalfd:", 0).ok_or(AbiError::Other("EMFILE"))?;
+    let fd = ctx
+        .process
+        .fds
+        .alloc_file(b"signalfd:", 0)
+        .ok_or(AbiError::Other("EMFILE"))?;
     Ok(fd as u64)
 }
 
 /// sys_timerfd_create(clockid, flags) → fd
 fn sys_timerfd_create(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let _clockid = ctx.args[0];
-    let fd = ctx.process.fds.alloc_file(b"timerfd:", 0).ok_or(AbiError::Other("EMFILE"))?;
+    let fd = ctx
+        .process
+        .fds
+        .alloc_file(b"timerfd:", 0)
+        .ok_or(AbiError::Other("EMFILE"))?;
     Ok(fd as u64)
 }
 
@@ -2247,20 +2617,32 @@ fn sys_getcpu(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// sys_pidfd_open(pid, flags) → fd
 fn sys_pidfd_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx.process.fds.alloc_file(b"pidfd:", 0).ok_or(AbiError::Other("EMFILE"))?;
+    let fd = ctx
+        .process
+        .fds
+        .alloc_file(b"pidfd:", 0)
+        .ok_or(AbiError::Other("EMFILE"))?;
     Ok(fd as u64)
 }
 
 /// sys_memfd_create(name, flags) → fd
 fn sys_memfd_create(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx.process.fds.alloc_file(b"memfd:", 0).ok_or(AbiError::Other("EMFILE"))?;
+    let fd = ctx
+        .process
+        .fds
+        .alloc_file(b"memfd:", 0)
+        .ok_or(AbiError::Other("EMFILE"))?;
     Ok(fd as u64)
 }
 
 /// sys_execve(pathname, argv, envp) → -errno
 /// Replaces the current process with a new executable.
 fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if !ctx.process.capabilities.has_permission(ResourceKind::ProcessCreate, false, false) {
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::ProcessCreate, false, false)
+    {
         return Ok(-(1_i64) as u64); // -EPERM
     }
 
@@ -2271,19 +2653,28 @@ fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
     let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
 
-    // Read binary from VFS
-    let mut buf = alloc::vec![0u8; 65536];
-    let read_len = match crate::fs::vfs::VFS.read().read_raw(path_str, &mut buf, 0) {
-        Ok(n) => n,
-        Err(_) => return Ok(-(2_i64) as u64), // -ENOENT
+    // Parse argv/envp pointer vectors from userspace.
+    let argv_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[1])
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let envp_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[2])
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+
+    // Read the full binary — busybox/musl statics are ~1-2 MB, far beyond
+    // any fixed stack buffer.
+    let buf = match crate::fs::vfs::VFS.read().read_raw_all(path_str) {
+        Ok(b) if !b.is_empty() => b,
+        _ => return Ok(-(2_i64) as u64), // -ENOENT
     };
-    if read_len == 0 {
-        return Ok(-(2_i64) as u64); // -ENOENT
+
+    // argv[0] defaults to the path when the caller passed an empty vector.
+    let mut argv_refs: alloc::vec::Vec<&[u8]> = argv_vec.iter().map(|a| a.as_slice()).collect();
+    if argv_refs.is_empty() {
+        argv_refs.push(path_buf.as_slice());
     }
-    buf.truncate(read_len);
+    let envp_refs: alloc::vec::Vec<&[u8]> = envp_vec.iter().map(|a| a.as_slice()).collect();
 
     let pid = ctx.process.pid;
-    match crate::process::scheduler::exec_process(pid, &buf, &[], &[]) {
+    match crate::process::scheduler::exec_process(pid, &buf, &argv_refs, &envp_refs) {
         Ok(()) => Ok(0),
         Err(_) => Ok(-(2_i64) as u64), // -ENOENT
     }

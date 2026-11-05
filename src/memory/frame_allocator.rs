@@ -20,22 +20,38 @@ use spin::Mutex;
 
 use rmm::FrameAllocator as RmmFrameAllocator;
 use x86_64::{
-    structures::paging::{FrameAllocator, PhysFrame, Size4KiB},
     PhysAddr,
+    structures::paging::{FrameAllocator, PhysFrame, Size4KiB},
 };
 
 pub struct BootInfoFrameAllocator;
 
-static RMM_ALLOC: Mutex<
-    Option<rmm::BuddyAllocator<rmm::x86_64::X8664Arch>>,
-> = Mutex::new(None);
+static RMM_ALLOC: Mutex<Option<rmm::BuddyAllocator<rmm::x86_64::X8664Arch>>> = Mutex::new(None);
 
 unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
-        let phys = RMM_ALLOC.lock().as_mut()?.allocate(rmm::FrameCount::new(1))?;
+        let phys = RMM_ALLOC
+            .lock()
+            .as_mut()?
+            .allocate(rmm::FrameCount::new(1))?;
         Some(PhysFrame::containing_address(PhysAddr::new(
-            phys.data() as u64,
+            phys.data() as u64
         )))
+    }
+}
+
+/// Return a 4KiB frame to the RMM buddy allocator.
+/// # Safety
+/// `frame` must have been allocated by this allocator, be unmapped everywhere,
+/// and have no remaining references.
+pub unsafe fn deallocate_frame(frame: PhysFrame<Size4KiB>) {
+    if let Some(alloc) = RMM_ALLOC.lock().as_mut() {
+        unsafe {
+            alloc.free(
+                rmm::PhysicalAddress::new(frame.start_address().as_u64() as usize),
+                rmm::FrameCount::new(1),
+            );
+        }
     }
 }
 
@@ -46,44 +62,52 @@ pub fn _rmm_set_allocator(alloc: rmm::BuddyAllocator<rmm::x86_64::X8664Arch>) {
 }
 
 /// Init hook: initialize RMM from boot info
-pub unsafe fn rmm_init_from_bootinfo(boot_info: &'static bootloader::BootInfo) { unsafe {
-    use rmm::{BumpAllocator, BuddyAllocator, MemoryArea};
-    use bootloader::bootinfo::MemoryRegionType;
+pub unsafe fn rmm_init_from_bootinfo(boot_info: &'static bootloader::BootInfo) {
+    unsafe {
+        use bootloader::bootinfo::MemoryRegionType;
+        use rmm::{BuddyAllocator, BumpAllocator, MemoryArea};
 
+        static mut RMM_AREAS: [MemoryArea; 32] = [MemoryArea {
+            base: rmm::PhysicalAddress::new(0),
+            size: 0,
+        }; 32];
 
-    static mut RMM_AREAS: [MemoryArea; 32] = [MemoryArea {
-        base: rmm::PhysicalAddress::new(0),
-        size: 0,
-    }; 32];
-
-    let mut area_count = 0;
-    for region in boot_info.memory_map.iter() {
-        if region.region_type == MemoryRegionType::Usable {
-            if area_count < 32 {
-                RMM_AREAS[area_count] = MemoryArea {
-                    base: rmm::PhysicalAddress::new(region.range.start_addr() as usize),
-                    size: (region.range.end_addr() - region.range.start_addr()) as usize,
-                };
-                area_count += 1;
-            } else {
-                crate::println!("[RMM] Warning: more than 32 usable memory regions, some ignored.");
+        let mut area_count = 0;
+        for region in boot_info.memory_map.iter() {
+            if region.region_type == MemoryRegionType::Usable {
+                if area_count < 32 {
+                    RMM_AREAS[area_count] = MemoryArea {
+                        base: rmm::PhysicalAddress::new(region.range.start_addr() as usize),
+                        size: (region.range.end_addr() - region.range.start_addr()) as usize,
+                    };
+                    area_count += 1;
+                } else {
+                    crate::println!(
+                        "[RMM] Warning: more than 32 usable memory regions, some ignored."
+                    );
+                }
             }
         }
+        let areas = &mut RMM_AREAS[..area_count];
+
+        crate::println!("[RMM] Usable areas count: {}", areas.len());
+        for (i, area) in areas.iter().enumerate() {
+            crate::println!(
+                "[RMM]   Area {}: base={:#x} size={:#x}",
+                i,
+                area.base.data(),
+                area.size
+            );
+        }
+
+        if areas.is_empty() {
+            panic!("No usable memory regions found in bootloader memory map");
+        }
+
+        let bump = BumpAllocator::new(areas, 0);
+        let buddy = BuddyAllocator::new(bump).expect("Buddy init");
+
+        *RMM_ALLOC.lock() = Some(buddy);
+        crate::println!("[RMM] Buddy allocator initialized successfully");
     }
-    let areas = &mut RMM_AREAS[..area_count];
-
-    crate::println!("[RMM] Usable areas count: {}", areas.len());
-    for (i, area) in areas.iter().enumerate() {
-        crate::println!("[RMM]   Area {}: base={:#x} size={:#x}", i, area.base.data(), area.size);
-    }
-
-    if areas.is_empty() {
-        panic!("No usable memory regions found in bootloader memory map");
-    }
-
-    let bump = BumpAllocator::new(areas, 0);
-    let buddy = BuddyAllocator::new(bump).expect("Buddy init");
-
-    *RMM_ALLOC.lock() = Some(buddy);
-    crate::println!("[RMM] Buddy allocator initialized successfully");
-}}
+}

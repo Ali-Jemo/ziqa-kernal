@@ -1,3 +1,4 @@
+use crate::abi::AbiError;
 /// Syscall dispatch context and handler for ZiqaKernel
 ///
 /// Handles the core kernel syscalls directly, before delegating
@@ -10,10 +11,9 @@
 ///   62 = kill(pid, sig)
 ///  230 = clock_nanosleep / nanosleep (simplified: ms in arg1)
 use crate::abi::usercopy::{UserSliceRo, UserSliceWo};
-use crate::abi::AbiError;
-use crate::process::{Process, ProcessState};
+use crate::capability::{Permissions, ResourceKind};
 use crate::process::vma::Vma;
-use crate::capability::{ResourceKind, Permissions};
+use crate::process::{Process, ProcessState};
 
 /// Convert an AbiError to an errno value.
 pub fn abi_error_to_errno(e: &crate::abi::AbiError) -> u64 {
@@ -252,12 +252,19 @@ pub mod errno {
     pub const EPIPE: u64 = 32;
     pub const ENOSYS: u64 = 38;
     pub const EAGAIN: u64 = 11;
+    pub const ECHILD: u64 = 10;
 }
 
 /// Check if a process has the required capability for a kernel syscall.
 /// Returns true if the syscall is allowed, false if denied.
-fn check_capability(proc: &Process, kind: ResourceKind, needs_write: bool, needs_exec: bool) -> bool {
-    proc.capabilities.has_permission(kind, needs_write, needs_exec)
+fn check_capability(
+    proc: &Process,
+    kind: ResourceKind,
+    needs_write: bool,
+    needs_exec: bool,
+) -> bool {
+    proc.capabilities
+        .has_permission(kind, needs_write, needs_exec)
 }
 
 /// Top-level syscall dispatcher
@@ -270,41 +277,51 @@ pub fn dispatch_syscall(
     ctx: &mut SyscallContext,
 ) -> Result<u64, crate::abi::AbiError> {
     // ── Axiq-IQ native fast-path (Zero-Copy Pipeline) ─────────────────────────
-    match ctx.number {
-        200 => { // shm_get(size)
+    // Only for native processes: these numbers collide with Linux x86_64
+    // syscalls (202 futex, 204 sched_getaffinity, ...) and must not hijack them.
+    let native = ctx.process.abi == crate::process::AbiKind::ZiqaNative;
+    match if native { ctx.number } else { u64::MAX } {
+        200 => {
+            // shm_get(size)
             let size = ctx.args[0] as usize;
             let id = crate::ipc::shm::SHM.lock().create(ctx.process.pid, size)?;
             klog_syscall("shm_get", id as u64);
             return Ok(id as u64);
         }
-        201 => { // shm_at(id)
+        201 => {
+            // shm_at(id)
             let id = ctx.args[0] as u32;
             let vaddr = crate::ipc::shm::SHM.lock().attach(id, ctx.process.pid)?;
             klog_syscall("shm_at", vaddr);
             return Ok(vaddr);
         }
-        202 => { // io_uring_setup(size)
+        202 => {
+            // io_uring_setup(size)
             klog_syscall("io_uring_setup", 0);
             return Ok(0);
         }
-        203 => { // io_uring_submit(entry_ptr)
+        203 => {
+            // io_uring_submit(entry_ptr)
             let mut uring = crate::io::uring::IoUring::new(ctx.process.pid, 16);
             let n = uring.process_requests();
             klog_syscall("io_uring_submit", n as u64);
             return Ok(n as u64);
         }
-        204 => { // fb_blit(pixels, palette, w, h, dst_x, dst_y) - Doom FB blit (stub)
+        204 => {
+            // fb_blit(pixels, palette, w, h, dst_x, dst_y) - Doom FB blit (stub)
             let w = ctx.args[2] as u32;
             let h = ctx.args[3] as u32;
             klog_syscall("fb_blit", (w * h) as u64);
             return Ok(0);
         }
-        205 => { // get_ticks() - Doom ticks
+        205 => {
+            // get_ticks() - Doom ticks
             let ticks = crate::timer::uptime_ms();
             klog_syscall("get_ticks", ticks);
             return Ok(ticks);
         }
-        206 => { // get_key() - Doom key input (stub)
+        206 => {
+            // get_key() - Doom key input (stub)
             klog_syscall("get_key", 0);
             return Ok(0);
         }
@@ -328,6 +345,9 @@ pub fn dispatch_syscall(
             let code = ctx.args[0] as i64;
             klog_syscall("exit", code as u64);
             ctx.process.exit(code);
+            // Stubs detect Exited and schedule away. SIGCHLD/join_waiters:
+            // delivered by scheduler paths that can run without holding
+            // the current process lock (see scheduler::exit_process).
             return Ok(0);
         }
 
@@ -362,7 +382,9 @@ pub fn dispatch_syscall(
         nr::FORK => {
             // Check ProcessCreate capability before forking
             if !check_capability(ctx.process, ResourceKind::ProcessCreate, false, false) {
-                return Err(crate::abi::AbiError::Other("EPERM: no process creation capability"));
+                return Err(crate::abi::AbiError::Other(
+                    "EPERM: no process creation capability",
+                ));
             }
             // Clone the current process; child gets pid, parent gets child pid
             let parent_pid = ctx.process.pid.0;
@@ -375,76 +397,78 @@ pub fn dispatch_syscall(
         }
 
         nr::WAITPID => {
-            // args: [child_pid_or_neg1, status_ptr (ignored), options (ignored)]
+            // wait4(pid, status, options, rusage) — blocks until a child
+            // exits; WNOHANG (options & 1) returns 0 while children run.
             let child_arg = ctx.args[0] as i64;
-            let parent_pid = ctx.process.pid.0;
-            let result = handler.waitpid(parent_pid, child_arg);
-            klog_syscall("waitpid", ctx.args[0]);
-            match result {
-                Some((pid, _code)) => return Ok(pid),
-                None => return Ok(0), // no zombie child yet
+            let options = ctx.args[2] as i32;
+            let parent_pid = ctx.process.pid;
+            match crate::process::scheduler::SCHEDULER
+                .waitpid_blocking(parent_pid, child_arg, options)
+            {
+                Some((pid, code)) => {
+                    if ctx.args[1] != 0 {
+                        // wait status: exit code in bits 8..15
+                        let status = ((code as i32) & 0xFF) << 8;
+                        let _ = UserSliceWo::wo(ctx.args[1], 4)
+                            .and_then(|s| s.copy_from_slice(&status.to_ne_bytes()));
+                    }
+                    return Ok(pid.0);
+                }
+                None => {
+                    if options & 1 != 0
+                        && crate::process::scheduler::SCHEDULER.has_child(parent_pid, child_arg)
+                    {
+                        return Ok(0); // WNOHANG: children still running
+                    }
+                    return Ok(-(errno::ECHILD as i64) as u64);
+                }
             }
         }
 
         nr::EXECVE => {
-            // args: [pathname, argv (ignored), envp (ignored)]
-            // For now, we check capabilities and return -ENOENT if path is invalid
             if !check_capability(ctx.process, ResourceKind::ProcessCreate, false, false) {
-                return Err(crate::abi::AbiError::Other("EPERM: no process creation capability"));
+                return Err(crate::abi::AbiError::Other(
+                    "EPERM: no process creation capability",
+                ));
             }
 
-            // Read path from userspace via UserSlice
-            let mut tmp = [0u8; 128];
-            let _ = UserSliceRo::ro(ctx.args[0], 127)
-                .map_err(|_| AbiError::Other("EFAULT"))?
-                .copy_to_slice(&mut tmp)
+            let path_vec = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
                 .map_err(|_| AbiError::Other("EFAULT"))?;
-            // Find null terminator
-            let n = tmp.iter().position(|&b| b == 0).unwrap_or(127);
-            let path_str = core::str::from_utf8(&tmp[..n]).unwrap_or("");
+            if path_vec.is_empty() {
+                return Ok(-(errno::ENOENT as i64) as u64);
+            }
+            let path_str = core::str::from_utf8(&path_vec).unwrap_or("");
+
+            let argv_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[1])
+                .map_err(|_| AbiError::Other("EFAULT"))?;
+            let envp_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[2])
+                .map_err(|_| AbiError::Other("EFAULT"))?;
 
             klog_syscall("execve", ctx.args[0]);
 
-            // Read binary from VFS
-            let mut buf = alloc::vec![0u8; 65536];
-            let read_len = match crate::fs::vfs::VFS.read().read_raw(path_str, &mut buf, 0) {
-                Ok(n) => n,
-                Err(_) => return Ok(-(errno::ENOENT as i64) as u64),
+            let buf = match crate::fs::vfs::VFS.read().read_raw_all(path_str) {
+                Ok(b) if !b.is_empty() => b,
+                _ => return Ok(-(errno::ENOENT as i64) as u64),
             };
-            if read_len == 0 {
-                return Ok(-(errno::ENOENT as i64) as u64);
+
+            let mut argv_refs: alloc::vec::Vec<&[u8]> =
+                argv_vec.iter().map(|a| a.as_slice()).collect();
+            if argv_refs.is_empty() {
+                argv_refs.push(path_vec.as_slice());
             }
-            buf.truncate(read_len);
+            let envp_refs: alloc::vec::Vec<&[u8]> = envp_vec.iter().map(|a| a.as_slice()).collect();
 
             let pid = ctx.process.pid;
-            return match crate::process::scheduler::exec_process(pid, &buf, &[], &[]) {
+            return match crate::process::scheduler::exec_process(pid, &buf, &argv_refs, &envp_refs)
+            {
                 Ok(()) => Ok(0),
                 Err(_) => Ok(-(errno::ENOENT as i64) as u64),
             };
         }
 
-        nr::MMAP => {
-            // ... (MMAP and MUNMAP implementation remains here as they seem to operate on process state)
-            // Note: For full decoupling, these should also be moved into the handler if they modify external state
-            // or if the process management is abstracted further.
-            // Keeping them here for now as they are mostly process-local state modification.
-            // (I am omitting them in this response for brevity, you should keep the existing logic)
-            // ...
-        }
-        // ... (Keep existing MMAP and MUNMAP implementation)
-        nr::MUNMAP => {
-            // args: [addr, length]
-            let addr = ctx.args[0];
-            use crate::memory::VirtAddr as KVirtAddr;
-            let target = KVirtAddr::new(addr);
-            // Remove the matching region
-            if let Some(pos) = ctx.process.vmas.iter().position(|vma| vma.start == target) {
-                ctx.process.vmas.remove(pos);
-                klog_syscall("munmap", addr);
-                return Ok(0);
-            }
-            return Err(crate::abi::AbiError::Other("munmap: region not found"));
-        }
+        // MMAP/MUNMAP are handled by the ABI plugins (linux::memory), which
+        // also unmap the underlying page-table pages. A core-level arm here
+        // would shadow them and leak the PTE mappings.
         nr::NET_NOTIFY => {
             if !check_capability(ctx.process, ResourceKind::DeviceIo, true, false) {
                 return Err(crate::abi::AbiError::Other("EPERM: no DeviceIo capability"));
@@ -454,7 +478,9 @@ pub fn dispatch_syscall(
                 let queue_index = ctx.args[0] as u16;
                 if let Some(net) = crate::drivers::virtio_net::VIRTIO_NET.lock().as_mut() {
                     use x86_64::instructions::port::Port;
-                    unsafe { Port::<u16>::new(net.io_base + 0x10).write(queue_index); }
+                    unsafe {
+                        Port::<u16>::new(net.io_base + 0x10).write(queue_index);
+                    }
                 }
             }
             return Ok(0);
@@ -467,7 +493,9 @@ pub fn dispatch_syscall(
             {
                 if let Some(net) = crate::drivers::virtio_net::VIRTIO_NET.lock().as_mut() {
                     use x86_64::instructions::port::Port;
-                    unsafe { Port::<u8>::new(net.io_base + 0x14).read(); }
+                    unsafe {
+                        Port::<u8>::new(net.io_base + 0x14).read();
+                    }
                 }
             }
             return Ok(0);
@@ -480,16 +508,16 @@ pub fn dispatch_syscall(
     // layer so that libposix can call them regardless of process ABI kind.
     match ctx.number {
         nr::ZIQA_CAP_REQUEST => return ziqa_cap_request(ctx),
-        nr::ZIQA_CAP_READ    => return ziqa_cap_read(ctx),
-        nr::ZIQA_CAP_WRITE   => return ziqa_cap_write(ctx),
+        nr::ZIQA_CAP_READ => return ziqa_cap_read(ctx),
+        nr::ZIQA_CAP_WRITE => return ziqa_cap_write(ctx),
         nr::ZIQA_CAP_CLOSE => return ziqa_cap_close(ctx),
-        nr::ZIQA_CAP_SEEK  => return ziqa_cap_seek(ctx),
+        nr::ZIQA_CAP_SEEK => return ziqa_cap_seek(ctx),
         nr::ZIQA_CAP_REVOKE => return ziqa_cap_revoke(ctx),
         nr::ZIQA_SIG_SETACTION => return ziqa_sig_setaction(ctx),
-        nr::ZIQA_SIG_GETMASK   => return ziqa_sig_getmask(ctx),
-        nr::ZIQA_SIG_SETMASK   => return ziqa_sig_setmask(ctx),
-        nr::ZIQA_SIG_KILL      => return ziqa_sig_kill(ctx),
-        nr::ZIQA_SIG_PAUSE     => return ziqa_sig_pause(ctx),
+        nr::ZIQA_SIG_GETMASK => return ziqa_sig_getmask(ctx),
+        nr::ZIQA_SIG_SETMASK => return ziqa_sig_setmask(ctx),
+        nr::ZIQA_SIG_KILL => return ziqa_sig_kill(ctx),
+        nr::ZIQA_SIG_PAUSE => return ziqa_sig_pause(ctx),
 
         // ── Hardware access handlers ──
         nr::ZIQA_DEV_PORT_IN => return ziqa_dev_port_in(ctx),
@@ -525,12 +553,10 @@ pub fn dispatch_syscall(
                 Err(_) => return Ok(-(errno::EINVAL as i64) as u64),
             }
         }
-        nr::ZIQA_IPC_CREATE => {
-            match crate::ipc::create_channel() {
-                Some(id) => return Ok(id as u64),
-                None => return Ok(-(errno::ENOSYS as i64) as u64),
-            }
-        }
+        nr::ZIQA_IPC_CREATE => match crate::ipc::create_channel() {
+            Some(id) => return Ok(id as u64),
+            None => return Ok(-(errno::ENOSYS as i64) as u64),
+        },
         nr::ZIQA_IPC_SEND => {
             let chan_id = ctx.args[0] as u32;
             let len = ctx.args[2] as usize;
@@ -617,13 +643,13 @@ fn ziqa_cap_close(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError>
 /// Returns new offset / -EBADF / -EINVAL / -ESPIPE
 fn ziqa_cap_seek(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> {
     use crate::process::FdTarget;
-    let fd      = ctx.args[0] as usize;
-    let offset  = ctx.args[1] as i64;
-    let whence  = ctx.args[2] as i32;
+    let fd = ctx.args[0] as usize;
+    let offset = ctx.args[1] as i64;
+    let whence = ctx.args[2] as i32;
 
     let desc = match ctx.process.fds.get_mut(fd) {
         Some(d) => d,
-        None    => return Ok((-9_i64) as u64), // -EBADF
+        None => return Ok((-9_i64) as u64), // -EBADF
     };
 
     // Only regular file FDs support seeking.
@@ -636,10 +662,10 @@ fn ziqa_cap_seek(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
     // cap SEEK_END at current offset (conservative — avoids unsound reads).
     let current = desc.offset as i64;
     let new_offset: i64 = match whence {
-        0 => offset,                   // SEEK_SET
+        0 => offset,                         // SEEK_SET
         1 => current.saturating_add(offset), // SEEK_CUR
-        2 => current,                  // SEEK_END — clamp to current until VFS stat
-        _ => return Ok((-22_i64) as u64), // -EINVAL
+        2 => current,                        // SEEK_END — clamp to current until VFS stat
+        _ => return Ok((-22_i64) as u64),    // -EINVAL
     };
 
     if new_offset < 0 {
@@ -658,7 +684,7 @@ fn ziqa_cap_seek(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
 fn ziqa_cap_revoke(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> {
     use crate::capability::{CapabilityId, CapabilitySpace};
     let id = CapabilityId(ctx.args[0]);
-    
+
     // Safety check: The calling process must own the capability to revoke it.
     if ctx.process.capabilities.lookup(id).is_some() {
         CapabilitySpace::revoke_global(id);
@@ -678,7 +704,7 @@ fn ziqa_cap_revoke(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError
 /// Returns 0 on success, -EINVAL on bad signum or attempt to catch SIGKILL/SIGSTOP.
 fn ziqa_sig_setaction(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> {
     use crate::process::signal::{SignalAction, sig};
-    let signum      = ctx.args[0] as u8;
+    let signum = ctx.args[0] as u8;
     let action_kind = ctx.args[1];
     let handler_ptr = ctx.args[2];
 
@@ -734,7 +760,7 @@ fn ziqa_sig_setmask(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
 fn ziqa_sig_kill(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> {
     use crate::process::signal::sig;
     let pid_arg = ctx.args[0];
-    let signum  = ctx.args[1] as u8;
+    let signum = ctx.args[1] as u8;
 
     if signum > sig::MAX {
         return Ok((-22_i64) as u64); // -EINVAL
@@ -791,7 +817,7 @@ fn ziqa_dev_port_in(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
     }
     let port = ctx.args[0] as u16;
     let size = ctx.args[1];
-    
+
     // Whitelist: only kernel init (PID 0) can do raw port I/O.
     let is_kernel_init = ctx.process.pid.0 == 0;
     if !is_kernel_init {
@@ -840,12 +866,12 @@ fn ziqa_dev_map(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> {
     }
     let phys_addr = ctx.args[0];
     let size = ctx.args[1] as usize;
-    
+
     // Align to 4KB
     let phys_start = phys_addr & !0xFFF;
     let phys_end = (phys_addr + size as u64 + 0xFFF) & !0xFFF;
     let aligned_size = (phys_end - phys_start) as usize;
-    
+
     // ponytail: only allow mapping device MMIO regions, not kernel RAM.
     // PCI MMIO typically lives at phys >= 2GB. Reject anything below 1MB
     // (legacy ISA/BIOS) and anything in the low RAM range.
@@ -863,35 +889,48 @@ fn ziqa_dev_map(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> {
     let virt_start = (ctx.process.mmap_bump + 0xFFF) & !0xFFF;
     ctx.process.mmap_bump = virt_start + aligned_size as u64;
 
-    use x86_64::{PhysAddr, VirtAddr, structures::paging::{Mapper, Page, PhysFrame, PageTableFlags}};
-    
+    use x86_64::{
+        PhysAddr, VirtAddr,
+        structures::paging::{Mapper, Page, PageTableFlags, PhysFrame},
+    };
+
     let mut mapper = unsafe { crate::memory::paging::current_mapper() };
     let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
-    let fa = fa_guard.as_mut().ok_or(crate::abi::AbiError::Other("Frame allocator missing"))?;
-    
+    let fa = fa_guard
+        .as_mut()
+        .ok_or(crate::abi::AbiError::Other("Frame allocator missing"))?;
+
     // NO_CACHE is important for MMIO to avoid caching device memory
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_CACHE;
-    
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_CACHE;
+
     for offset in (0..aligned_size).step_by(4096) {
-        let page: Page<x86_64::structures::paging::Size4KiB> = Page::containing_address(VirtAddr::new(virt_start + offset as u64));
+        let page: Page<x86_64::structures::paging::Size4KiB> =
+            Page::containing_address(VirtAddr::new(virt_start + offset as u64));
         let frame = PhysFrame::containing_address(PhysAddr::new(phys_start + offset as u64));
         unsafe {
-            mapper.map_to(page, frame, flags, fa).map_err(|_| crate::abi::AbiError::Other("Map failed"))?.flush();
+            mapper
+                .map_to(page, frame, flags, fa)
+                .map_err(|_| crate::abi::AbiError::Other("Map failed"))?
+                .flush();
         }
     }
-    
+
     // Register region in process for tracking
-    ctx.process.add_region(Vma::from(crate::memory::MemoryRegion {
-        start: VirtAddr::new(virt_start),
-        size: aligned_size,
-        flags: crate::memory::paging::MemoryRegionFlags::read_write(),
-        is_file_backed: false,
-        file_path: None,
-        file_offset: 0,
-        file_size: 0,
-        bco_hook: None,
-    }));
-    
+    ctx.process
+        .add_region(Vma::from(crate::memory::MemoryRegion {
+            start: VirtAddr::new(virt_start),
+            size: aligned_size,
+            flags: crate::memory::paging::MemoryRegionFlags::read_write(),
+            is_file_backed: false,
+            file_path: None,
+            file_offset: 0,
+            file_size: 0,
+            bco_hook: None,
+        }));
+
     klog_syscall("ziqa_dev_map", virt_start);
     Ok(virt_start)
 }
@@ -902,13 +941,15 @@ fn ziqa_dev_irq_wait(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErr
         return Ok(-(errno::EPERM as i64) as u64);
     }
     let irq = ctx.args[0] as u8;
-    
+
     // Register waiter in the interrupt module
-    crate::arch::x86_64::interrupts::IRQ_WAITERS.lock().insert(irq, ctx.process.pid);
-    
+    crate::arch::x86_64::interrupts::IRQ_WAITERS
+        .lock()
+        .insert(irq, ctx.process.pid);
+
     // Block the process until notified
     ctx.process.state = ProcessState::Blocked;
-    
+
     klog_syscall("ziqa_dev_irq_wait", irq as u64);
     Ok(0)
 }
@@ -918,7 +959,11 @@ fn pack_pci_bdf(bus: u8, dev: u8, func: u8) -> u64 {
 }
 
 fn unpack_pci_bdf(bdf: u64) -> (u8, u8, u8) {
-    (((bdf >> 16) & 0xFF) as u8, ((bdf >> 8) & 0xFF) as u8, (bdf & 0xFF) as u8)
+    (
+        ((bdf >> 16) & 0xFF) as u8,
+        ((bdf >> 8) & 0xFF) as u8,
+        (bdf & 0xFF) as u8,
+    )
 }
 
 fn pci_matches(value: u16, requested: u64) -> bool {
@@ -1034,12 +1079,11 @@ fn ziqa_cap_request(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
     let kind_val = ctx.args[0];
     let path_ptr = ctx.args[1] as *const u8;
     let path_len = ctx.args[2] as usize;
-    let _flags   = ctx.args[3] as u32;
+    let _flags = ctx.args[3] as u32;
     let kind = match kind_val {
         1 => ResourceKind::File,
         _ => return Ok(-(errno::EINVAL as i64) as u64),
     };
-
 
     // Read path from userspace
     let user = UserSliceRo::ro(path_ptr as u64, path_len)
@@ -1048,24 +1092,33 @@ fn ziqa_cap_request(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
     user.copy_to_slice(&mut tmp)
         .map_err(|_| crate::abi::AbiError::Other("EFAULT: cap_request path"))?;
 
-    let path_str = core::str::from_utf8(&tmp)
-        .map_err(|_| crate::abi::AbiError::Other("Invalid UTF-8"))?;
+    let path_str =
+        core::str::from_utf8(&tmp).map_err(|_| crate::abi::AbiError::Other("Invalid UTF-8"))?;
 
     // Handle special stdio paths
     if path_str == "stdin" {
-        let id = ctx.process.capabilities.grant(kind, Permissions::read_only(), 0, None)
+        let id = ctx
+            .process
+            .capabilities
+            .grant(kind, Permissions::read_only(), 0, None)
             .ok_or(crate::abi::AbiError::Other("Cap space full"))?;
         klog_syscall("ziqa_cap_request(stdin)", id.0);
         return Ok(id.0);
     }
     if path_str == "stdout" {
-        let id = ctx.process.capabilities.grant(kind, Permissions::read_write(), 1, None)
+        let id = ctx
+            .process
+            .capabilities
+            .grant(kind, Permissions::read_write(), 1, None)
             .ok_or(crate::abi::AbiError::Other("Cap space full"))?;
         klog_syscall("ziqa_cap_request(stdout)", id.0);
         return Ok(id.0);
     }
     if path_str == "stderr" {
-        let id = ctx.process.capabilities.grant(kind, Permissions::read_write(), 2, None)
+        let id = ctx
+            .process
+            .capabilities
+            .grant(kind, Permissions::read_write(), 2, None)
             .ok_or(crate::abi::AbiError::Other("Cap space full"))?;
         klog_syscall("ziqa_cap_request(stderr)", id.0);
         return Ok(id.0);
@@ -1090,21 +1143,24 @@ fn ziqa_cap_request(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
         crate::fs::vfs::VfsHandle::File(_) => {
             ctx.process.fds.alloc_file(path_str.as_bytes(), _flags)
         }
-        crate::fs::vfs::VfsHandle::Scheme { scheme: _, handle_id } => {
-            ctx.process.fds.alloc_scheme(path_str.as_bytes(), _flags, handle_id)
-        }
+        crate::fs::vfs::VfsHandle::Scheme {
+            scheme: _,
+            handle_id,
+        } => ctx
+            .process
+            .fds
+            .alloc_scheme(path_str.as_bytes(), _flags, handle_id),
     };
 
     match fd {
         Some(fd_num) => {
             // Grant a specific capability for this FD
-            let cap_id = ctx.process.capabilities.grant(
-                kind,
-                Permissions::read_write(),
-                fd_num as u64,
-                None,
-            ).ok_or(crate::abi::AbiError::Other("Cap space full"))?;
-            
+            let cap_id = ctx
+                .process
+                .capabilities
+                .grant(kind, Permissions::read_write(), fd_num as u64, None)
+                .ok_or(crate::abi::AbiError::Other("Cap space full"))?;
+
             klog_syscall("ziqa_cap_request", cap_id.0);
             Ok(cap_id.0)
         }
@@ -1150,7 +1206,10 @@ fn ziqa_cap_read(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
             };
 
             let mut buf = alloc::vec![0u8; count];
-            match crate::fs::vfs::VFS.read().read_handle(&handle, &mut buf, offset) {
+            match crate::fs::vfs::VFS
+                .read()
+                .read_handle(&handle, &mut buf, offset)
+            {
                 Ok(n) => {
                     if n > 0 {
                         let user = UserSliceWo::wo(buf_ptr as u64, n)
@@ -1220,7 +1279,10 @@ fn ziqa_cap_write(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError>
             user.copy_to_slice(&mut buf)
                 .map_err(|_| crate::abi::AbiError::Other("EFAULT: cap_write file"))?;
 
-            match crate::fs::vfs::VFS.read().write_handle(&handle, &buf, offset) {
+            match crate::fs::vfs::VFS
+                .read()
+                .write_handle(&handle, &buf, offset)
+            {
                 Ok(n) => {
                     if let Some(desc_mut) = ctx.process.fds.get_mut(fd) {
                         desc_mut.offset = offset + n;

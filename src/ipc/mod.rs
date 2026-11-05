@@ -1,14 +1,14 @@
+pub mod gui;
 /// Inter-Process Communication (IPC) for ZiqaKernel
 ///
 /// Simple synchronous message-passing channels.
 /// Each channel has a fixed-size ring buffer; no heap allocation required.
 pub mod shm;
 pub mod signal;
-pub mod gui;
 
 use crate::process::Pid;
-use spin::{Mutex, RwLock};
 use alloc::sync::Arc;
+use spin::{Mutex, RwLock};
 
 /// Maximum bytes in a single IPC message
 pub const MSG_MAX: usize = 256;
@@ -90,13 +90,31 @@ impl Channel {
         inner.tail = (inner.tail + 1) % RING_CAP;
         Ok(msg)
     }
+
+    /// Non-destructive emptiness check for poll(2).
+    pub fn is_empty(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.head == inner.tail
+    }
+
+    /// Non-destructive fullness check for poll(2) writability.
+    pub fn is_full(&self) -> bool {
+        let inner = self.inner.lock();
+        (inner.head + 1) % RING_CAP == inner.tail
+    }
 }
 
-static CHANNELS: Mutex<[Option<Arc<Channel>>; MAX_CHANNELS]> = Mutex::new([const { None }; MAX_CHANNELS]);
+static CHANNELS: Mutex<[Option<Arc<Channel>>; MAX_CHANNELS]> =
+    Mutex::new([const { None }; MAX_CHANNELS]);
 
 pub fn get_channel(id: usize) -> Result<Arc<Channel>, IpcError> {
     let channels = CHANNELS.lock();
-    channels.get(id).ok_or(IpcError::InvalidChannel)?.as_ref().cloned().ok_or(IpcError::InvalidChannel)
+    channels
+        .get(id)
+        .ok_or(IpcError::InvalidChannel)?
+        .as_ref()
+        .cloned()
+        .ok_or(IpcError::InvalidChannel)
 }
 
 pub fn register_channel(id: usize, chan: Arc<Channel>) {
@@ -172,4 +190,20 @@ pub fn send(channel_id: u32, sender: Pid, data: &[u8]) -> Result<(), IpcError> {
 pub fn recv(channel_id: u32) -> Result<Message, IpcError> {
     let chan = IPC.read().get(channel_id).ok_or(IpcError::InvalidChannel)?;
     chan.recv()
+}
+
+/// Non-destructive empty check for poll(2); unknown channels report empty.
+pub fn channel_is_empty(channel_id: u32) -> bool {
+    IPC.read()
+        .get(channel_id)
+        .map(|c| c.is_empty())
+        .unwrap_or(true)
+}
+
+/// Non-destructive full check for poll(2); unknown channels report full.
+pub fn channel_is_full(channel_id: u32) -> bool {
+    IPC.read()
+        .get(channel_id)
+        .map(|c| c.is_full())
+        .unwrap_or(true)
 }

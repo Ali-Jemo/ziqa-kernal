@@ -2,7 +2,7 @@
 #![no_main]
 
 use alloc::sync::Arc;
-use bootloader::{entry_point, BootInfo};
+use bootloader::{BootInfo, entry_point};
 use core::panic::PanicInfo;
 use spin::Mutex;
 use ziqa_kernel::drivers::block_registry;
@@ -12,7 +12,7 @@ use ziqa_kernel::fs::ramfs::RamFile;
 use ziqa_kernel::fs::vfs::VFS;
 #[cfg(feature = "ziqafs")]
 use ziqa_kernel::fs::ziqafs::ZiqaFs;
-use ziqa_kernel::klog::{Level, KLOG};
+use ziqa_kernel::klog::{KLOG, Level};
 use ziqa_kernel::println;
 
 extern crate alloc;
@@ -109,6 +109,17 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // preempted by the timer into a newly-spawned process.
     run_startup();
 
+    #[cfg(feature = "ul-test")]
+    {
+        // Headless acceptance run: no interactive shell (its keyboard poll
+        // blocks preemption). Let the scheduled test process run to completion.
+        ziqa_kernel::process::scheduler::enable_preemption();
+        loop {
+            x86_64::instructions::hlt();
+        }
+    }
+
+    #[cfg(not(feature = "ul-test"))]
     ziqa_kernel::shell::start();
 }
 
@@ -321,6 +332,104 @@ fn compatible_orbital_on_disk() -> Option<alloc::vec::Vec<u8>> {
         .read_raw_all("/fat/bin/orbital.elf")
         .ok()
 }
+/// Headless userland acceptance harness (feature `ul-test`).
+///
+/// Reads `/fat/UL-TEST.CMD` ("<file> [args...]"), loads `/fat/<file>` and
+/// spawns it through the Linux ABI with argv/envp. The host script boots QEMU,
+/// waits for the program's `ULPASS` marker on serial, and fails on timeout.
+#[cfg(feature = "ul-test")]
+fn run_ul_test() {
+    use alloc::vec::Vec;
+
+    let cmd = match ziqa_kernel::fs::vfs::VFS
+        .read()
+        .read_raw_all("/fat/ul-test.cmd")
+    {
+        Ok(v) => v,
+        Err(_) => {
+            println!("[UL] no ul-test.cmd on /fat");
+            return;
+        }
+    };
+    let text = core::str::from_utf8(&cmd).unwrap_or("");
+    // Quote-aware split: `prog "arg with spaces" 'literal $x'`.
+    let mut words: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    let mut cur = alloc::string::String::new();
+    let mut quote: u8 = 0;
+    let mut have = false;
+    for c in text.bytes() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            } else {
+                cur.push(c as char);
+                have = true;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+            have = true;
+        } else if c.is_ascii_whitespace() {
+            if have {
+                words.push(core::mem::take(&mut cur));
+                have = false;
+            }
+        } else {
+            cur.push(c as char);
+            have = true;
+        }
+    }
+    if have {
+        words.push(cur);
+    }
+    let mut words = words.into_iter();
+    let file = match words.next() {
+        Some(f) if !f.is_empty() => f,
+        _ => return,
+    };
+
+    let path = alloc::format!("/fat/{}", file);
+    let bin = match ziqa_kernel::fs::vfs::VFS.read().read_raw_all(&path) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("[UL] FAIL read {} err={:?}", path, e);
+            println!(
+                "[UL] size({})={:?}",
+                path,
+                ziqa_kernel::fs::vfs::VFS.read().file_size(&path)
+            );
+            return;
+        }
+    };
+    let mut argv: Vec<Vec<u8>> = alloc::vec![file.as_bytes().to_vec()];
+    for w in words {
+        argv.push(w.into_bytes());
+    }
+    let envp: Vec<Vec<u8>> = alloc::vec![
+        b"PATH=/:/fat:/bin".to_vec(),
+        b"HOME=/".to_vec(),
+        b"TERM=serial".to_vec(),
+        b"LD_LIBRARY_PATH=/fat/lib:/fat/bin".to_vec(),
+    ];
+    for e in ziqa_kernel::fs::vfs::VFS.read().list_dir("/fat") {
+        println!("[UL] fat: {}", e);
+    }
+    println!(
+        "[UL] size({})={:?}",
+        path,
+        ziqa_kernel::fs::vfs::VFS.read().file_size(&path)
+    );
+    println!(
+        "[UL] LOAD {} ({} bytes) argv={}",
+        file,
+        bin.len(),
+        argv.len()
+    );
+    match ziqa_kernel::process::scheduler::spawn_elf_with_args(bin, argv, envp) {
+        Some(pid) => println!("[UL] RUN {} pid={}", file, pid.0),
+        None => println!("[UL] FAIL spawn {}", file),
+    }
+}
+
 fn run_startup() {
     ziqa_kernel::drivers::uart::VGA_ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
     section("Startup");
@@ -474,6 +583,9 @@ fn run_startup() {
             set_fg(Color::White);
         }
     }
+
+    #[cfg(feature = "ul-test")]
+    run_ul_test();
 
     println!(" ✓ ZiqaKernel v1.0 ready ................ type 'help' for shell");
     set_fg(Color::White);

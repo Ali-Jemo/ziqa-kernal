@@ -6,8 +6,8 @@ pub mod per_cpu;
 pub mod smp;
 pub mod switch;
 
-pub use switch::{TrapFrame, switch_context, jump_to_user_stub};
 pub use per_cpu::{current_pid, set_current_pid};
+pub use switch::{TrapFrame, jump_to_user_stub, switch_context};
 
 // Re-export the IDT init from interrupts module for backward compat
 pub mod idt {
@@ -29,13 +29,17 @@ impl FpuState {
     }
 }
 
-pub unsafe fn save_fpu(state: *mut FpuState) { unsafe {
-    core::arch::asm!("fxsave [{}]", in(reg) state);
-}}
+pub unsafe fn save_fpu(state: *mut FpuState) {
+    unsafe {
+        core::arch::asm!("fxsave [{}]", in(reg) state);
+    }
+}
 
-pub unsafe fn restore_fpu(state: *const FpuState) { unsafe {
-    core::arch::asm!("fxrstor [{}]", in(reg) state);
-}}
+pub unsafe fn restore_fpu(state: *const FpuState) {
+    unsafe {
+        core::arch::asm!("fxrstor [{}]", in(reg) state);
+    }
+}
 
 pub fn interrupts_enabled() -> bool {
     x86_64::instructions::interrupts::are_enabled()
@@ -57,15 +61,19 @@ where
 }
 
 pub fn yield_now() {
-    unsafe { core::arch::asm!("int 0x20"); }
+    unsafe {
+        core::arch::asm!("int 0x20");
+    }
 }
 
 pub fn init_process_stack(proc: &mut crate::process::Process) {
     use crate::memory::VirtAddr;
     use x86_64::structures::paging::FrameAllocator;
-    
+
     let stack_top = proc.stack_top.as_u64();
-    if stack_top == 0 { return; }
+    if stack_top == 0 {
+        return;
+    }
 
     // 1. Allocate and map the top page of the stack if not already mapped.
     let page_addr = (stack_top - 4096) & !0xFFF;
@@ -73,9 +81,9 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
     let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
     let mut stack_frame_phys = None;
     let fa = fa_guard.as_mut().unwrap();
-    let flags = x86_64::structures::paging::PageTableFlags::PRESENT 
-              | x86_64::structures::paging::PageTableFlags::WRITABLE 
-              | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
+    let flags = x86_64::structures::paging::PageTableFlags::PRESENT
+        | x86_64::structures::paging::PageTableFlags::WRITABLE
+        | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
 
     if let Some(frame) = fa.allocate_frame() {
         unsafe {
@@ -85,16 +93,20 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
                 let l4_virt = po + pt_frame.start_address().as_u64();
                 let l4 = &mut *(l4_virt.as_mut_ptr());
                 let mut mapper = x86_64::structures::paging::OffsetPageTable::new(l4, po);
-                let _ = mapper.map_to(page, frame, flags, fa).map(|flusher| flusher.flush());
+                let _ = mapper
+                    .map_to(page, frame, flags, fa)
+                    .map(|flusher| flusher.flush());
                 stack_frame_phys = Some(frame.start_address().as_u64());
             } else {
                 let mut mapper = crate::memory::paging::current_mapper();
-                let _ = mapper.map_to(page, frame, flags, fa).map(|flusher| flusher.flush());
+                let _ = mapper
+                    .map_to(page, frame, flags, fa)
+                    .map(|flusher| flusher.flush());
                 stack_frame_phys = Some(frame.start_address().as_u64());
             }
         }
     }
-    
+
     // 2. ABI-specific stack initialization (argc, argv, envp, auxv).
     // In standard Linux x86_64 ABI:
     // [RSP]      = argc
@@ -108,7 +120,7 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
     // [RSP+(M+2)*8] = auxv[0].value
     // ...
     // [RSP+K*8]  = 0 (AT_NULL)
-    
+
     let mut user_rsp = stack_top - 40;
 
     if let Some(stack_frame_phys) = stack_frame_phys {
@@ -118,7 +130,8 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             // 1. Write the 16 random bytes at the very top of the user stack
             let random_data_size = 16u64;
             let random_data_sp = stack_top - random_data_size;
-            let random_dst = (po + stack_frame_phys + (random_data_sp - page_addr)).as_mut_ptr::<u8>();
+            let random_dst =
+                (po + stack_frame_phys + (random_data_sp - page_addr)).as_mut_ptr::<u8>();
             // Write dummy random bytes
             for idx in 0..16 {
                 random_dst.add(idx).write((idx + 7) as u8);
@@ -152,13 +165,14 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             // - auxv entries:
             //   - AT_PHDR, AT_PHENT, AT_PHNUM (required by relibc static TLS init)
             //   - AT_RANDOM, AT_PAGESZ
+            //   - AT_BASE, AT_ENTRY (dynamic loader)
             //   - Redox proc/thread/namespace FDs
             //   - AT_NULL
-            let ptrs_count = 1 + argv_ptrs.len() + 1 + envp_ptrs.len() + 1 + (9 * 2);
+            let ptrs_count = 1 + argv_ptrs.len() + 1 + envp_ptrs.len() + 1 + (11 * 2);
             user_rsp = sp.saturating_sub((ptrs_count * 8) as u64) & !0xFu64;
 
             let mut ptr = (po + stack_frame_phys + (user_rsp - page_addr)).as_mut_ptr::<u64>();
-            
+
             // argc
             ptr.write(argv_ptrs.len() as u64);
             ptr = ptr.add(1);
@@ -201,6 +215,20 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             ptr.add(1).write(4096);
             ptr = ptr.add(2);
 
+            // AT_BASE (7): interpreter load base, 0 when statically linked.
+            ptr.write(7);
+            ptr.add(1).write(proc.interp_base.unwrap_or(0));
+            ptr = ptr.add(2);
+
+            // AT_ENTRY (9): entry point of the main executable.
+            ptr.write(9);
+            ptr.add(1).write(if proc.elf_entry != 0 {
+                proc.elf_entry
+            } else {
+                proc.entry_point.as_u64()
+            });
+            ptr = ptr.add(2);
+
             // Redox runtime FDs: AT_REDOX_PROC_FD=41, THR_FD=42, NS_FD=43.
             // ponytail: one pseudo FD is enough for early Orbital runtime calls.
             ptr.write(41);
@@ -225,25 +253,46 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             let kstack_top = proc.kernel_stack_top;
             let cpu_state_size = core::mem::size_of::<crate::process::CpuState>() as u64;
             let cpu_state_ptr = (kstack_top - cpu_state_size) as *mut crate::process::CpuState;
-            
-            cpu_state_ptr.write(crate::process::CpuState { 
-                rax: 0, rcx: 0, rdx: 0, rbx: 0, rbp: 0, rsi: 0, rdi: 0, r8: 0, 
-                r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0, r15: 0, 
-                rip: proc.entry_point.as_u64(), 
-                cs: crate::arch::x86_64::gdt::user_code_selector().0 as u64, 
-                rflags: 0x202, 
+
+            cpu_state_ptr.write(crate::process::CpuState {
+                rax: 0,
+                rcx: 0,
+                rdx: 0,
+                rbx: 0,
+                rbp: 0,
+                rsi: 0,
+                rdi: 0,
+                r8: 0,
+                r9: 0,
+                r10: 0,
+                r11: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
+                rip: proc.entry_point.as_u64(),
+                cs: crate::arch::x86_64::gdt::user_code_selector().0 as u64,
+                rflags: 0x202,
                 rsp: user_rsp, // USE THE NEW USER RSP
-                ss: crate::arch::x86_64::gdt::user_data_selector().0 as u64, 
+                ss: crate::arch::x86_64::gdt::user_data_selector().0 as u64,
             });
-            
+
             let ret_addr_ptr = (kstack_top - cpu_state_size - 8) as *mut u64;
             ret_addr_ptr.write(jump_to_user_stub as *const () as u64);
-            
+
             // Context for switch_context (pushes rbx, rbp, r12, r13, r14, r15 = 6 regs = 48 bytes)
             let context_ptr = (kstack_top - cpu_state_size - 8 - 48) as *mut u64;
-            for i in 0..6 { context_ptr.add(i).write(0); }
-            
+            for i in 0..6 {
+                context_ptr.add(i).write(0);
+            }
+
             proc.kernel_stack_ptr = kstack_top - cpu_state_size - 8 - 48;
+
+            // Mirror the initial context into the process state: execve
+            // resumes through CpuState, and stack_top must be the real rsp.
+            proc.cpu_state.rip = proc.entry_point.as_u64();
+            proc.cpu_state.rsp = user_rsp;
+            proc.stack_top = crate::memory::VirtAddr::new(user_rsp);
         }
     }
 }
@@ -319,14 +368,16 @@ pub fn init_kthread_stack(proc: &mut crate::process::Process, entry: u64, arg: u
             //   push rbp, rbx, r12, r13, r14, r15
             // and pops them in reverse: r15, r14, r13, r12, rbx, rbp.
             let slots = (kstack_top - 56) as *mut u64;
-            slots.add(0).write(0);                  // rbp
-            slots.add(1).write(0);                  // rbx
-            slots.add(2).write(entry);              // r13 -> entry
-            slots.add(3).write(arg);                // r12 -> arg
-            slots.add(4).write(0);                  // r14
-            slots.add(5).write(0);                  // r15
+            slots.add(0).write(0); // rbp
+            slots.add(1).write(0); // rbx
+            slots.add(2).write(entry); // r13 -> entry
+            slots.add(3).write(arg); // r12 -> arg
+            slots.add(4).write(0); // r14
+            slots.add(5).write(0); // r15
             // Return address for the kthread's first `switch_context` ret.
-            (kstack_top as *mut u64).sub(1).write(proc.entry_point.as_u64());
+            (kstack_top as *mut u64)
+                .sub(1)
+                .write(proc.entry_point.as_u64());
             proc.kernel_stack_ptr = kstack_top - 56;
         }
     }
@@ -351,7 +402,7 @@ pub unsafe extern "C" fn kthread_trampoline_wrapper() -> ! {
 }
 
 /// Atomically update the stacks used for Ring 3 -> Ring 0 transitions.
-/// This includes both the TSS.RSP0 (for interrupts) and the KERNEL_STACK 
+/// This includes both the TSS.RSP0 (for interrupts) and the KERNEL_STACK
 /// global (for syscalls).
 pub fn update_trap_stacks(stack_top: u64) {
     x86_64::instructions::interrupts::without_interrupts(|| {

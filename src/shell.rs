@@ -1,14 +1,13 @@
-
-use alloc::vec::Vec;
-use alloc::string::String;
-use alloc::string::ToString;
-use alloc::collections::BTreeMap;
-use core::fmt::Write;
-use crate::{print, println};
-use crate::process::Pid;
 use crate::fs::vfs::VFS;
 #[cfg(feature = "ziqafs")]
-use crate::fs::ziqafs::{ZIQAFS, ZiqaFs, ROOT_INODE, BLOCK_SIZE};
+use crate::fs::ziqafs::{BLOCK_SIZE, ROOT_INODE, ZIQAFS, ZiqaFs};
+use crate::process::Pid;
+use crate::{print, println};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use core::fmt::Write;
 
 /// Represents a background job
 #[derive(Debug)]
@@ -26,18 +25,50 @@ pub enum JobState {
 }
 
 const COMMANDS: &[&str] = &[
-    "help", "uptime", "ps", "spawn", "spawnelf",
+    "help",
+    "uptime",
+    "ps",
+    "spawn",
+    "spawnelf",
     #[cfg(all(feature = "orbital", feature = "embed-orbital"))]
     "orbital",
-    "exec", "kill",
-    "doom", "tetris", "reboot", "echo", "clear", "edit", "ls", "cd", "pwd",
-    "mkdir", "dir", "rm", "rmdir", "cat", "ping", "wget", "ifconfig",
-    "mv", "cp", "touch", "stat", "du",
-    "dashboard", "top", "history", "alias", "export",
-    "jobs", "bg", "fg",
+    "exec",
+    "kill",
+    "doom",
+    "tetris",
+    "reboot",
+    "echo",
+    "clear",
+    "edit",
+    "ls",
+    "cd",
+    "pwd",
+    "mkdir",
+    "dir",
+    "rm",
+    "rmdir",
+    "cat",
+    "ping",
+    "wget",
+    "ifconfig",
+    "mv",
+    "cp",
+    "touch",
+    "stat",
+    "du",
+    "dashboard",
+    "top",
+    "history",
+    "alias",
+    "export",
+    "jobs",
+    "bg",
+    "fg",
     #[cfg(feature = "games")]
     "nwm-test",
-    "snap", "ls-snap", "rm-snap",
+    "snap",
+    "ls-snap",
+    "rm-snap",
 ];
 
 struct SyscallEntry {
@@ -50,42 +81,294 @@ struct SyscallEntry {
 }
 
 const SYSCALLS: &[SyscallEntry] = &[
-    SyscallEntry { nr: crate::abi::syscall::nr::GETPID, name: "getpid", category: "process", args: "", desc: "current process id", probe: true },
-    SyscallEntry { nr: crate::abi::syscall::nr::GETPPID, name: "getppid", category: "process", args: "", desc: "parent process id placeholder", probe: true },
-    SyscallEntry { nr: crate::abi::syscall::nr::SCHED_YIELD, name: "sched_yield", category: "process", args: "", desc: "yield current userspace task", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::FORK, name: "fork", category: "process", args: "", desc: "fork current process", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::EXECVE, name: "execve", category: "process", args: "path argv envp", desc: "replace current process image", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::WAITPID, name: "waitpid", category: "process", args: "pid status options", desc: "wait for child process", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::KILL, name: "kill", category: "process", args: "pid sig", desc: "send signal", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::EXIT, name: "exit", category: "process", args: "code", desc: "exit current process", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::NANOSLEEP, name: "nanosleep", category: "time", args: "ms", desc: "sleep calling process", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::CLOCK_NANOSLEEP, name: "clock_nanosleep", category: "time", args: "ms", desc: "sleep calling process", probe: false },
-    SyscallEntry { nr: 205, name: "get_ticks", category: "time", args: "", desc: "kernel uptime in ms", probe: true },
-    SyscallEntry { nr: 204, name: "fb_blit", category: "doom", args: "pixels palette w h x y", desc: "Doom framebuffer blit hook", probe: false },
-    SyscallEntry { nr: 206, name: "get_key", category: "doom", args: "", desc: "Doom key poll hook", probe: true },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_CAP_REQUEST, name: "ziqa_cap_request", category: "capability", args: "kind path_ptr path_len flags", desc: "request a resource capability", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_CAP_READ, name: "ziqa_cap_read", category: "capability", args: "id buf count offset", desc: "read via capability", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_CAP_WRITE, name: "ziqa_cap_write", category: "capability", args: "id buf count offset", desc: "write via capability", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_CAP_CLOSE, name: "ziqa_cap_close", category: "capability", args: "fd", desc: "close capability fd", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_CAP_SEEK, name: "ziqa_cap_seek", category: "capability", args: "fd off whence", desc: "seek capability fd", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_CAP_REVOKE, name: "ziqa_cap_revoke", category: "capability", args: "id", desc: "revoke capability", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_SHM_CREATE, name: "ziqa_shm_create", category: "ipc", args: "size", desc: "create shared-memory segment", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_SHM_ATTACH, name: "ziqa_shm_attach", category: "ipc", args: "id", desc: "attach shared-memory segment", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_IPC_CREATE, name: "ziqa_ipc_create", category: "ipc", args: "", desc: "create IPC channel", probe: true },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_IPC_SEND, name: "ziqa_ipc_send", category: "ipc", args: "chan ptr len", desc: "send IPC message", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_IPC_RECV, name: "ziqa_ipc_recv", category: "ipc", args: "chan ptr max", desc: "receive IPC message", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_SIG_GETMASK, name: "ziqa_sig_getmask", category: "signal", args: "", desc: "read current signal mask", probe: true },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_SIG_SETMASK, name: "ziqa_sig_setmask", category: "signal", args: "mask", desc: "write current signal mask", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_SIG_KILL, name: "ziqa_sig_kill", category: "signal", args: "pid sig", desc: "send Ziqa signal", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_SIG_PAUSE, name: "ziqa_sig_pause", category: "signal", args: "", desc: "pause until signal", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_DEV_GET_GPU_CHAN, name: "ziqa_dev_get_gpu_chan", category: "device", args: "", desc: "read GPU IPC channel id", probe: true },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_DEV_PCI_FIND, name: "ziqa_dev_pci_find", category: "device", args: "vendor device class subclass", desc: "find PCI device", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_DEV_PCI_BAR, name: "ziqa_dev_pci_bar", category: "device", args: "bdf bar", desc: "read PCI BAR", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_DEV_PCI_IRQ, name: "ziqa_dev_pci_irq", category: "device", args: "bdf", desc: "read PCI IRQ line", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_DEV_PORT_IN, name: "ziqa_dev_port_in", category: "device", args: "port size", desc: "read I/O port", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::ZIQA_DEV_PORT_OUT, name: "ziqa_dev_port_out", category: "device", args: "port size value", desc: "write I/O port", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::NET_NOTIFY, name: "net_notify", category: "net", args: "queue", desc: "notify virtio-net queue", probe: false },
-    SyscallEntry { nr: crate::abi::syscall::nr::NET_ACK, name: "net_ack", category: "net", args: "", desc: "ack virtio-net interrupt", probe: false },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::GETPID,
+        name: "getpid",
+        category: "process",
+        args: "",
+        desc: "current process id",
+        probe: true,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::GETPPID,
+        name: "getppid",
+        category: "process",
+        args: "",
+        desc: "parent process id placeholder",
+        probe: true,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::SCHED_YIELD,
+        name: "sched_yield",
+        category: "process",
+        args: "",
+        desc: "yield current userspace task",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::FORK,
+        name: "fork",
+        category: "process",
+        args: "",
+        desc: "fork current process",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::EXECVE,
+        name: "execve",
+        category: "process",
+        args: "path argv envp",
+        desc: "replace current process image",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::WAITPID,
+        name: "waitpid",
+        category: "process",
+        args: "pid status options",
+        desc: "wait for child process",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::KILL,
+        name: "kill",
+        category: "process",
+        args: "pid sig",
+        desc: "send signal",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::EXIT,
+        name: "exit",
+        category: "process",
+        args: "code",
+        desc: "exit current process",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::NANOSLEEP,
+        name: "nanosleep",
+        category: "time",
+        args: "ms",
+        desc: "sleep calling process",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::CLOCK_NANOSLEEP,
+        name: "clock_nanosleep",
+        category: "time",
+        args: "ms",
+        desc: "sleep calling process",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: 205,
+        name: "get_ticks",
+        category: "time",
+        args: "",
+        desc: "kernel uptime in ms",
+        probe: true,
+    },
+    SyscallEntry {
+        nr: 204,
+        name: "fb_blit",
+        category: "doom",
+        args: "pixels palette w h x y",
+        desc: "Doom framebuffer blit hook",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: 206,
+        name: "get_key",
+        category: "doom",
+        args: "",
+        desc: "Doom key poll hook",
+        probe: true,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_CAP_REQUEST,
+        name: "ziqa_cap_request",
+        category: "capability",
+        args: "kind path_ptr path_len flags",
+        desc: "request a resource capability",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_CAP_READ,
+        name: "ziqa_cap_read",
+        category: "capability",
+        args: "id buf count offset",
+        desc: "read via capability",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_CAP_WRITE,
+        name: "ziqa_cap_write",
+        category: "capability",
+        args: "id buf count offset",
+        desc: "write via capability",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_CAP_CLOSE,
+        name: "ziqa_cap_close",
+        category: "capability",
+        args: "fd",
+        desc: "close capability fd",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_CAP_SEEK,
+        name: "ziqa_cap_seek",
+        category: "capability",
+        args: "fd off whence",
+        desc: "seek capability fd",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_CAP_REVOKE,
+        name: "ziqa_cap_revoke",
+        category: "capability",
+        args: "id",
+        desc: "revoke capability",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_SHM_CREATE,
+        name: "ziqa_shm_create",
+        category: "ipc",
+        args: "size",
+        desc: "create shared-memory segment",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_SHM_ATTACH,
+        name: "ziqa_shm_attach",
+        category: "ipc",
+        args: "id",
+        desc: "attach shared-memory segment",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_IPC_CREATE,
+        name: "ziqa_ipc_create",
+        category: "ipc",
+        args: "",
+        desc: "create IPC channel",
+        probe: true,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_IPC_SEND,
+        name: "ziqa_ipc_send",
+        category: "ipc",
+        args: "chan ptr len",
+        desc: "send IPC message",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_IPC_RECV,
+        name: "ziqa_ipc_recv",
+        category: "ipc",
+        args: "chan ptr max",
+        desc: "receive IPC message",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_SIG_GETMASK,
+        name: "ziqa_sig_getmask",
+        category: "signal",
+        args: "",
+        desc: "read current signal mask",
+        probe: true,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_SIG_SETMASK,
+        name: "ziqa_sig_setmask",
+        category: "signal",
+        args: "mask",
+        desc: "write current signal mask",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_SIG_KILL,
+        name: "ziqa_sig_kill",
+        category: "signal",
+        args: "pid sig",
+        desc: "send Ziqa signal",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_SIG_PAUSE,
+        name: "ziqa_sig_pause",
+        category: "signal",
+        args: "",
+        desc: "pause until signal",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_DEV_GET_GPU_CHAN,
+        name: "ziqa_dev_get_gpu_chan",
+        category: "device",
+        args: "",
+        desc: "read GPU IPC channel id",
+        probe: true,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_DEV_PCI_FIND,
+        name: "ziqa_dev_pci_find",
+        category: "device",
+        args: "vendor device class subclass",
+        desc: "find PCI device",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_DEV_PCI_BAR,
+        name: "ziqa_dev_pci_bar",
+        category: "device",
+        args: "bdf bar",
+        desc: "read PCI BAR",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_DEV_PCI_IRQ,
+        name: "ziqa_dev_pci_irq",
+        category: "device",
+        args: "bdf",
+        desc: "read PCI IRQ line",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_DEV_PORT_IN,
+        name: "ziqa_dev_port_in",
+        category: "device",
+        args: "port size",
+        desc: "read I/O port",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::ZIQA_DEV_PORT_OUT,
+        name: "ziqa_dev_port_out",
+        category: "device",
+        args: "port size value",
+        desc: "write I/O port",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::NET_NOTIFY,
+        name: "net_notify",
+        category: "net",
+        args: "queue",
+        desc: "notify virtio-net queue",
+        probe: false,
+    },
+    SyscallEntry {
+        nr: crate::abi::syscall::nr::NET_ACK,
+        name: "net_ack",
+        category: "net",
+        args: "",
+        desc: "ack virtio-net interrupt",
+        probe: false,
+    },
 ];
 
 const MAX_HISTORY: usize = 50;
@@ -232,18 +515,31 @@ impl Shell {
         Ok(word)
     }
 
-    fn expand_vars(s: &str, env: &BTreeMap<String, String>, last_exit: i32, shell_pid: u64) -> String {
+    fn expand_vars(
+        s: &str,
+        env: &BTreeMap<String, String>,
+        last_exit: i32,
+        shell_pid: u64,
+    ) -> String {
         let mut out = String::new();
         let bytes = s.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'$' && i + 1 < bytes.len() {
                 match bytes[i + 1] {
-                    b'$' => { write!(out, "{}", shell_pid).ok(); i += 2; continue; }
-                    b'?' => { write!(out, "{}", last_exit).ok(); i += 2; continue; }
+                    b'$' => {
+                        write!(out, "{}", shell_pid).ok();
+                        i += 2;
+                        continue;
+                    }
+                    b'?' => {
+                        write!(out, "{}", last_exit).ok();
+                        i += 2;
+                        continue;
+                    }
                     b'{' => {
-                        if let Some(end) = s[i+2..].find('}').map(|p| i + 2 + p) {
-                            let var = &s[i+2..end];
+                        if let Some(end) = s[i + 2..].find('}').map(|p| i + 2 + p) {
+                            let var = &s[i + 2..end];
                             let val = env.get(var).map(|s| s.as_str()).unwrap_or("");
                             out.push_str(val);
                             i = end + 1;
@@ -253,7 +549,9 @@ impl Shell {
                     b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                         let start = i + 1;
                         let mut end = start;
-                        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                        while end < bytes.len()
+                            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                        {
                             end += 1;
                         }
                         let var = &s[start..end];
@@ -311,78 +609,84 @@ impl Shell {
             return Err("empty command");
         }
 
-        Ok(ParsedCmd { args, stdin_file, stdout_file, stdout_append, background })
+        Ok(ParsedCmd {
+            args,
+            stdin_file,
+            stdout_file,
+            stdout_append,
+            background,
+        })
     }
 
     fn find_builtin(name: &str) -> Option<BuiltinFn> {
         match name {
-            "help"      => Some(Self::cmd_help),
-            "uptime"    => Some(Self::cmd_uptime),
-            "ps"        => Some(Self::cmd_ps),
-            "kill"      => Some(Self::cmd_kill),
-            "sleep"     => Some(Self::cmd_sleep),
-            "meminfo"   => Some(Self::cmd_meminfo),
-            "lsblk"     => Some(Self::cmd_lsblk),
-            "blkinfo"   => Some(Self::cmd_blkinfo),
-            "mount"     => Some(Self::cmd_mount),
+            "help" => Some(Self::cmd_help),
+            "uptime" => Some(Self::cmd_uptime),
+            "ps" => Some(Self::cmd_ps),
+            "kill" => Some(Self::cmd_kill),
+            "sleep" => Some(Self::cmd_sleep),
+            "meminfo" => Some(Self::cmd_meminfo),
+            "lsblk" => Some(Self::cmd_lsblk),
+            "blkinfo" => Some(Self::cmd_blkinfo),
+            "mount" => Some(Self::cmd_mount),
             #[cfg(feature = "ziqafs")]
-            "diskinfo"  => Some(Self::cmd_diskinfo),
+            "diskinfo" => Some(Self::cmd_diskinfo),
             #[cfg(feature = "net")]
-            "netstat"   => Some(Self::cmd_netstat),
-            "klog"      => Some(Self::cmd_klog),
-            "syscalls"  => Some(Self::cmd_syscalls),
-            "syscall"   => Some(Self::cmd_syscall),
+            "netstat" => Some(Self::cmd_netstat),
+            "klog" => Some(Self::cmd_klog),
+            "syscalls" => Some(Self::cmd_syscalls),
+            "syscall" => Some(Self::cmd_syscall),
             #[cfg(feature = "games")]
-            "doom"      => Some(Self::cmd_doom),
+            "doom" => Some(Self::cmd_doom),
             #[cfg(feature = "games")]
-            "tetris"    => Some(Self::cmd_tetris),
-            "reboot"    => Some(Self::cmd_reboot),
-            "echo"      => Some(Self::cmd_echo),
-            "clear"     => Some(Self::cmd_clear),
-            "edit"      => Some(Self::cmd_edit),
-            "ls"        => Some(Self::cmd_ls),
-            "cd"        => Some(Self::cmd_cd),
-            "pwd"       => Some(Self::cmd_pwd),
-            "mkdir"     => Some(Self::cmd_mkdir),
-            "dir"       => Some(Self::cmd_dir),
-            "rm"        => Some(Self::cmd_rm),
-            "rmdir"     => Some(Self::cmd_rm),
-            "cat"       => Some(Self::cmd_cat),
+            "tetris" => Some(Self::cmd_tetris),
+            "reboot" => Some(Self::cmd_reboot),
+            "echo" => Some(Self::cmd_echo),
+            "clear" => Some(Self::cmd_clear),
+            "edit" => Some(Self::cmd_edit),
+            "ls" => Some(Self::cmd_ls),
+            "cd" => Some(Self::cmd_cd),
+            "pwd" => Some(Self::cmd_pwd),
+            "mkdir" => Some(Self::cmd_mkdir),
+            "dir" => Some(Self::cmd_dir),
+            "rm" => Some(Self::cmd_rm),
+            "rmdir" => Some(Self::cmd_rm),
+            "cat" => Some(Self::cmd_cat),
             #[cfg(feature = "net")]
-            "ping"      => Some(Self::cmd_ping),
+            "ping" => Some(Self::cmd_ping),
             #[cfg(feature = "net")]
-            "wget"      => Some(Self::cmd_wget),
+            "wget" => Some(Self::cmd_wget),
             #[cfg(feature = "net")]
-            "ifconfig"  => Some(Self::cmd_ifconfig),
-            "mv"        => Some(Self::cmd_mv),
+            "ifconfig" => Some(Self::cmd_ifconfig),
+            "mv" => Some(Self::cmd_mv),
             #[cfg(feature = "ziqafs")]
-            "cp"        => Some(Self::cmd_cp),
-            "touch"     => Some(Self::cmd_touch),
+            "cp" => Some(Self::cmd_cp),
+            "touch" => Some(Self::cmd_touch),
             "writefile" => Some(Self::cmd_writefile),
             #[cfg(feature = "ziqafs")]
-            "stat"      => Some(Self::cmd_stat),
+            "stat" => Some(Self::cmd_stat),
             #[cfg(feature = "ziqafs")]
-            "du"        => Some(Self::cmd_du),
-            "history"   => Some(Self::cmd_history),
-            "alias"     => Some(Self::cmd_alias),
-            "export"    => Some(Self::cmd_export),
-            "jobs"      => Some(Self::cmd_jobs),
-            "bg"        => Some(Self::cmd_bg),
-            "fg"        => Some(Self::cmd_fg),
+            "du" => Some(Self::cmd_du),
+            "history" => Some(Self::cmd_history),
+            "alias" => Some(Self::cmd_alias),
+            "export" => Some(Self::cmd_export),
+            "jobs" => Some(Self::cmd_jobs),
+            "bg" => Some(Self::cmd_bg),
+            "fg" => Some(Self::cmd_fg),
             "dashboard" | "top" => Some(Self::cmd_dashboard),
-            "spawn"     => Some(Self::cmd_spawn_elf),
-            "spawnelf"  => Some(Self::cmd_spawn_elf),
+            "spawn" => Some(Self::cmd_spawn_elf),
+            "spawnelf" => Some(Self::cmd_spawn_elf),
             #[cfg(all(feature = "orbital", feature = "embed-orbital"))]
-            "orbital"   => Some(Self::cmd_orbital),
-            "exec"      => Some(Self::cmd_exec),
+            "orbital" => Some(Self::cmd_orbital),
+            "exec" => Some(Self::cmd_exec),
             #[cfg(feature = "games")]
-            "nwm-test"  => Some(Self::cmd_nwm_test),
-            "bench"     => Some(Self::cmd_bench),
-            "test"      => Some(Self::cmd_test),
-            "compress"  => Some(Self::cmd_compress),
-            "snap"      => Some(Self::cmd_snap),
-            "ls-snap"   => Some(Self::cmd_ls_snap),
-            "rm-snap"   => Some(Self::cmd_rm_snap),
+            "nwm-test" => Some(Self::cmd_nwm_test),
+            "bench" => Some(Self::cmd_bench),
+            "test" => Some(Self::cmd_test),
+            "compress" => Some(Self::cmd_compress),
+            "snap" => Some(Self::cmd_snap),
+            "ls-snap" => Some(Self::cmd_ls_snap),
+            "rm-snap" => Some(Self::cmd_rm_snap),
             _ => None,
         }
     }
@@ -410,12 +714,14 @@ impl Shell {
         if let Some(func) = Self::find_builtin(name) {
             func(self, args)
         } else {
-            // Try spawning as ELF
+            // Try spawning as ELF — full file (ELFs can exceed 64 KiB) with
+            // the typed command line as argv.
             let resolved = self.resolve_path(name);
-            let mut buf = alloc::vec![0u8; 65536];
-            match VFS.read().read_raw(&resolved, &mut buf, 0) {
-                Ok(n) if n > 0 => {
-                    match crate::process::scheduler::spawn_elf(&buf[..n]) {
+            match VFS.read().read_raw_all(&resolved) {
+                Ok(data) if !data.is_empty() => {
+                    let argv: Vec<Vec<u8>> =
+                        parsed.args.iter().map(|s| s.as_bytes().to_vec()).collect();
+                    match crate::process::scheduler::spawn_elf_with_args(data, argv, Vec::new()) {
                         Some(pid) => {
                             println!("Spawned PID={} from '{}'", pid.0, resolved);
                             if parsed.background {
@@ -427,7 +733,10 @@ impl Shell {
                             }
                             0
                         }
-                        None => { println!("Failed to spawn '{}'", resolved); 1 }
+                        None => {
+                            println!("Failed to spawn '{}'", resolved);
+                            1
+                        }
                     }
                 }
                 _ => {
@@ -446,19 +755,22 @@ impl Shell {
     pub fn run(&mut self) -> ! {
         // If the console is active, keep preemption disabled to avoid freezing.
         // Otherwise (GUI active), enable preemption so userspace GUI runs.
-        if crate::drivers::fb_console::GPU_CONSOLE_ACTIVE.load(core::sync::atomic::Ordering::SeqCst) {
+        if crate::drivers::fb_console::GPU_CONSOLE_ACTIVE.load(core::sync::atomic::Ordering::SeqCst)
+        {
             crate::process::scheduler::disable_preemption();
         } else {
             crate::process::scheduler::enable_preemption();
             crate::process::scheduler::yield_now();
         }
 
-
         let ms = crate::timer::uptime_ms();
         println!("\x1b[36m\x1b[1m  ⚡ ZiqaKernel v0.1 ⚡\x1b[0m");
         println!("\x1b[2m  ─────────────────────────────────────────────\x1b[0m");
-        println!("\x1b[32m  System ready\x1b[0m  uptime={}ms  cpu=x86_64  mem={}MiB",
-            ms, crate::memory::heap::HEAP_SIZE / (1024 * 1024));
+        println!(
+            "\x1b[32m  System ready\x1b[0m  uptime={}ms  cpu=x86_64  mem={}MiB",
+            ms,
+            crate::memory::heap::HEAP_SIZE / (1024 * 1024)
+        );
         println!("\x1b[2m  Type 'help' for available commands\x1b[0m");
         println!("");
 
@@ -491,13 +803,19 @@ impl Shell {
                 let mut tmp = [0u8; 12];
                 let mut tp = 0;
                 let mut n = self.last_exit_status;
-                if n < 0 { tmp[tp] = b'-'; tp += 1; n = -n; }
+                if n < 0 {
+                    tmp[tp] = b'-';
+                    tp += 1;
+                    n = -n;
+                }
                 let start = tp;
                 loop {
                     tmp[tp] = b'0' + (n % 10) as u8;
                     tp += 1;
                     n /= 10;
-                    if n == 0 { break; }
+                    if n == 0 {
+                        break;
+                    }
                 }
                 tmp[start..tp].reverse();
                 buf[pos..pos + (tp - start)].copy_from_slice(&tmp[start..tp]);
@@ -513,7 +831,8 @@ impl Shell {
 
             if cwd != "/" {
                 let space = b" ";
-                buf[pos] = space[0]; pos += 1;
+                buf[pos] = space[0];
+                pos += 1;
                 let cb = cwd.as_bytes();
                 let remaining = buf.len() - pos;
                 let cc = cb.len().min(remaining);
@@ -533,7 +852,9 @@ impl Shell {
 
             self.read_line();
 
-            let has_input = self.input_buf[..self.cursor].iter().any(|&b| b != b' ' && b != b'\t' && b != b'\r' && b != b'\n');
+            let has_input = self.input_buf[..self.cursor]
+                .iter()
+                .any(|&b| b != b' ' && b != b'\t' && b != b'\r' && b != b'\n');
             if has_input {
                 self.push_history();
                 let input = core::str::from_utf8(&self.input_buf[..self.cursor]).unwrap_or("");
@@ -557,7 +878,8 @@ impl Shell {
                 };
 
                 // Environment variable expansion
-                let expanded = Self::expand_vars(&expanded_input, &self.env, self.last_exit_status, 0);
+                let expanded =
+                    Self::expand_vars(&expanded_input, &self.env, self.last_exit_status, 0);
 
                 match Self::parse_line(&expanded) {
                     Ok(cmd) => {
@@ -570,7 +892,9 @@ impl Shell {
                 }
             }
             self.update_status_bar();
-            println!("\x1b[2m──────────────────────────────────────────────────────────────────────\x1b[0m");
+            println!(
+                "\x1b[2m──────────────────────────────────────────────────────────────────────\x1b[0m"
+            );
             self.history_pos = -1;
             self.cursor = 0;
         }
@@ -578,8 +902,14 @@ impl Shell {
 
     fn push_history(&mut self) {
         let input = core::str::from_utf8(&self.input_buf[..self.cursor]).unwrap_or("");
-        if input.is_empty() { return; }
-        let last = self.history.last().map(|e| e.as_str() == input).unwrap_or(false);
+        if input.is_empty() {
+            return;
+        }
+        let last = self
+            .history
+            .last()
+            .map(|e| e.as_str() == input)
+            .unwrap_or(false);
         if !last {
             if self.history.len() >= MAX_HISTORY {
                 self.history.remove(0);
@@ -623,7 +953,9 @@ impl Shell {
         let bytes = entry.as_bytes();
         let len = bytes.len().min(255);
         self.input_buf[..len].copy_from_slice(&bytes[..len]);
-        if len < 256 { self.input_buf[len] = 0; }
+        if len < 256 {
+            self.input_buf[len] = 0;
+        }
         *idx = len;
         self.refresh_line(*idx);
     }
@@ -636,7 +968,11 @@ impl Shell {
         let is_first_word = last_space == 0;
 
         let candidates: Vec<String> = if is_first_word {
-            COMMANDS.iter().filter(|c| c.starts_with(prefix)).map(|s| s.to_string()).collect()
+            COMMANDS
+                .iter()
+                .filter(|c| c.starts_with(prefix))
+                .map(|s| s.to_string())
+                .collect()
         } else if !prefix.is_empty() {
             let cmd_end = input.find(' ').unwrap_or(input.len());
             let cmd = &input[..cmd_end];
@@ -690,7 +1026,10 @@ impl Shell {
     }
 
     fn complete_arg(&self, cmd: &str, prefix: &str) -> Vec<String> {
-        if matches!(cmd, "ls" | "cd" | "edit" | "rm" | "cat" | "mkdir" | "dir" | "spawnelf" | "spawn") {
+        if matches!(
+            cmd,
+            "ls" | "cd" | "edit" | "rm" | "cat" | "mkdir" | "dir" | "spawnelf" | "spawn"
+        ) {
             let vfs = VFS.read();
             let all = vfs.list();
             let cwd = self.cwd_str();
@@ -701,17 +1040,25 @@ impl Shell {
             } else {
                 alloc::format!("{}/{}", cwd, prefix)
             };
-            let matched: Vec<String> = all.into_iter().filter(|p| p.starts_with(&search_prefix)).collect();
+            let matched: Vec<String> = all
+                .into_iter()
+                .filter(|p| p.starts_with(&search_prefix))
+                .collect();
             if matched.is_empty() {
                 return Vec::new();
             }
             if prefix.starts_with('/') {
                 return matched;
             }
-            let cwd_prefix: String = if cwd == "/" { "/".to_string() } else { alloc::format!("{}/", cwd) };
-            return matched.into_iter().map(|p| {
-                p.strip_prefix(&cwd_prefix).unwrap_or(&p).to_string()
-            }).collect();
+            let cwd_prefix: String = if cwd == "/" {
+                "/".to_string()
+            } else {
+                alloc::format!("{}/", cwd)
+            };
+            return matched
+                .into_iter()
+                .map(|p| p.strip_prefix(&cwd_prefix).unwrap_or(&p).to_string())
+                .collect();
         }
 
         if matches!(cmd, "syscall" | "syscalls") {
@@ -729,7 +1076,11 @@ impl Shell {
 
         if matches!(cmd, "kill" | "exec") {
             let pids = crate::process::scheduler::list_pids();
-            return pids.iter().map(|p| alloc::format!("{}", p.0)).filter(|s| s.starts_with(prefix)).collect();
+            return pids
+                .iter()
+                .map(|p| alloc::format!("{}", p.0))
+                .filter(|s| s.starts_with(prefix))
+                .collect();
         }
 
         Vec::new()
@@ -756,10 +1107,14 @@ impl Shell {
         let seconds = secs % 60;
         let mem_usage = crate::memory::heapstats::get_stats().current_usage_bytes() / 1024;
         let pcount = crate::process::scheduler::list_pids().len();
-        crate::drivers::vga::set_status_text(
-            &alloc::format!(" \x1b[30;47m \x1b[36mZIQA\x1b[0m v0.1 | \x1b[33m{:02}:{:02}:{:02}\x1b[0m | \x1b[32mMem: {}K\x1b[0m | \x1b[35mProcs: {}\x1b[0m | \x1b[33mPress PgUp/PgDn for scrollback\x1b[0m ",
-                hours, minutes, seconds, mem_usage, pcount)
-        );
+        crate::drivers::vga::set_status_text(&alloc::format!(
+            " \x1b[30;47m \x1b[36mZIQA\x1b[0m v0.1 | \x1b[33m{:02}:{:02}:{:02}\x1b[0m | \x1b[32mMem: {}K\x1b[0m | \x1b[35mProcs: {}\x1b[0m | \x1b[33mPress PgUp/PgDn for scrollback\x1b[0m ",
+            hours,
+            minutes,
+            seconds,
+            mem_usage,
+            pcount
+        ));
     }
 
     fn read_line(&mut self) {
@@ -775,7 +1130,8 @@ impl Shell {
             if read_stdin(&mut byte) > 0 {
                 let b = byte[0];
                 match b {
-                    0x80 => { // Up arrow — history back
+                    0x80 => {
+                        // Up arrow — history back
                         if !self.history.is_empty() {
                             if self.history_pos < 0 {
                                 self.history_pos = self.history.len() as isize - 1;
@@ -785,7 +1141,8 @@ impl Shell {
                             self.load_history(&mut idx);
                         }
                     }
-                    0x81 => { // Down arrow — history forward
+                    0x81 => {
+                        // Down arrow — history forward
                         if self.history_pos >= 0 {
                             self.history_pos += 1;
                             if self.history_pos as usize >= self.history.len() {
@@ -798,39 +1155,44 @@ impl Shell {
                             }
                         }
                     }
-                    0x82 => { // Left Arrow
+                    0x82 => {
+                        // Left Arrow
                         if idx > 0 {
                             idx -= 1;
                             crate::drivers::vga::set_cursor_pos(24, idx + self.prompt_len());
                         }
                     }
-                    0x83 => { // Right Arrow
+                    0x83 => {
+                        // Right Arrow
                         if idx < 255 && self.input_buf[idx] != 0 {
                             idx += 1;
                             crate::drivers::vga::set_cursor_pos(24, idx + self.prompt_len());
                         }
                     }
-                    8 | 127 => { // Backspace
+                    8 | 127 => {
+                        // Backspace
                         if idx > 0 {
                             let len = self.input_buf.iter().position(|&b| b == 0).unwrap_or(256);
-                            for i in idx-1..len-1 {
-                                self.input_buf[i] = self.input_buf[i+1];
+                            for i in idx - 1..len - 1 {
+                                self.input_buf[i] = self.input_buf[i + 1];
                             }
-                            self.input_buf[len-1] = 0;
+                            self.input_buf[len - 1] = 0;
                             idx -= 1;
                             self.refresh_line(idx);
                         }
                     }
-                    0x09 => { // Tab
+                    0x09 => {
+                        // Tab
                         self.autocomplete(&mut idx);
                     }
-                    0x88 => { // Delete
+                    0x88 => {
+                        // Delete
                         if idx < 255 && self.input_buf[idx] != 0 {
                             let len = self.input_buf.iter().position(|&b| b == 0).unwrap_or(256);
-                            for i in idx..len-1 {
-                                self.input_buf[i] = self.input_buf[i+1];
+                            for i in idx..len - 1 {
+                                self.input_buf[i] = self.input_buf[i + 1];
                             }
-                            self.input_buf[len-1] = 0;
+                            self.input_buf[len - 1] = 0;
                             self.refresh_line(idx);
                         }
                     }
@@ -924,68 +1286,101 @@ impl Shell {
 
     fn cmd_help(&mut self, _args: &[String]) -> i32 {
         println!("{}{}  ⚡ ZiqaKernel Shell ⚡{}", C_CYAN, C_BOLD, C_RESET);
-        println!("{}  ─────────────────────────────────────{}", C_DIM, C_RESET);
+        println!(
+            "{}  ─────────────────────────────────────{}",
+            C_DIM, C_RESET
+        );
         println!("");
 
         let groups: &[(&str, &[(&str, &str)])] = &[
-            ("Filesystem", &[
-                ("ls [path]",        "list directory contents"),
-                ("dir [path]",       "detailed listing with sizes"),
-                ("cd [path]",        "change directory (.. / - for previous). Use -v to print new cwd"),
-                ("pwd",              "print working directory"),
-                ("mkdir <path>",     "create a directory"),
-                ("rm <path>",        "remove a file"),
-                ("cat [-n] <path>",  "display file (-n for line numbers)"),
-                ("mv <src> <dst>",   "move/rename a file"),
-                #[cfg(feature = "ziqafs")]
-                ("cp <src> <dst>",   "copy a file"),
-                ("touch <path>",     "create file or update mtime"),
-                #[cfg(feature = "ziqafs")]
-                ("stat <path>",      "show inode details"),
-                #[cfg(feature = "ziqafs")]
-                ("du [path]",        "disk usage in blocks"),
-                ("edit <path>",      "nano-like text editor"),
-            ]),
-            ("Process", &[
-                ("spawnelf <path>",  "spawn ELF from VFS"),
-                #[cfg(all(feature = "orbital", feature = "embed-orbital"))]
-                ("orbital",          "spawn embedded Redox Orbital compositor"),
-                ("exec <pid>",       "execute process entry point"),
-                ("kill <pid> [sig]", "send signal (name or number)"),
-                ("sleep <ms|Ns>",    "sleep milliseconds or Ns seconds"),
-            ]),
-            ("System", &[
-                ("help",             "show this message"),
-                ("uptime",           "kernel uptime + system summary"),
-                ("meminfo",          "heap memory statistics"),
-                ("lsblk",            "list registered block devices"),
-                ("blkinfo <dev>",    "show details of a block device"),
-                ("mount",            "list mounted filesystems"),
-                #[cfg(feature = "ziqafs")]
-                ("diskinfo",         "ZiqaFS disk usage + fsck"),
-                ("klog [lvl] [-N]",  "kernel log (debug/info/error, -N last N)"),
-                ("syscalls [filter]", "list kernel syscall table"),
-                ("syscall <name|nr>", "probe a safe syscall"),
-                ("dashboard",        "real-time system dashboard"),
-                ("reboot",           "reboot the system"),
-                ("clear",            "clear screen"),
-                ("echo <text>",      "print text. Use -N for null-terminated output"),
-                ("history",          "show command history"),
-                ("alias [n=v]",      "define or list aliases"),
-                ("export N=V",       "set environment variable"),
-            ]),
+            (
+                "Filesystem",
+                &[
+                    ("ls [path]", "list directory contents"),
+                    ("dir [path]", "detailed listing with sizes"),
+                    (
+                        "cd [path]",
+                        "change directory (.. / - for previous). Use -v to print new cwd",
+                    ),
+                    ("pwd", "print working directory"),
+                    ("mkdir <path>", "create a directory"),
+                    ("rm <path>", "remove a file"),
+                    ("cat [-n] <path>", "display file (-n for line numbers)"),
+                    ("mv <src> <dst>", "move/rename a file"),
+                    #[cfg(feature = "ziqafs")]
+                    ("cp <src> <dst>", "copy a file"),
+                    ("touch <path>", "create file or update mtime"),
+                    #[cfg(feature = "ziqafs")]
+                    ("stat <path>", "show inode details"),
+                    #[cfg(feature = "ziqafs")]
+                    ("du [path]", "disk usage in blocks"),
+                    ("edit <path>", "nano-like text editor"),
+                ],
+            ),
+            (
+                "Process",
+                &[
+                    ("spawnelf <path>", "spawn ELF from VFS"),
+                    #[cfg(all(feature = "orbital", feature = "embed-orbital"))]
+                    ("orbital", "spawn embedded Redox Orbital compositor"),
+                    ("exec <pid>", "execute process entry point"),
+                    ("kill <pid> [sig]", "send signal (name or number)"),
+                    ("sleep <ms|Ns>", "sleep milliseconds or Ns seconds"),
+                ],
+            ),
+            (
+                "System",
+                &[
+                    ("help", "show this message"),
+                    ("uptime", "kernel uptime + system summary"),
+                    ("meminfo", "heap memory statistics"),
+                    ("lsblk", "list registered block devices"),
+                    ("blkinfo <dev>", "show details of a block device"),
+                    ("mount", "list mounted filesystems"),
+                    #[cfg(feature = "ziqafs")]
+                    ("diskinfo", "ZiqaFS disk usage + fsck"),
+                    (
+                        "klog [lvl] [-N]",
+                        "kernel log (debug/info/error, -N last N)",
+                    ),
+                    ("syscalls [filter]", "list kernel syscall table"),
+                    ("syscall <name|nr>", "probe a safe syscall"),
+                    ("dashboard", "real-time system dashboard"),
+                    ("reboot", "reboot the system"),
+                    ("clear", "clear screen"),
+                    (
+                        "echo <text>",
+                        "print text. Use -N for null-terminated output",
+                    ),
+                    ("history", "show command history"),
+                    ("alias [n=v]", "define or list aliases"),
+                    ("export N=V", "set environment variable"),
+                ],
+            ),
             #[cfg(feature = "net")]
-            ("Network", &[
-                ("netstat",          "network device statistics"),
-                ("ping [-c N] <ip>", "ICMP echo (SLIRP: gateway only, no external ICMP)"),
-                ("wget [-O f] <url>", "HTTP GET (SLIRP: use IP literals, limited DNS)"),
-            ]),
+            (
+                "Network",
+                &[
+                    ("netstat", "network device statistics"),
+                    (
+                        "ping [-c N] <ip>",
+                        "ICMP echo (SLIRP: gateway only, no external ICMP)",
+                    ),
+                    (
+                        "wget [-O f] <url>",
+                        "HTTP GET (SLIRP: use IP literals, limited DNS)",
+                    ),
+                ],
+            ),
             #[cfg(feature = "games")]
-            ("Entertainment", &[
-                ("doom [steps]",     "DOOM fire demo (SPACE=blow, T=tornado)"),
-                ("tetris",           "graphical Tetris on VGA console"),
-                ("nwm-test",         "launch native Wayland compositor + Zig client"),
-            ]),
+            (
+                "Entertainment",
+                &[
+                    ("doom [steps]", "DOOM fire demo (SPACE=blow, T=tornado)"),
+                    ("tetris", "graphical Tetris on VGA console"),
+                    ("nwm-test", "launch native Wayland compositor + Zig client"),
+                ],
+            ),
         ];
 
         for (group_name, cmds) in groups {
@@ -1017,7 +1412,10 @@ impl Shell {
     fn cmd_syscalls(&mut self, args: &[String]) -> i32 {
         let filter = args.first().map(|s| s.as_str()).unwrap_or("");
         println!("{}{}  SYSCALLS{}", C_YELLOW, C_BOLD, C_RESET);
-        println!("  {:>5}  {:<22} {:<10} {:<22} {}", "NR", "NAME", "GROUP", "ARGS", "SAFE");
+        println!(
+            "  {:>5}  {:<22} {:<10} {:<22} {}",
+            "NR", "NAME", "GROUP", "ARGS", "SAFE"
+        );
         let mut shown = 0usize;
         for entry in SYSCALLS {
             let nr_text = alloc::format!("{}", entry.nr);
@@ -1028,19 +1426,24 @@ impl Shell {
             if !matches {
                 continue;
             }
-            println!("  {:>5}  {:<22} {:<10} {:<22} {}",
+            println!(
+                "  {:>5}  {:<22} {:<10} {:<22} {}",
                 entry.nr,
                 entry.name,
                 entry.category,
                 entry.args,
-                if entry.probe { "probe" } else { "listed" });
+                if entry.probe { "probe" } else { "listed" }
+            );
             shown += 1;
         }
         if shown == 0 {
             println!("  no syscalls match '{}'", filter);
             return 1;
         }
-        println!("{}  {} syscall(s). Use: syscall <name|nr>{}", C_DIM, shown, C_RESET);
+        println!(
+            "{}  {} syscall(s). Use: syscall <name|nr>{}",
+            C_DIM, shown, C_RESET
+        );
         0
     }
 
@@ -1051,12 +1454,25 @@ impl Shell {
             return 1;
         };
         let Some(entry) = Self::find_syscall_entry(name) else {
-            println!("Unknown syscall '{}'. Use 'syscalls' to list supported numbers.", name);
+            println!(
+                "Unknown syscall '{}'. Use 'syscalls' to list supported numbers.",
+                name
+            );
             return 1;
         };
-        println!("{}{}  {} ({}){}", C_CYAN, C_BOLD, entry.name, entry.nr, C_RESET);
+        println!(
+            "{}{}  {} ({}){}",
+            C_CYAN, C_BOLD, entry.name, entry.nr, C_RESET
+        );
         println!("  group: {}", entry.category);
-        println!("  args : {}", if entry.args.is_empty() { "(none)" } else { entry.args });
+        println!(
+            "  args : {}",
+            if entry.args.is_empty() {
+                "(none)"
+            } else {
+                entry.args
+            }
+        );
         println!("  desc : {}", entry.desc);
         if !entry.probe {
             println!("  status: listed only; unsafe or requires userspace process context");
@@ -1072,14 +1488,19 @@ impl Shell {
             }
             205 => crate::timer::uptime_ms(),
             206 => 0,
-            crate::abi::syscall::nr::ZIQA_IPC_CREATE => {
-                crate::ipc::create_channel().map(|id| id as u64).unwrap_or(u64::MAX)
-            }
+            crate::abi::syscall::nr::ZIQA_IPC_CREATE => crate::ipc::create_channel()
+                .map(|id| id as u64)
+                .unwrap_or(u64::MAX),
             crate::abi::syscall::nr::ZIQA_SIG_GETMASK => {
-                crate::process::scheduler::with_current_task(|p| p.signals.blocked as u64).unwrap_or(0)
+                crate::process::scheduler::with_current_task(|p| p.signals.blocked as u64)
+                    .unwrap_or(0)
             }
             crate::abi::syscall::nr::ZIQA_DEV_GET_GPU_CHAN => {
-                crate::drivers::virtio_gpu::GPU_IPC_CHANNEL.lock().as_ref().copied().unwrap_or(0) as u64
+                crate::drivers::virtio_gpu::GPU_IPC_CHANNEL
+                    .lock()
+                    .as_ref()
+                    .copied()
+                    .unwrap_or(0) as u64
             }
             _ => 0,
         };
@@ -1110,13 +1531,32 @@ impl Shell {
         let mem_pct = (stats.current_usage_bytes() * 100) / crate::memory::heap::HEAP_SIZE as u64;
         println!("{}{}  UPTIME{}", C_YELLOW, C_BOLD, C_RESET);
         if days > 0 {
-            println!("  up {}d {:02}:{:02}:{:02},  {} processes,  mem {}% used",
-                days, hrs % 24, mins % 60, secs % 60, proc_count, mem_pct);
+            println!(
+                "  up {}d {:02}:{:02}:{:02},  {} processes,  mem {}% used",
+                days,
+                hrs % 24,
+                mins % 60,
+                secs % 60,
+                proc_count,
+                mem_pct
+            );
         } else {
-            println!("  up {:02}:{:02}:{:02},  {} processes,  mem {}% used",
-                hrs, mins % 60, secs % 60, proc_count, mem_pct);
+            println!(
+                "  up {:02}:{:02}:{:02},  {} processes,  mem {}% used",
+                hrs,
+                mins % 60,
+                secs % 60,
+                proc_count,
+                mem_pct
+            );
         }
-        println!("  {}ticks: {}  raw: {}ms{}", C_DIM, crate::timer::uptime_ticks(), ms, C_RESET);
+        println!(
+            "  {}ticks: {}  raw: {}ms{}",
+            C_DIM,
+            crate::timer::uptime_ticks(),
+            ms,
+            C_RESET
+        );
         0
     }
 
@@ -1129,11 +1569,13 @@ impl Shell {
         for part in level_str.split_whitespace() {
             match part {
                 "debug" => level = Level::Debug,
-                "warn"  => level = Level::Warn,
+                "warn" => level = Level::Warn,
                 "error" => level = Level::Error,
-                "info"  => level = Level::Info,
+                "info" => level = Level::Info,
                 n if n.starts_with('-') => {
-                    if let Ok(v) = n[1..].parse::<usize>() { limit = v; }
+                    if let Ok(v) = n[1..].parse::<usize>() {
+                        limit = v;
+                    }
                 }
                 _ => {}
             }
@@ -1143,18 +1585,25 @@ impl Shell {
         let skip = total.saturating_sub(limit);
         let mut shown = 0;
         for (i, entry) in klog.iter().enumerate() {
-            if i < skip { continue; }
+            if i < skip {
+                continue;
+            }
             if entry.level <= level {
                 let ms = entry.tick * 10; // ticks → ms (10ms/tick)
                 let level_color = match entry.level {
                     Level::Error => C_RED,
-                    Level::Warn  => C_YELLOW,
-                    Level::Info  => C_GREEN,
+                    Level::Warn => C_YELLOW,
+                    Level::Info => C_GREEN,
                     Level::Debug => C_DIM,
                 };
-                println!("{}[{}]{} [{:>8}ms] {}",
-                    level_color, entry.level.as_str(), C_RESET,
-                    ms, entry.message());
+                println!(
+                    "{}[{}]{} [{:>8}ms] {}",
+                    level_color,
+                    entry.level.as_str(),
+                    C_RESET,
+                    ms,
+                    entry.message()
+                );
                 shown += 1;
             }
         }
@@ -1166,21 +1615,24 @@ impl Shell {
         0
     }
 
-
-
     fn cmd_spawn_elf(&mut self, args: &[String]) -> i32 {
         let p = match args.first().map(|s| s.as_str()) {
             Some(s) => s,
-            None => { println!("Usage: spawnelf <path>"); return 1; }
+            None => {
+                println!("Usage: spawnelf <path>");
+                return 1;
+            }
         };
         let resolved = self.resolve_path(p);
         let is_orbital = resolved.ends_with("orbital.elf");
+        let mut argv: Vec<Vec<u8>> = alloc::vec![alloc::vec::Vec::from(resolved.as_bytes())];
+        argv.extend(args[1..].iter().map(|s| s.as_bytes().to_vec()));
         match crate::fs::vfs::VFS.read().read_raw_all(&resolved) {
             Ok(data) => {
                 let pid = if is_orbital {
                     crate::process::scheduler::spawn_redox_elf_from_vec(data)
                 } else {
-                    crate::process::scheduler::spawn_elf_from_vec(data)
+                    crate::process::scheduler::spawn_elf_with_args(data, argv, Vec::new())
                 };
                 match pid {
                     Some(pid) => println!("Spawned PID={} from '{}'", pid.0, resolved),
@@ -1199,12 +1651,27 @@ impl Shell {
             Some(pid) => {
                 crate::process::scheduler::with_process_mut(pid, |proc| {
                     let full = crate::capability::Permissions::full();
-                    proc.capabilities.grant(crate::capability::ResourceKind::File, full, 0, None);
-                    proc.capabilities.grant(crate::capability::ResourceKind::Memory, full, 0, None);
-                    proc.capabilities.grant(crate::capability::ResourceKind::DeviceIo, full, 0, None);
-                    proc.capabilities.grant(crate::capability::ResourceKind::IpcChannel, full, 0, None);
+                    proc.capabilities
+                        .grant(crate::capability::ResourceKind::File, full, 0, None);
+                    proc.capabilities
+                        .grant(crate::capability::ResourceKind::Memory, full, 0, None);
+                    proc.capabilities.grant(
+                        crate::capability::ResourceKind::DeviceIo,
+                        full,
+                        0,
+                        None,
+                    );
+                    proc.capabilities.grant(
+                        crate::capability::ResourceKind::IpcChannel,
+                        full,
+                        0,
+                        None,
+                    );
                 });
-                println!("Spawned Orbital PID={} from embedded assets/orbital.elf", pid.0);
+                println!(
+                    "Spawned Orbital PID={} from embedded assets/orbital.elf",
+                    pid.0
+                );
                 crate::process::scheduler::yield_now();
             }
             None => println!("orbital: failed to spawn embedded assets/orbital.elf"),
@@ -1212,17 +1679,23 @@ impl Shell {
         0
     }
 
-
     fn cmd_exec(&mut self, args: &[String]) -> i32 {
         let pid_val = match args.first().and_then(|s| s.parse::<u64>().ok()) {
             Some(v) => v,
-            None => { println!("Usage: exec <pid>"); return 1; }
+            None => {
+                println!("Usage: exec <pid>");
+                return 1;
+            }
         };
         let pid = crate::process::Pid(pid_val);
         use crate::process::scheduler::{self, with_process, with_process_mut};
 
         let Some(entry) = with_process(pid, |proc| {
-            println!("[EXEC] Switching to PID {} entry=0x{:x}", pid_val, proc.entry_point.as_u64());
+            println!(
+                "[EXEC] Switching to PID {} entry=0x{:x}",
+                pid_val,
+                proc.entry_point.as_u64()
+            );
             Some(proc.entry_point.as_u64())
         }) else {
             println!("exec: no process with PID {}", pid_val);
@@ -1243,32 +1716,50 @@ impl Shell {
         let mut rows = alloc::vec::Vec::new();
         for pid in pids {
             if let Some(row) = crate::process::scheduler::with_process(pid, |p| {
-                (p.pid.0, p.state, p.priority, p.parent, p.abi, p.entry_point.as_u64())
+                (
+                    p.pid.0,
+                    p.state,
+                    p.priority,
+                    p.parent,
+                    p.abi,
+                    p.entry_point.as_u64(),
+                )
             }) {
                 rows.push(row);
             }
         }
-        println!("{}{}  PROCESSES  ({} total){}", C_YELLOW, C_BOLD, rows.len(), C_RESET);
+        println!(
+            "{}{}  PROCESSES  ({} total){}",
+            C_YELLOW,
+            C_BOLD,
+            rows.len(),
+            C_RESET
+        );
         println!("  ┌──────┬──────────────┬──────┬────────┬──────────┬────────────────┐");
-        println!("  │ {}PID  │ STATE        │ PRI  │ PARENT │ ABI      │ ENTRY          {}│", C_CYAN, C_RESET);
+        println!(
+            "  │ {}PID  │ STATE        │ PRI  │ PARENT │ ABI      │ ENTRY          {}│",
+            C_CYAN, C_RESET
+        );
         println!("  ├──────┼──────────────┼──────┼────────┼──────────┼────────────────┤");
         for (pid, state, pri, parent, abi, entry) in &rows {
             let (sc, ss) = match state {
-                crate::process::ProcessState::Running  => (C_GREEN,  "Running     "),
-                crate::process::ProcessState::Ready    => (C_CYAN,   "Ready       "),
-                crate::process::ProcessState::Blocked  => (C_YELLOW, "Blocked     "),
-                crate::process::ProcessState::Created  => (C_DIM,    "Created     "),
-                crate::process::ProcessState::Exited(_)  => (C_RED,    "Exited      "),
-                crate::process::ProcessState::Canceled  => (C_MAGENTA,"Canceled    "),
+                crate::process::ProcessState::Running => (C_GREEN, "Running     "),
+                crate::process::ProcessState::Ready => (C_CYAN, "Ready       "),
+                crate::process::ProcessState::Blocked => (C_YELLOW, "Blocked     "),
+                crate::process::ProcessState::Created => (C_DIM, "Created     "),
+                crate::process::ProcessState::Exited(_) => (C_RED, "Exited      "),
+                crate::process::ProcessState::Canceled => (C_MAGENTA, "Canceled    "),
             };
             let abi_s = match abi {
-                crate::process::AbiKind::LinuxElf   => "Linux/ELF ",
-                crate::process::AbiKind::Wasm        => "WASM      ",
-                crate::process::AbiKind::ZiqaNative  => "ZiqaNative",
-                crate::process::AbiKind::RedoxElf    => "Redox/ELF ",
+                crate::process::AbiKind::LinuxElf => "Linux/ELF ",
+                crate::process::AbiKind::Wasm => "WASM      ",
+                crate::process::AbiKind::ZiqaNative => "ZiqaNative",
+                crate::process::AbiKind::RedoxElf => "Redox/ELF ",
             };
-            println!("  │ {:>4} │ {}{}{} │ {:>4} │ {:>6} │ {} │ 0x{:012x} │",
-                pid, sc, ss, C_RESET, pri, parent, abi_s, entry);
+            println!(
+                "  │ {:>4} │ {}{}{} │ {:>4} │ {:>6} │ {} │ 0x{:012x} │",
+                pid, sc, ss, C_RESET, pri, parent, abi_s, entry
+            );
         }
         println!("  └──────┴──────────────┴──────┴────────┴──────────┴────────────────┘");
         0
@@ -1279,28 +1770,40 @@ impl Shell {
         let sig_str = args.get(1).map(|s| s.as_str());
         let pid_val = match pid_str.and_then(|s| s.parse::<u64>().ok()) {
             Some(v) => v,
-            None => { println!("Usage: kill <pid> [signal]\n  Signals: SIGTERM(15) SIGKILL(9) SIGINT(2) SIGHUP(1) SIGUSR1(10) SIGUSR2(12)"); return 1; }
+            None => {
+                println!(
+                    "Usage: kill <pid> [signal]\n  Signals: SIGTERM(15) SIGKILL(9) SIGINT(2) SIGHUP(1) SIGUSR1(10) SIGUSR2(12)"
+                );
+                return 1;
+            }
         };
         let signum: u8 = match sig_str {
             None => 15,
             Some(s) => match s.to_uppercase().as_str() {
                 "SIGTERM" | "TERM" => 15,
                 "SIGKILL" | "KILL" => 9,
-                "SIGINT"  | "INT"  => 2,
-                "SIGHUP"  | "HUP"  => 1,
+                "SIGINT" | "INT" => 2,
+                "SIGHUP" | "HUP" => 1,
                 "SIGUSR1" | "USR1" => 10,
                 "SIGUSR2" | "USR2" => 12,
                 "SIGSTOP" | "STOP" => 19,
                 "SIGCONT" | "CONT" => 18,
                 n => n.parse().unwrap_or(15),
-            }
+            },
         };
         let sig_name = match signum {
-            1 => "SIGHUP", 2 => "SIGINT", 9 => "SIGKILL", 10 => "SIGUSR1",
-            12 => "SIGUSR2", 15 => "SIGTERM", 18 => "SIGCONT", 19 => "SIGSTOP", _ => "SIG",
+            1 => "SIGHUP",
+            2 => "SIGINT",
+            9 => "SIGKILL",
+            10 => "SIGUSR1",
+            12 => "SIGUSR2",
+            15 => "SIGTERM",
+            18 => "SIGCONT",
+            19 => "SIGSTOP",
+            _ => "SIG",
         };
-        let ok = crate::process::scheduler::SCHEDULER
-            .send_signal(crate::process::Pid(pid_val), signum);
+        let ok =
+            crate::process::scheduler::SCHEDULER.send_signal(crate::process::Pid(pid_val), signum);
         if ok {
             println!("Sent {}({}) to PID {}", sig_name, signum, pid_val);
         } else {
@@ -1312,17 +1815,26 @@ impl Shell {
     fn cmd_sleep(&mut self, args: &[String]) -> i32 {
         let arg = match args.first().map(|s| s.as_str()) {
             Some(v) => v,
-            None => { println!("Usage: sleep <ms>  or  sleep <N>s"); return 1; }
+            None => {
+                println!("Usage: sleep <ms>  or  sleep <N>s");
+                return 1;
+            }
         };
         let ms: u64 = if let Some(s) = arg.strip_suffix('s') {
             s.parse::<u64>().unwrap_or(0) * 1000
         } else {
             arg.parse().unwrap_or(0)
         };
-        if ms == 0 { println!("sleep: invalid duration '{}'", arg); return 1; }
+        if ms == 0 {
+            println!("sleep: invalid duration '{}'", arg);
+            return 1;
+        }
         crate::timer::sleep_ms(crate::process::Pid(0), ms);
-        if ms >= 1000 { println!("Slept {}.{}s", ms / 1000, (ms % 1000) / 100); }
-        else { println!("Slept {}ms", ms); }
+        if ms >= 1000 {
+            println!("Slept {}.{}s", ms / 1000, (ms % 1000) / 100);
+        } else {
+            println!("Slept {}ms", ms);
+        }
         0
     }
 
@@ -1342,14 +1854,25 @@ impl Shell {
         let peak_pos = peak * bar_width / heap_size;
 
         println!("{}{}  MEMORY{}", C_YELLOW, C_BOLD, C_RESET);
-        println!("  Heap:  0x{:x}  size: {} MiB ({} KiB)", crate::memory::heap::HEAP_START, heap_mib, heap_kib);
+        println!(
+            "  Heap:  0x{:x}  size: {} MiB ({} KiB)",
+            crate::memory::heap::HEAP_START,
+            heap_mib,
+            heap_kib
+        );
         println!("");
 
         // Bar: [████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]
         print!("  [");
         for i in 0..bar_width {
             if i < filled {
-                let c = if pct > 80 { C_RED } else if pct > 50 { C_YELLOW } else { C_GREEN };
+                let c = if pct > 80 {
+                    C_RED
+                } else if pct > 50 {
+                    C_YELLOW
+                } else {
+                    C_GREEN
+                };
                 print!("{}█{}", c, C_RESET);
             } else if i == peak_pos {
                 print!("{}|{}", C_YELLOW, C_RESET);
@@ -1358,10 +1881,17 @@ impl Shell {
             }
         }
         println!("] {}%", pct);
-        println!("  Used:  {} KiB / {} KiB  (peak: {} KiB, {}%)",
-            used / 1024, heap_kib, peak / 1024, peak_pct);
-        println!("  Allocs: {}  Frees: {}  Live blocks: {}",
-            stats.total_allocations, stats.total_frees, stats.current_blocks);
+        println!(
+            "  Used:  {} KiB / {} KiB  (peak: {} KiB, {}%)",
+            used / 1024,
+            heap_kib,
+            peak / 1024,
+            peak_pct
+        );
+        println!(
+            "  Allocs: {}  Frees: {}  Live blocks: {}",
+            stats.total_allocations, stats.total_frees, stats.current_blocks
+        );
         0
     }
 
@@ -1373,9 +1903,14 @@ impl Shell {
 
         // ── Heap Stats ──
         let stats = get_stats();
-        println!("  Heap:  {} allocs  {} frees  {} live blocks  {} B current  {} B peak",
-            stats.total_allocations, stats.total_frees, stats.current_blocks,
-            stats.current_usage_bytes(), stats.peak_usage_bytes);
+        println!(
+            "  Heap:  {} allocs  {} frees  {} live blocks  {} B current  {} B peak",
+            stats.total_allocations,
+            stats.total_frees,
+            stats.current_blocks,
+            stats.current_usage_bytes(),
+            stats.peak_usage_bytes
+        );
 
         // ── parse_line throughput ──
         let inputs = [
@@ -1402,8 +1937,13 @@ impl Shell {
             }
         }
         let n_parses = PARSE_ITERS * inputs.len() as u64;
-        println!("  parse_line:  {} iters  avg={} cyc  min={} cyc  max={} cyc",
-            n_parses, parse_total / n_parses, parse_min, parse_max);
+        println!(
+            "  parse_line:  {} iters  avg={} cyc  min={} cyc  max={} cyc",
+            n_parses,
+            parse_total / n_parses,
+            parse_min,
+            parse_max
+        );
 
         // ── normalize path ──
         let paths = [
@@ -1424,19 +1964,54 @@ impl Shell {
             }
         }
         let n_norms = NORM_ITERS * paths.len() as u64;
-        println!("  normalize:   {} iters  avg={} cyc",
-            n_norms, norm_total / n_norms);
+        println!(
+            "  normalize:   {} iters  avg={} cyc",
+            n_norms,
+            norm_total / n_norms
+        );
 
         // ── find_builtin dispatch ──
         let cmd_names = [
-            "help", "uptime", "ps", "kill", "sleep",
-            "meminfo", "diskinfo", "netstat", "klog", "doom",
-            "tetris", "reboot", "echo", "clear", "edit",
-            "ls", "cd", "pwd", "mkdir", "dir",
-            "rm", "rmdir", "cat", "ping", "wget",
-            "ifconfig", "mv", "cp", "touch", "stat",
-            "du", "alias", "export", "jobs", "bg", "fg",
-            "spawn", "spawnelf", "exec", "nonexistent",
+            "help",
+            "uptime",
+            "ps",
+            "kill",
+            "sleep",
+            "meminfo",
+            "diskinfo",
+            "netstat",
+            "klog",
+            "doom",
+            "tetris",
+            "reboot",
+            "echo",
+            "clear",
+            "edit",
+            "ls",
+            "cd",
+            "pwd",
+            "mkdir",
+            "dir",
+            "rm",
+            "rmdir",
+            "cat",
+            "ping",
+            "wget",
+            "ifconfig",
+            "mv",
+            "cp",
+            "touch",
+            "stat",
+            "du",
+            "alias",
+            "export",
+            "jobs",
+            "bg",
+            "fg",
+            "spawn",
+            "spawnelf",
+            "exec",
+            "nonexistent",
         ];
         const DISPATCH_ITERS: u64 = 5000;
         let mut dispatch_total = 0u64;
@@ -1449,8 +2024,11 @@ impl Shell {
             }
         }
         let n_dispatches = DISPATCH_ITERS * cmd_names.len() as u64;
-        println!("  find_builtin: {} iters  avg={} cyc",
-            n_dispatches, dispatch_total / n_dispatches);
+        println!(
+            "  find_builtin: {} iters  avg={} cyc",
+            n_dispatches,
+            dispatch_total / n_dispatches
+        );
 
         // ── prompt_len ──
         self.cwd = "/".to_string();
@@ -1462,8 +2040,11 @@ impl Shell {
             let end = unsafe { _rdtsc() };
             prompt_total += end.wrapping_sub(start);
         }
-        println!("  prompt_len:  {} iters  avg={} cyc",
-            PROMPT_ITERS, prompt_total / PROMPT_ITERS);
+        println!(
+            "  prompt_len:  {} iters  avg={} cyc",
+            PROMPT_ITERS,
+            prompt_total / PROMPT_ITERS
+        );
         self.cwd = "/home/user/projects/ziqakernel/src".to_string();
         prompt_total = 0;
         for _ in 0..PROMPT_ITERS {
@@ -1472,8 +2053,11 @@ impl Shell {
             let end = unsafe { _rdtsc() };
             prompt_total += end.wrapping_sub(start);
         }
-        println!("  prompt_len (long cwd): {} iters  avg={} cyc",
-            PROMPT_ITERS, prompt_total / PROMPT_ITERS);
+        println!(
+            "  prompt_len (long cwd): {} iters  avg={} cyc",
+            PROMPT_ITERS,
+            prompt_total / PROMPT_ITERS
+        );
         self.cwd = String::new();
 
         // ── expand_vars ──
@@ -1501,8 +2085,11 @@ impl Shell {
             }
         }
         let n_expands = EXPAND_ITERS * var_inputs.len() as u64;
-        println!("  expand_vars: {} iters  avg={} cyc",
-            n_expands, expand_total / n_expands);
+        println!(
+            "  expand_vars: {} iters  avg={} cyc",
+            n_expands,
+            expand_total / n_expands
+        );
 
         // ── Memory Compression Benchmarks ──
         crate::memory::compression::bench::run_benchmarks();
@@ -1534,54 +2121,108 @@ impl Shell {
         test!("parse: no bg", !r.background);
 
         let r = Shell::parse_line("echo hello > /tmp/out").unwrap();
-        test!("parse: redirect", r.stdout_file == Some("/tmp/out".to_string()));
+        test!(
+            "parse: redirect",
+            r.stdout_file == Some("/tmp/out".to_string())
+        );
         test!("parse: redirect args", r.args == ["echo", "hello"]);
 
         let r = Shell::parse_line("cat < input.txt").unwrap();
-        test!("parse: stdin", r.stdin_file == Some("input.txt".to_string()));
+        test!(
+            "parse: stdin",
+            r.stdin_file == Some("input.txt".to_string())
+        );
 
         let r = Shell::parse_line("cc -o main main.c &").unwrap();
         test!("parse: bg", r.background);
         test!("parse: bg args", r.args == ["cc", "-o", "main", "main.c"]);
 
         let r = Shell::parse_line("echo 'hello world'").unwrap();
-        test!("parse: single quotes", r.args.len() == 2 && r.args[1] == "hello world");
+        test!(
+            "parse: single quotes",
+            r.args.len() == 2 && r.args[1] == "hello world"
+        );
 
         let r = Shell::parse_line("echo \"hello world\"").unwrap();
-        test!("parse: double quotes", r.args.len() == 2 && r.args[1] == "hello world");
+        test!(
+            "parse: double quotes",
+            r.args.len() == 2 && r.args[1] == "hello world"
+        );
 
-        test!("parse: unclosed quote", Shell::parse_line("echo \"hello").is_err());
+        test!(
+            "parse: unclosed quote",
+            Shell::parse_line("echo \"hello").is_err()
+        );
         test!("parse: empty", Shell::parse_line("").is_err());
         test!("parse: whitespace", Shell::parse_line("   ").is_err());
 
         // ── normalize ──
         test!("norm: simple", Shell::normalize("/usr/bin") == "/usr/bin");
-        test!("norm: trailing slash", Shell::normalize("/usr/bin/") == "/usr/bin");
-        test!("norm: double slash", Shell::normalize("/usr//bin") == "/usr/bin");
+        test!(
+            "norm: trailing slash",
+            Shell::normalize("/usr/bin/") == "/usr/bin"
+        );
+        test!(
+            "norm: double slash",
+            Shell::normalize("/usr//bin") == "/usr/bin"
+        );
         test!("norm: .. parent", Shell::normalize("/usr/bin/..") == "/usr");
-        test!("norm: . current", Shell::normalize("/usr/./bin") == "/usr/bin");
+        test!(
+            "norm: . current",
+            Shell::normalize("/usr/./bin") == "/usr/bin"
+        );
         test!("norm: root ..", Shell::normalize("/..") == "/");
         test!("norm: root .", Shell::normalize("/.") == "/");
-        test!("norm: complex", Shell::normalize("/usr/local/../bin/./gcc") == "/usr/bin/gcc");
+        test!(
+            "norm: complex",
+            Shell::normalize("/usr/local/../bin/./gcc") == "/usr/bin/gcc"
+        );
         test!("norm: empty", Shell::normalize("") == "/");
-        test!("norm: triple /", Shell::normalize("///usr//local///") == "/usr/local");
+        test!(
+            "norm: triple /",
+            Shell::normalize("///usr//local///") == "/usr/local"
+        );
 
         // ── expand_vars ──
         let env = BTreeMap::from([
             ("HOME".to_string(), "/root".to_string()),
             ("USER".to_string(), "joe".to_string()),
         ]);
-        test!("expand: simple", Shell::expand_vars("echo $HOME", &env, 0, 0) == "echo /root");
-        test!("expand: two vars", Shell::expand_vars("$HOME/$USER", &env, 0, 0) == "/root/joe");
-        test!("expand: dollar dollar", Shell::expand_vars("pid=$$", &env, 0, 42) == "pid=42");
-        test!("expand: dollar quest", Shell::expand_vars("code=$?", &env, 5, 0) == "code=5");
-        test!("expand: braces", Shell::expand_vars("${HOME}/x", &env, 0, 0) == "/root/x");
-        test!("expand: unknown", Shell::expand_vars("$NOTHING", &env, 0, 0) == "");
-        test!("expand: no var", Shell::expand_vars("hello world", &env, 0, 0) == "hello world");
+        test!(
+            "expand: simple",
+            Shell::expand_vars("echo $HOME", &env, 0, 0) == "echo /root"
+        );
+        test!(
+            "expand: two vars",
+            Shell::expand_vars("$HOME/$USER", &env, 0, 0) == "/root/joe"
+        );
+        test!(
+            "expand: dollar dollar",
+            Shell::expand_vars("pid=$$", &env, 0, 42) == "pid=42"
+        );
+        test!(
+            "expand: dollar quest",
+            Shell::expand_vars("code=$?", &env, 5, 0) == "code=5"
+        );
+        test!(
+            "expand: braces",
+            Shell::expand_vars("${HOME}/x", &env, 0, 0) == "/root/x"
+        );
+        test!(
+            "expand: unknown",
+            Shell::expand_vars("$NOTHING", &env, 0, 0) == ""
+        );
+        test!(
+            "expand: no var",
+            Shell::expand_vars("hello world", &env, 0, 0) == "hello world"
+        );
 
         // ── find_builtin ──
         test!("dispatch: known", Self::find_builtin("ls").is_some());
-        test!("dispatch: unknown", Self::find_builtin("foobar42").is_none());
+        test!(
+            "dispatch: unknown",
+            Self::find_builtin("foobar42").is_none()
+        );
         test!("dispatch: alias", Self::find_builtin("alias").is_some());
         test!("dispatch: bg", Self::find_builtin("bg").is_some());
 
@@ -1589,9 +2230,14 @@ impl Shell {
         crate::memory::compression::tests::run_tests();
 
         let total = passed + failed;
-        println!("  {}{}  {}/{} passed{}",
+        println!(
+            "  {}{}  {}/{} passed{}",
             if failed == 0 { C_GREEN } else { C_RED },
-            C_BOLD, passed, total, C_RESET);
+            C_BOLD,
+            passed,
+            total,
+            C_RESET
+        );
         if failed > 0 { 1 } else { 0 }
     }
 
@@ -1602,14 +2248,23 @@ impl Shell {
             let mut fs = fs_arc.lock();
             let st = crate::fs::ziqafs::ZiqaFs::statfs(&fs);
             let total_kib = st.total_blocks as u64 * st.block_size as u64 / 1024;
-            let free_kib  = st.free_blocks  as u64 * st.block_size as u64 / 1024;
-            let used_kib  = total_kib - free_kib;
-            let pct = used_kib.saturating_mul(100).checked_div(total_kib).unwrap_or(0) as usize;
+            let free_kib = st.free_blocks as u64 * st.block_size as u64 / 1024;
+            let used_kib = total_kib - free_kib;
+            let pct = used_kib
+                .saturating_mul(100)
+                .checked_div(total_kib)
+                .unwrap_or(0) as usize;
 
             println!("{}{}  DISK (ZiqaFS){}", C_YELLOW, C_BOLD, C_RESET);
-            println!("  Block size: {} B   Total: {} KiB   Used: {} KiB   Free: {} KiB",
-                st.block_size, total_kib, used_kib, free_kib);
-            println!("  Inodes: {}/{} used", st.total_inodes - st.free_inodes, st.total_inodes);
+            println!(
+                "  Block size: {} B   Total: {} KiB   Used: {} KiB   Free: {} KiB",
+                st.block_size, total_kib, used_kib, free_kib
+            );
+            println!(
+                "  Inodes: {}/{} used",
+                st.total_inodes - st.free_inodes,
+                st.total_inodes
+            );
             println!("");
 
             let bar_width = 40usize;
@@ -1617,7 +2272,13 @@ impl Shell {
             print!("  [");
             for i in 0..bar_width {
                 if i < filled {
-                    let c = if pct > 80 { C_RED } else if pct > 50 { C_YELLOW } else { C_GREEN };
+                    let c = if pct > 80 {
+                        C_RED
+                    } else if pct > 50 {
+                        C_YELLOW
+                    } else {
+                        C_GREEN
+                    };
                     print!("{}█{}", c, C_RESET);
                 } else {
                     print!("░");
@@ -1629,8 +2290,10 @@ impl Shell {
             if r.ok {
                 println!("  fsck: {}OK{}", C_GREEN, C_RESET);
             } else {
-                println!("  fsck: {}ERRORS — errs={} leaked_blocks={} leaked_inodes={}{}",
-                    C_RED, r.errors, r.leaked_blocks, r.leaked_inodes, C_RESET);
+                println!(
+                    "  fsck: {}ERRORS — errs={} leaked_blocks={} leaked_inodes={}{}",
+                    C_RED, r.errors, r.leaked_blocks, r.leaked_inodes, C_RESET
+                );
             }
         } else {
             println!("diskinfo: ZiqaFS not mounted");
@@ -1646,13 +2309,18 @@ impl Shell {
         }
         println!("{}{}  BLOCK DEVICES {}", C_YELLOW, C_BOLD, C_RESET);
         println!("  ┌──────────┬──────────────┬──────────────┬──────────────┐");
-        println!("  │ {}Name     │ {}Driver       │ {}Sectors      │ {}Size         {}│", C_CYAN, C_GREEN, C_CYAN, C_GREEN, C_RESET);
+        println!(
+            "  │ {}Name     │ {}Driver       │ {}Sectors      │ {}Size         {}│",
+            C_CYAN, C_GREEN, C_CYAN, C_GREEN, C_RESET
+        );
         println!("  ├──────────┼──────────────┼──────────────┼──────────────┤");
         for d in devices.iter() {
             let total_sec = d.device.total_sectors();
             let size_mb = total_sec * 512 / 1024 / 1024;
-            println!("  │ /dev/{:<3} │ {:<12} │ {:>12} │ {:>8} MB   │",
-                d.name, d.driver, total_sec, size_mb);
+            println!(
+                "  │ /dev/{:<3} │ {:<12} │ {:>12} │ {:>8} MB   │",
+                d.name, d.driver, total_sec, size_mb
+            );
         }
         println!("  └──────────┴──────────────┴──────────────┴──────────────┘");
         0
@@ -1677,7 +2345,10 @@ impl Shell {
         let size_bytes = total_sec * 512;
         let size_mb = size_bytes / 1024 / 1024;
 
-        println!("{}{}  DEVICE INFO: /dev/{} {}", C_YELLOW, C_BOLD, dev_name, C_RESET);
+        println!(
+            "{}{}  DEVICE INFO: /dev/{} {}",
+            C_YELLOW, C_BOLD, dev_name, C_RESET
+        );
         println!("  Driver:       {}", entry.driver);
         println!("  Sectors:      {}", total_sec);
         println!("  Capacity:     {} MB ({} bytes)", size_mb, size_bytes);
@@ -1710,8 +2381,15 @@ impl Shell {
                             0x7F => "ZiqaFS",
                             _t => "Unknown",
                         };
-                        println!("    Partition {}: Type=0x{:02X} ({}) Start={} Size={} ({} MB)",
-                            i + 1, p_type, type_str, start, size, size as u64 * 512 / 1024 / 1024);
+                        println!(
+                            "    Partition {}: Type=0x{:02X} ({}) Start={} Size={} ({} MB)",
+                            i + 1,
+                            p_type,
+                            type_str,
+                            start,
+                            size,
+                            size as u64 * 512 / 1024 / 1024
+                        );
                     }
                 }
             } else {
@@ -1731,10 +2409,16 @@ impl Shell {
         }
         println!("{}{}  MOUNTED FILESYSTEMS {}", C_YELLOW, C_BOLD, C_RESET);
         println!("  ┌──────────────┬──────────────┬──────────────┐");
-        println!("  │ {}Device         │ {}Mount Point  │ {}Type         {}│", C_CYAN, C_GREEN, C_CYAN, C_RESET);
+        println!(
+            "  │ {}Device         │ {}Mount Point  │ {}Type         {}│",
+            C_CYAN, C_GREEN, C_CYAN, C_RESET
+        );
         println!("  ├──────────────┼──────────────┼──────────────┤");
         for m in mounts.iter() {
-            println!("  │ {:<12} │ {:<12} │ {:<12} │", m.source, m.target, m.fstype);
+            println!(
+                "  │ {:<12} │ {:<12} │ {:<12} │",
+                m.source, m.target, m.fstype
+            );
         }
         println!("  └──────────────┴──────────────┴──────────────┘");
         0
@@ -1744,13 +2428,18 @@ impl Shell {
     fn cmd_netstat(&mut self, _args: &[String]) -> i32 {
         println!("{}{}  NETWORK INTERFACES {}", C_YELLOW, C_BOLD, C_RESET);
         println!("  ┌──────┬──────────────┬──────────────┬──────────────┬──────────────┐");
-        println!("  │ {}Dev  │ {}TX pkts     │ {}RX pkts     │ {}TX bytes    │ {}RX bytes    {}│", C_CYAN, C_GREEN, C_CYAN, C_GREEN, C_CYAN, C_RESET);
+        println!(
+            "  │ {}Dev  │ {}TX pkts     │ {}RX pkts     │ {}TX bytes    │ {}RX bytes    {}│",
+            C_CYAN, C_GREEN, C_CYAN, C_GREEN, C_CYAN, C_RESET
+        );
         println!("  ├──────┼──────────────┼──────────────┼──────────────┼──────────────┤");
         {
             let guard = crate::net::NET.lock();
             for dev in guard.devices.iter().flatten() {
-                println!("  │ {:<4} │ {:>12} │ {:>12} │ {:>12} │ {:>12} │",
-                    dev.name, dev.tx_packets, dev.rx_packets, dev.tx_bytes, dev.rx_bytes);
+                println!(
+                    "  │ {:<4} │ {:>12} │ {:>12} │ {:>12} │ {:>12} │",
+                    dev.name, dev.tx_packets, dev.rx_packets, dev.tx_bytes, dev.rx_bytes
+                );
             }
         }
         println!("  └──────┴──────────────┴──────────────┴──────────────┴──────────────┘");
@@ -1773,7 +2462,9 @@ impl Shell {
             let mut port: Port<u8> = Port::new(0x64);
             port.write(0xFE);
         }
-        loop { x86_64::instructions::hlt(); }
+        loop {
+            x86_64::instructions::hlt();
+        }
     }
 
     fn cmd_dashboard(&mut self, _args: &[String]) -> i32 {
@@ -1795,49 +2486,83 @@ impl Shell {
         // ── System ──
         println!("\n\x1b[33m  ▸ SYSTEM\x1b[0m");
         if days > 0 {
-            println!("    Uptime:  {}d {:02}:{:02}:{:02}", days, hrs % 24, mins % 60, secs % 60);
+            println!(
+                "    Uptime:  {}d {:02}:{:02}:{:02}",
+                days,
+                hrs % 24,
+                mins % 60,
+                secs % 60
+            );
         } else {
             println!("    Uptime:  {:02}:{:02}:{:02}", hrs, mins % 60, secs % 60);
         }
-        println!("    Arch:    x86_64  |  Heap: {} MiB", heap_size / 1024 / 1024);
+        println!(
+            "    Arch:    x86_64  |  Heap: {} MiB",
+            heap_size / 1024 / 1024
+        );
 
         // Memory bar
         let bar = 30usize;
         let filled = pct * bar / 100;
-        let mem_color = if pct > 80 { "\x1b[31m" } else if pct > 50 { "\x1b[33m" } else { "\x1b[32m" };
+        let mem_color = if pct > 80 {
+            "\x1b[31m"
+        } else if pct > 50 {
+            "\x1b[33m"
+        } else {
+            "\x1b[32m"
+        };
         print!("    Mem:     [");
         for i in 0..bar {
-            if i < filled { print!("{}█\x1b[0m", mem_color); } else { print!("░"); }
+            if i < filled {
+                print!("{}█\x1b[0m", mem_color);
+            } else {
+                print!("░");
+            }
         }
-        println!("] {}%  ({} KiB / {} KiB)", pct, used / 1024, heap_size / 1024);
-        println!("    Allocs:  {}  Frees: {}  Peak: {} KiB",
-            stats.total_allocations, stats.total_frees, stats.peak_usage_bytes as usize / 1024);
+        println!(
+            "] {}%  ({} KiB / {} KiB)",
+            pct,
+            used / 1024,
+            heap_size / 1024
+        );
+        println!(
+            "    Allocs:  {}  Frees: {}  Peak: {} KiB",
+            stats.total_allocations,
+            stats.total_frees,
+            stats.peak_usage_bytes as usize / 1024
+        );
 
         // ── Processes ──
         println!("\n\x1b[33m  ▸ PROCESSES\x1b[0m");
         use crate::process::scheduler::SCHEDULER;
         let proc_rows: alloc::vec::Vec<(u64, crate::process::ProcessState, u8)> = {
             x86_64::instructions::interrupts::without_interrupts(|| {
-                SCHEDULER.list_pids().into_iter().filter_map(|pid| {
-                    SCHEDULER.get_process(pid).map(|p_arc| {
-                        let p = p_arc.lock();
-                        (p.pid.0, p.state, p.priority)
+                SCHEDULER
+                    .list_pids()
+                    .into_iter()
+                    .filter_map(|pid| {
+                        SCHEDULER.get_process(pid).map(|p_arc| {
+                            let p = p_arc.lock();
+                            (p.pid.0, p.state, p.priority)
+                        })
                     })
-                }).collect()
+                    .collect()
             })
         };
         println!("    Total: \x1b[32m{}\x1b[0m", proc_rows.len());
         for (pid, state, pri) in &proc_rows {
             let (sc, ss) = match state {
-                crate::process::ProcessState::Running   => ("\x1b[32m", "Run"),
-                crate::process::ProcessState::Ready     => ("\x1b[36m", "Rdy"),
-                crate::process::ProcessState::Blocked   => ("\x1b[33m", "Blk"),
+                crate::process::ProcessState::Running => ("\x1b[32m", "Run"),
+                crate::process::ProcessState::Ready => ("\x1b[36m", "Rdy"),
+                crate::process::ProcessState::Blocked => ("\x1b[33m", "Blk"),
                 crate::process::ProcessState::Exited(_) => ("\x1b[31m", "Ext"),
-                _                                        => ("\x1b[2m",  "New"),
+                _ => ("\x1b[2m", "New"),
             };
             print!("    PID={} {}[{}]\x1b[0m pri={}   ", pid, sc, ss, pri);
         }
-        if !proc_rows.is_empty() { println!(); }
+        if !proc_rows.is_empty() {
+            println!();
+        }
 
         // ── Network ──
         #[cfg(feature = "net")]
@@ -1845,8 +2570,10 @@ impl Shell {
             println!("\n\x1b[33m  ▸ NETWORK\x1b[0m");
             let guard = crate::net::NET.lock();
             for dev in guard.devices.iter().flatten() {
-                println!("    {:<6}  TX: {:>6} pkts {:>8} B   RX: {:>6} pkts {:>8} B",
-                    dev.name, dev.tx_packets, dev.tx_bytes, dev.rx_packets, dev.rx_bytes);
+                println!(
+                    "    {:<6}  TX: {:>6} pkts {:>8} B   RX: {:>6} pkts {:>8} B",
+                    dev.name, dev.tx_packets, dev.tx_bytes, dev.rx_packets, dev.rx_bytes
+                );
             }
         }
 
@@ -1860,15 +2587,34 @@ impl Shell {
                 let fs = fs_arc.lock();
                 let st = crate::fs::ziqafs::ZiqaFs::statfs(&fs);
                 let total_kib = st.total_blocks as u64 * st.block_size as u64 / 1024;
-                let free_kib  = st.free_blocks  as u64 * st.block_size as u64 / 1024;
-                let used_kib  = total_kib - free_kib;
-                let dpct = used_kib.saturating_mul(100).checked_div(total_kib).unwrap_or(0) as usize;
+                let free_kib = st.free_blocks as u64 * st.block_size as u64 / 1024;
+                let used_kib = total_kib - free_kib;
+                let dpct = used_kib
+                    .saturating_mul(100)
+                    .checked_div(total_kib)
+                    .unwrap_or(0) as usize;
                 let dfilled = dpct * 30 / 100;
-                let dc = if dpct > 80 { "\x1b[31m" } else if dpct > 50 { "\x1b[33m" } else { "\x1b[32m" };
+                let dc = if dpct > 80 {
+                    "\x1b[31m"
+                } else if dpct > 50 {
+                    "\x1b[33m"
+                } else {
+                    "\x1b[32m"
+                };
                 print!("    ZiqaFS   [");
-                for i in 0..30usize { if i < dfilled { print!("{}█\x1b[0m", dc); } else { print!("░"); } }
+                for i in 0..30usize {
+                    if i < dfilled {
+                        print!("{}█\x1b[0m", dc);
+                    } else {
+                        print!("░");
+                    }
+                }
                 println!("] {}%  ({}/{} KiB)", dpct, used_kib, total_kib);
-                println!("    Inodes:  {}/{} used", st.total_inodes - st.free_inodes, st.total_inodes);
+                println!(
+                    "    Inodes:  {}/{} used",
+                    st.total_inodes - st.free_inodes,
+                    st.total_inodes
+                );
             } else {
                 println!("    ZiqaFS: \x1b[2mnot mounted\x1b[0m");
             }
@@ -1882,7 +2628,9 @@ impl Shell {
         crate::drivers::keyboard::clear_stdin();
         loop {
             let mut k = [0u8; 1];
-            if crate::drivers::keyboard::read_stdin(&mut k) > 0 { break; }
+            if crate::drivers::keyboard::read_stdin(&mut k) > 0 {
+                break;
+            }
             x86_64::instructions::hlt();
         }
         crate::drivers::vga::clear_screen();
@@ -1925,7 +2673,10 @@ impl Shell {
     fn cmd_edit(&mut self, args: &[String]) -> i32 {
         let p = match args.first().map(|s| s.as_str()) {
             Some(s) => s,
-            None => { println!("Usage: edit <path>"); return 1; }
+            None => {
+                println!("Usage: edit <path>");
+                return 1;
+            }
         };
         let resolved = self.resolve_path(p);
         crate::edit::edit_file(&resolved);
@@ -1934,10 +2685,15 @@ impl Shell {
 
     fn cmd_ls(&mut self, args: &[String]) -> i32 {
         let target = args.first().map(|s| s.as_str());
-        let dir = target.map(|p| self.resolve_path(p)).unwrap_or_else(|| self.cwd_str().to_string());
+        let dir = target
+            .map(|p| self.resolve_path(p))
+            .unwrap_or_else(|| self.cwd_str().to_string());
         let vfs = VFS.read();
         if !vfs.is_dir(&dir) {
-            println!("{}ls{}: {}: {}No such directory{}", C_RED, C_RESET, dir, C_DIM, C_RESET);
+            println!(
+                "{}ls{}: {}: {}No such directory{}",
+                C_RED, C_RESET, dir, C_DIM, C_RESET
+            );
             return 1;
         }
         let entries = vfs.list_dir(&dir);
@@ -1988,7 +2744,10 @@ impl Shell {
         let raw = path_opt.as_deref().unwrap_or("/");
         let resolved = if raw == "-" {
             if self.prev_cwd.is_empty() {
-                println!("{}cd{}: {}no previous directory{}", C_RED, C_RESET, C_DIM, C_RESET);
+                println!(
+                    "{}cd{}: {}no previous directory{}",
+                    C_RED, C_RESET, C_DIM, C_RESET
+                );
                 return 1;
             }
             self.prev_cwd.clone()
@@ -1997,7 +2756,10 @@ impl Shell {
         };
         let vfs = VFS.read();
         if !vfs.is_dir(&resolved) {
-            println!("{}cd{}: {}: {}No such directory{}", C_RED, C_RESET, resolved, C_DIM, C_RESET);
+            println!(
+                "{}cd{}: {}: {}No such directory{}",
+                C_RED, C_RESET, resolved, C_DIM, C_RESET
+            );
             return 1;
         }
         self.prev_cwd = self.cwd.clone();
@@ -2019,7 +2781,10 @@ impl Shell {
     fn cmd_mkdir(&mut self, args: &[String]) -> i32 {
         let p = match args.first().map(|s| s.as_str()) {
             Some(s) => s,
-            None => { println!("Usage: mkdir <path>"); return 1; }
+            None => {
+                println!("Usage: mkdir <path>");
+                return 1;
+            }
         };
         let resolved = self.resolve_path(p);
         let mut vfs = VFS.write();
@@ -2036,7 +2801,8 @@ impl Shell {
                     let parent_id = if let Some(idx) = name.rfind('/') {
                         let dir_part = &name[..idx];
                         let mut fsl = fs.lock();
-                        ZiqaFs::root_lookup(&mut fsl, &alloc::format!("/disk/{}", dir_part)).unwrap_or(ROOT_INODE)
+                        ZiqaFs::root_lookup(&mut fsl, &alloc::format!("/disk/{}", dir_part))
+                            .unwrap_or(ROOT_INODE)
                     } else {
                         ROOT_INODE
                     };
@@ -2068,7 +2834,9 @@ impl Shell {
 
     fn cmd_dir(&mut self, args: &[String]) -> i32 {
         let target = args.first().map(|s| s.as_str());
-        let dir = target.map(|p| self.resolve_path(p)).unwrap_or_else(|| self.cwd_str().to_string());
+        let dir = target
+            .map(|p| self.resolve_path(p))
+            .unwrap_or_else(|| self.cwd_str().to_string());
         let vfs = VFS.read();
         if !vfs.is_dir(&dir) {
             println!("dir: {}: No such directory", dir);
@@ -2096,7 +2864,10 @@ impl Shell {
     fn cmd_rm(&mut self, args: &[String]) -> i32 {
         let p = match args.first().map(|s| s.as_str()) {
             Some(s) => s,
-            None => { println!("Usage: rm <path>"); return 1; }
+            None => {
+                println!("Usage: rm <path>");
+                return 1;
+            }
         };
         let resolved = self.resolve_path(p);
         if resolved.starts_with("/disk/") {
@@ -2108,7 +2879,8 @@ impl Shell {
                     let parent_id = if let Some(idx) = name.rfind('/') {
                         let dir_part = &name[..idx];
                         let mut fsl = fs.lock();
-                        ZiqaFs::root_lookup(&mut fsl, &alloc::format!("/disk/{}", dir_part)).unwrap_or(ROOT_INODE)
+                        ZiqaFs::root_lookup(&mut fsl, &alloc::format!("/disk/{}", dir_part))
+                            .unwrap_or(ROOT_INODE)
                     } else {
                         ROOT_INODE
                     };
@@ -2128,10 +2900,14 @@ impl Shell {
     fn cmd_cat(&mut self, args: &[String]) -> i32 {
         let p = match args.first().map(|s| s.as_str()) {
             Some(s) => s,
-            None => { println!("Usage: cat [-n] <path>"); return 1; }
+            None => {
+                println!("Usage: cat [-n] <path>");
+                return 1;
+            }
         };
         let (line_numbers, path) = if p == "-n" {
-            println!("Usage: cat [-n] <path>"); return 1;
+            println!("Usage: cat [-n] <path>");
+            return 1;
         } else if let Some(rest) = p.strip_prefix("-n ") {
             (true, rest)
         } else {
@@ -2149,17 +2925,23 @@ impl Shell {
                         }
                     } else {
                         print!("{}", s);
-                        if !s.ends_with('\n') { println!(); }
+                        if !s.ends_with('\n') {
+                            println!();
+                        }
                     }
                 } else {
                     // Binary: hex dump first 256 bytes
                     println!("(binary, {} bytes)", n);
                     for (i, chunk) in buf[..n.min(256)].chunks(16).enumerate() {
                         print!("  {:04x}  ", i * 16);
-                        for b in chunk { print!("{:02x} ", b); }
+                        for b in chunk {
+                            print!("{:02x} ", b);
+                        }
                         println!();
                     }
-                    if n > 256 { println!("  ... ({} more bytes)", n - 256); }
+                    if n > 256 {
+                        println!("  ... ({} more bytes)", n - 256);
+                    }
                 }
             }
         }
@@ -2187,7 +2969,9 @@ impl Shell {
         if host.is_empty() {
             println!("Usage: ping [-c count] <ip>");
             println!("  Note: only IPv4 literals supported (e.g. ping 10.0.2.2)");
-            println!("  Note: QEMU user networking (SLIRP) does not forward ICMP to external hosts.");
+            println!(
+                "  Note: QEMU user networking (SLIRP) does not forward ICMP to external hosts."
+            );
             println!("  Use 'ping 10.0.2.2' for gateway, or 'wget' for TCP connectivity test.");
             return 1;
         }
@@ -2206,7 +2990,7 @@ impl Shell {
         let mut stack_guard = crate::net::stack::TCPIP.lock();
         if let Some(stack) = stack_guard.as_mut() {
             use smoltcp::socket::icmp;
-            use smoltcp::wire::{IpAddress, Icmpv4Repr, Icmpv4Packet};
+            use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, IpAddress};
 
             let icmp_rx_buffer = icmp::PacketBuffer::new(
                 alloc::vec![icmp::PacketMetadata::EMPTY; 8],
@@ -2216,9 +3000,15 @@ impl Shell {
                 alloc::vec![icmp::PacketMetadata::EMPTY; 8],
                 alloc::vec![0; 2048],
             );
-            let handle = stack.sockets.add(icmp::Socket::new(icmp_rx_buffer, icmp_tx_buffer));
+            let handle = stack
+                .sockets
+                .add(icmp::Socket::new(icmp_rx_buffer, icmp_tx_buffer));
             let ident: u16 = (crate::timer::uptime_ms() & 0xFFFF) as u16;
-            stack.sockets.get_mut::<icmp::Socket>(handle).bind(icmp::Endpoint::Ident(ident)).ok();
+            stack
+                .sockets
+                .get_mut::<icmp::Socket>(handle)
+                .bind(icmp::Endpoint::Ident(ident))
+                .ok();
 
             let mut received: usize = 0;
             let mut rtt_min = u64::MAX;
@@ -2248,7 +3038,10 @@ impl Shell {
                     if socket.can_recv() {
                         if socket.recv().is_ok() {
                             let rtt = crate::timer::uptime_ms() - start;
-                            println!("64 bytes from {}: icmp_seq={} ttl=64 time={} ms", ip, seq, rtt);
+                            println!(
+                                "64 bytes from {}: icmp_seq={} ttl=64 time={} ms",
+                                ip, seq, rtt
+                            );
                             rtt_min = rtt_min.min(rtt);
                             rtt_max = rtt_max.max(rtt);
                             rtt_sum += rtt;
@@ -2289,8 +3082,10 @@ impl Shell {
 
             let loss = (count - received) * 100 / count;
             println!("\n--- {} ping statistics ---", host);
-            println!("{} packets transmitted, {} received, {}% packet loss",
-                count, received, loss);
+            println!(
+                "{} packets transmitted, {} received, {}% packet loss",
+                count, received, loss
+            );
             if received > 0 {
                 let avg = rtt_sum / received as u64;
                 println!("rtt min/avg/max = {}/{}/{} ms", rtt_min, avg, rtt_max);
@@ -2310,7 +3105,10 @@ impl Shell {
         let mut i = 0;
         while i < parts.len() {
             match parts[i] {
-                "-O" => { i += 1; output_name = parts.get(i).copied(); }
+                "-O" => {
+                    i += 1;
+                    output_name = parts.get(i).copied();
+                }
                 u => url_arg = u,
             }
             i += 1;
@@ -2330,7 +3128,10 @@ impl Shell {
             None => (url, "/"),
         };
         let (host, port) = match hostport.find(':') {
-            Some(i) => (&hostport[..i], hostport[i+1..].parse::<u16>().unwrap_or(80)),
+            Some(i) => (
+                &hostport[..i],
+                hostport[i + 1..].parse::<u16>().unwrap_or(80),
+            ),
             None => (hostport, 80u16),
         };
 
@@ -2343,7 +3144,13 @@ impl Shell {
             }
         };
 
-        println!("--{}--  http://{}:{}{}", crate::timer::uptime_ms(), host, port, path);
+        println!(
+            "--{}--  http://{}:{}{}",
+            crate::timer::uptime_ms(),
+            host,
+            port,
+            path
+        );
         println!("Connecting to {} ({}):{} ...", host, ip, port);
 
         // Follow up to 3 redirects
@@ -2365,7 +3172,7 @@ impl Shell {
                                 None => (loc_str, "/"),
                             };
                             let (nh, np2) = match hp.find(':') {
-                                Some(i) => (&hp[..i], hp[i+1..].parse::<u16>().unwrap_or(80)),
+                                Some(i) => (&hp[..i], hp[i + 1..].parse::<u16>().unwrap_or(80)),
                                 None => (hp, 80u16),
                             };
                             if let Some(nip) = crate::net::dns::resolve(nh) {
@@ -2380,13 +3187,19 @@ impl Shell {
                     final_response = Some(resp);
                     break;
                 }
-                Err(e) => { println!("wget: {}", e); return 1; }
+                Err(e) => {
+                    println!("wget: {}", e);
+                    return 1;
+                }
             }
         }
 
         let response = match final_response {
             Some(r) => r,
-            None => { println!("wget: too many redirects"); return 1; }
+            None => {
+                println!("wget: too many redirects");
+                return 1;
+            }
         };
 
         // Print status and key headers
@@ -2417,7 +3230,11 @@ impl Shell {
 
         // Save to VFS
         let default_name = cur_path.rsplit('/').next().unwrap_or("index.html");
-        let default_name = if default_name.is_empty() { "index.html" } else { default_name };
+        let default_name = if default_name.is_empty() {
+            "index.html"
+        } else {
+            default_name
+        };
         let save_name = output_name.unwrap_or(default_name);
         let filepath = if save_name.starts_with('/') {
             alloc::string::String::from(save_name)
@@ -2439,16 +3256,32 @@ impl Shell {
             let mac = stack.mac();
             println!("eth0: flags=UP,BROADCAST,RUNNING,MULTICAST  mtu 1500");
             for cidr in stack.iface.ip_addrs() {
-                println!("        inet {}  netmask {}  broadcast 10.0.2.255", 
-                    cidr.address(), cidr.prefix_len());
+                println!(
+                    "        inet {}  netmask {}  broadcast 10.0.2.255",
+                    cidr.address(),
+                    cidr.prefix_len()
+                );
             }
-            println!("        ether {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}  txqueuelen 1000  (Ethernet)",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-            
+            println!(
+                "        ether {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}  txqueuelen 1000  (Ethernet)",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            );
+
             let stats = crate::net::NET.lock();
-            if let Some(dev) = stats.devices.iter().filter_map(|d| d.as_ref()).find(|d| d.name == "eth0") {
-                println!("        RX packets {}  bytes {} ", dev.rx_packets, dev.rx_bytes);
-                println!("        TX packets {}  bytes {} ", dev.tx_packets, dev.tx_bytes);
+            if let Some(dev) = stats
+                .devices
+                .iter()
+                .filter_map(|d| d.as_ref())
+                .find(|d| d.name == "eth0")
+            {
+                println!(
+                    "        RX packets {}  bytes {} ",
+                    dev.rx_packets, dev.rx_bytes
+                );
+                println!(
+                    "        TX packets {}  bytes {} ",
+                    dev.tx_packets, dev.tx_bytes
+                );
             }
         } else {
             println!("ifconfig: TCP/IP stack not initialized");
@@ -2463,7 +3296,10 @@ impl Shell {
     fn cmd_mv(&mut self, args: &[String]) -> i32 {
         let (src, dst) = match (args.first(), args.get(1)) {
             (Some(s), Some(d)) => (s.as_str(), d.as_str()),
-            _ => { println!("Usage: mv <src> <dst>"); return 1; }
+            _ => {
+                println!("Usage: mv <src> <dst>");
+                return 1;
+            }
         };
         let src_path = self.resolve_path(src);
         let dst_path = self.resolve_path(dst);
@@ -2478,7 +3314,10 @@ impl Shell {
     fn cmd_cp(&mut self, args: &[String]) -> i32 {
         let (src, dst) = match (args.first(), args.get(1)) {
             (Some(s), Some(d)) => (s.as_str(), d.as_str()),
-            _ => { println!("Usage: cp <src> <dst>"); return 1; }
+            _ => {
+                println!("Usage: cp <src> <dst>");
+                return 1;
+            }
         };
         let src_path = self.resolve_path(src);
         let dst_path = self.resolve_path(dst);
@@ -2487,7 +3326,10 @@ impl Shell {
             let mut fs = fs_arc.lock();
             let src_id = match ZiqaFs::root_lookup(&mut fs, &src_path) {
                 Ok(id) => id,
-                Err(_) => { println!("cp: {}: No such file", src_path); return 1; }
+                Err(_) => {
+                    println!("cp: {}: No such file", src_path);
+                    return 1;
+                }
             };
             let dst_name = dst_path.rsplit('/').next().unwrap_or(&dst_path);
             match ZiqaFs::copy_file(&mut fs, src_id, ROOT_INODE, dst_name) {
@@ -2503,7 +3345,10 @@ impl Shell {
     fn cmd_touch(&mut self, args: &[String]) -> i32 {
         let p = match args.first() {
             Some(s) => s.as_str(),
-            None => { println!("Usage: touch <path>"); return 1; }
+            None => {
+                println!("Usage: touch <path>");
+                return 1;
+            }
         };
         let resolved = self.resolve_path(p);
         let mut vfs = VFS.write();
@@ -2520,7 +3365,10 @@ impl Shell {
     fn cmd_writefile(&mut self, args: &[String]) -> i32 {
         let path = match args.first() {
             Some(p) => p.as_str(),
-            None => { println!("Usage: writefile <path> <text>"); return 1; }
+            None => {
+                println!("Usage: writefile <path> <text>");
+                return 1;
+            }
         };
         if args.len() < 2 {
             println!("Usage: writefile <path> <text>");
@@ -2543,7 +3391,10 @@ impl Shell {
     fn cmd_stat(&mut self, args: &[String]) -> i32 {
         let p = match args.first() {
             Some(s) => s.as_str(),
-            None => { println!("Usage: stat <path>"); return 1; }
+            None => {
+                println!("Usage: stat <path>");
+                return 1;
+            }
         };
         let resolved = self.resolve_path(p);
         let guard = ZIQAFS.lock();
@@ -2552,15 +3403,29 @@ impl Shell {
             match ZiqaFs::root_lookup(&mut fs, &resolved) {
                 Ok(inode_id) => {
                     if let Ok(inode) = ZiqaFs::get_inode(&mut fs, inode_id) {
-                        let kind = if inode.mode == 0o040000 { "directory" } else { "regular file" };
+                        let kind = if inode.mode == 0o040000 {
+                            "directory"
+                        } else {
+                            "regular file"
+                        };
                         println!("  File:   {}", resolved);
                         println!("  Inode:  {}", inode_id);
                         println!("  Type:   {}", kind);
-                        println!("  Size:   {} bytes", unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(inode.size)) });
-                        println!("  Links:  {}", unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(inode.nlink)) });
-                        println!("  mtime:  {}s", unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(inode.mtime)) });
-                        println!("  ctime:  {}s", unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(inode.ctime)) });
-                        println!("  atime:  {}s", unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(inode.atime)) });
+                        println!("  Size:   {} bytes", unsafe {
+                            core::ptr::read_unaligned(core::ptr::addr_of!(inode.size))
+                        });
+                        println!("  Links:  {}", unsafe {
+                            core::ptr::read_unaligned(core::ptr::addr_of!(inode.nlink))
+                        });
+                        println!("  mtime:  {}s", unsafe {
+                            core::ptr::read_unaligned(core::ptr::addr_of!(inode.mtime))
+                        });
+                        println!("  ctime:  {}s", unsafe {
+                            core::ptr::read_unaligned(core::ptr::addr_of!(inode.ctime))
+                        });
+                        println!("  atime:  {}s", unsafe {
+                            core::ptr::read_unaligned(core::ptr::addr_of!(inode.atime))
+                        });
                     }
                 }
                 Err(_) => println!("stat: {}: No such file", resolved),
@@ -2579,13 +3444,21 @@ impl Shell {
 
     #[cfg(feature = "ziqafs")]
     fn cmd_du(&mut self, args: &[String]) -> i32 {
-        let p = args.first().map(|s| self.resolve_path(s)).unwrap_or_else(|| self.cwd_str().to_string());
+        let p = args
+            .first()
+            .map(|s| self.resolve_path(s))
+            .unwrap_or_else(|| self.cwd_str().to_string());
         let guard = ZIQAFS.lock();
         if let Some(fs_arc) = guard.as_ref() {
             let mut fs = fs_arc.lock();
             if let Ok(inode_id) = ZiqaFs::root_lookup(&mut fs, &p) {
                 let blocks = ZiqaFs::du(&mut fs, inode_id);
-                println!("{}\t{} ({} KiB)", blocks, p, blocks as usize * BLOCK_SIZE / 1024);
+                println!(
+                    "{}\t{} ({} KiB)",
+                    blocks,
+                    p,
+                    blocks as usize * BLOCK_SIZE / 1024
+                );
                 return 0;
             }
         }
@@ -2614,7 +3487,6 @@ impl Shell {
         println!("{}", args.join(" "));
         0
     }
-
 
     fn cmd_jobs(&mut self, _args: &[String]) -> i32 {
         if self.jobs.is_empty() {
@@ -2681,16 +3553,21 @@ impl Shell {
     }
 
     fn cmd_compress(&mut self, args: &[String]) -> i32 {
-        let max_pages: usize = args.first()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(256);
+        let max_pages: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(256);
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         let compressed = crate::memory::compression::daemon::run_daemon_cycle(max_pages);
         let t1 = unsafe { core::arch::x86_64::_rdtsc() };
         let elapsed = t1.wrapping_sub(t0);
-        println!("Compressed {} pages in {} cycles ({:.0} cyc/page)",
-            compressed, elapsed,
-            if compressed > 0 { elapsed as f64 / compressed as f64 } else { 0.0 });
+        println!(
+            "Compressed {} pages in {} cycles ({:.0} cyc/page)",
+            compressed,
+            elapsed,
+            if compressed > 0 {
+                elapsed as f64 / compressed as f64
+            } else {
+                0.0
+            }
+        );
         println!("{}", crate::memory::compression::daemon::daemon_status());
         0
     }
@@ -2703,10 +3580,16 @@ impl Shell {
         }
 
         if args[0] == "restore" {
-            if args.len() < 2 { println!("Usage: snap restore <pid>"); return 1; }
+            if args.len() < 2 {
+                println!("Usage: snap restore <pid>");
+                return 1;
+            }
             let pid_val = match args[1].parse::<u64>() {
                 Ok(v) => v,
-                Err(_) => { println!("Invalid PID: {}", args[1]); return 1; }
+                Err(_) => {
+                    println!("Invalid PID: {}", args[1]);
+                    return 1;
+                }
             };
 
             let dummy_binary = include_bytes!("../assets/test_elf.bin");
@@ -2714,10 +3597,14 @@ impl Shell {
                 println!("[Snapshot] Spawning target process PID={}...", pid.0);
                 let success = crate::process::scheduler::with_process_mut(pid, |proc| {
                     crate::process::snapshot::SnapshotManager::load(pid_val, proc)
-                }).unwrap_or(false);
+                })
+                .unwrap_or(false);
 
                 if success {
-                    println!("[Snapshot] Successfully restored state from snapshot {} into process {}", pid_val, pid.0);
+                    println!(
+                        "[Snapshot] Successfully restored state from snapshot {} into process {}",
+                        pid_val, pid.0
+                    );
                     0
                 } else {
                     println!("[Snapshot] Failed to restore from snapshot {}", pid_val);
@@ -2731,13 +3618,17 @@ impl Shell {
         } else {
             let pid_val = match args[0].parse::<u64>() {
                 Ok(v) => v,
-                Err(_) => { println!("Invalid PID: {}", args[0]); return 1; }
+                Err(_) => {
+                    println!("Invalid PID: {}", args[0]);
+                    return 1;
+                }
             };
             let pid = crate::process::Pid(pid_val);
 
             let success = crate::process::scheduler::with_process(pid, |proc| {
                 crate::process::snapshot::SnapshotManager::save(proc)
-            }).unwrap_or(false);
+            })
+            .unwrap_or(false);
 
             if success { 0 } else { 1 }
         }
@@ -2745,7 +3636,13 @@ impl Shell {
 
     fn cmd_ls_snap(&mut self, _args: &[String]) -> i32 {
         let pids = crate::process::snapshot::SnapshotManager::list();
-        println!("{}{}  SAVED SNAPSHOTS  ({} total){}", C_YELLOW, C_BOLD, pids.len(), C_RESET);
+        println!(
+            "{}{}  SAVED SNAPSHOTS  ({} total){}",
+            C_YELLOW,
+            C_BOLD,
+            pids.len(),
+            C_RESET
+        );
         if pids.is_empty() {
             println!("  (none)");
         } else {
@@ -2761,7 +3658,10 @@ impl Shell {
     fn cmd_rm_snap(&mut self, args: &[String]) -> i32 {
         let pid_val = match args.first().and_then(|s| s.parse::<u64>().ok()) {
             Some(v) => v,
-            None => { println!("Usage: rm-snap <pid>"); return 1; }
+            None => {
+                println!("Usage: rm-snap <pid>");
+                return 1;
+            }
         };
         if crate::process::snapshot::SnapshotManager::delete(pid_val) {
             0
@@ -2771,51 +3671,52 @@ impl Shell {
         }
     }
 
-fn levenshtein_distance(a: &str, b: &str) -> usize {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    let alen = a.len();
-    let blen = b.len();
-    if alen == 0 { return blen; }
-    if blen == 0 { return alen; }
-    let mut prev: Vec<usize> = (0..=blen).collect();
-    let mut curr: Vec<usize> = (0..=blen).map(|_| 0).collect();
-    for i in 1..=alen {
-        curr[0] = i;
-        for j in 1..=blen {
-            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
+    fn levenshtein_distance(a: &str, b: &str) -> usize {
+        let a = a.as_bytes();
+        let b = b.as_bytes();
+        let alen = a.len();
+        let blen = b.len();
+        if alen == 0 {
+            return blen;
         }
-        core::mem::swap(&mut prev, &mut curr);
+        if blen == 0 {
+            return alen;
+        }
+        let mut prev: Vec<usize> = (0..=blen).collect();
+        let mut curr: Vec<usize> = (0..=blen).map(|_| 0).collect();
+        for i in 1..=alen {
+            curr[0] = i;
+            for j in 1..=blen {
+                let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+                curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            }
+            core::mem::swap(&mut prev, &mut curr);
+        }
+        prev[blen]
     }
-    prev[blen]
-}
 
-fn longest_common_prefix(strings: &[String]) -> String {
-    if strings.is_empty() {
-        return String::new();
-    }
-    if strings.len() == 1 {
-        return strings[0].clone();
-    }
-    let first = strings[0].as_bytes();
-    let mut len = first.len();
-    for s in &strings[1..] {
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < len && i < bytes.len() && first[i] == bytes[i] {
-            i += 1;
+    fn longest_common_prefix(strings: &[String]) -> String {
+        if strings.is_empty() {
+            return String::new();
         }
-        len = i;
-        if len == 0 {
-            break;
+        if strings.len() == 1 {
+            return strings[0].clone();
         }
+        let first = strings[0].as_bytes();
+        let mut len = first.len();
+        for s in &strings[1..] {
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            while i < len && i < bytes.len() && first[i] == bytes[i] {
+                i += 1;
+            }
+            len = i;
+            if len == 0 {
+                break;
+            }
+        }
+        strings[0][..len].to_string()
     }
-    strings[0][..len].to_string()
-}
-
 }
 
 pub fn start() -> ! {

@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
     if (!skip_cargo) {
         const cargo_build = b.step("cargo-build", "Build the Rust kernel with cargo");
         const cargo_build_cmd = b.addSystemCommand(&.{
-            "cargo", "build", "--bin", "ziqa-kernel",
+            "cargo", "build", "--bin", "ziqa-kernel", "--target", "x86_64-unknown-none",
         });
         cargo_build.dependOn(b.getInstallStep());
         cargo_build_cmd.step.dependOn(cargo_build);
@@ -67,7 +67,7 @@ pub fn build(b: *std.Build) void {
         // ── Bootimage: cargo bootimage ──────────────────────────────────
 
         const bootimage_cmd = b.addSystemCommand(&.{
-            "cargo", "bootimage",
+            "cargo", "bootimage", "--target", "x86_64-unknown-none",
         });
         bootimage_cmd.step.dependOn(&cargo_build_cmd.step);
         const bootimage = b.step("bootimage", "Build the bootable kernel image");

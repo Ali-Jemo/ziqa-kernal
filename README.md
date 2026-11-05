@@ -68,9 +68,22 @@ The kernel includes a robust test suite and benchmarking support.
 # Run all unit and integration tests
 make test
 
+# Boot QEMU, run a static-musl binary from a FAT image, assert its marker
+make ul-test
+
+# Same, but through a real PT_INTERP + dynamic loader (Alpine ld-musl)
+UL_MODE=dynamic make ul-test
+
+# Run any program name/args: UL_BIN_PATH=./bash UL_BIN_NAME=bash \
+#   UL_CMD="bash -c 'echo hello'" make ul-test
+
 # Build with performance benchmarks enabled
 cargo build --features perf-benchmarks
 ```
+
+`ul-test` is a headless acceptance harness: it builds the `ul-test` kernel
+feature (no interactive shell), injects the binary into a FAT image, boots
+QEMU, and fails unless the program prints `ULPASS` on the serial console.
 
 ## Development Environment
 
@@ -117,7 +130,7 @@ The kernel provides several features for customization. The `default` feature se
 
 ## Troubleshooting
 
-- **Orbital build:** Requires `redoxer` or manual cargo-config management; `.cargo/config.toml` must be temporarily removed for host-side tool builds.
+- **Host-side crates (e.g. `fluxfont`, `orbclient`, `orbfont`):** Built for the host target; use `cargo build`/`cargo test` from the crate's directory (no extra flags needed). Kernel builds use `--target x86_64-unknown-none` via `make` or `.cargo/config.toml`'s per-target rustflags.
 - **QEMU locks:** If `make run` fails with write-lock errors, run `make kill-qemu` to clear zombie processes.
 - **Disk images:** If disk operations fail, run `make clean` and `make fat-disk` to rebuild the FAT32 disk image.
 

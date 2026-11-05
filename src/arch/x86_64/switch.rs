@@ -390,86 +390,101 @@ pub fn init_syscalls() {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuState) { unsafe {
-    let num = frame.rax;
-    let args = [
-        frame.rdi,
-        frame.rsi,
-        frame.rdx,
-        frame.r10,
-        frame.r8,
-        frame.r9,
-    ];
-    if num == 158 && args[0] == u64::MAX && args[1] == u64::MAX && args[2] == u64::MAX {
-        frame.rax = 0;
-        return;
-    }
-    let pid = match crate::process::scheduler::SCHEDULER.current_pid() {
-        Some(pid) => pid,
-        None => return,
-    };
-    let cpu = crate::arch::x86_64::per_cpu::current_cpu();
-    let raw = cpu
-        .current_process_raw
-        .load(core::sync::atomic::Ordering::Relaxed) as *mut crate::process::Process;
-    let proc_ptr = if !raw.is_null() && (*raw).pid == pid {
-        (*raw).cpu_state = *frame;
-        raw
-    } else {
-        let proc_arc = match crate::process::scheduler::SCHEDULER.get_process(pid) {
-            Some(proc_arc) => proc_arc,
+pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuState) {
+    unsafe {
+        let num = frame.rax;
+        let args = [
+            frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+        ];
+        if num == 158 && args[0] == u64::MAX && args[1] == u64::MAX && args[2] == u64::MAX {
+            frame.rax = 0;
+            return;
+        }
+        let pid = match crate::process::scheduler::SCHEDULER.current_pid() {
+            Some(pid) => pid,
             None => return,
         };
-        let mut proc = proc_arc.lock();
-        proc.cpu_state = *frame;
-        &mut *proc as *mut crate::process::Process
-    };
-    cpu.current_process_raw.store(proc_ptr as u64, core::sync::atomic::Ordering::Relaxed);
+        let cpu = crate::arch::x86_64::per_cpu::current_cpu();
+        let raw = cpu
+            .current_process_raw
+            .load(core::sync::atomic::Ordering::Relaxed)
+            as *mut crate::process::Process;
+        let proc_ptr = if !raw.is_null() && (*raw).pid == pid {
+            (*raw).cpu_state = *frame;
+            raw
+        } else {
+            let proc_arc = match crate::process::scheduler::SCHEDULER.get_process(pid) {
+                Some(proc_arc) => proc_arc,
+                None => return,
+            };
+            let mut proc = proc_arc.lock();
+            proc.cpu_state = *frame;
+            &mut *proc as *mut crate::process::Process
+        };
+        cpu.current_process_raw
+            .store(proc_ptr as u64, core::sync::atomic::Ordering::Relaxed);
 
-    let registry = crate::init_abi_registry();
-    let handler = crate::abi::handler::KernelSyscallHandler;
-    let (cpu_state, is_exited) = {
-        let proc = &mut *proc_ptr;
-        let pid_val = proc.pid.0;
-        let mut ctx = crate::abi::syscall::SyscallContext::new(num, args, proc);
-        let log_syscall = should_log_syscall(pid_val, num);
-        if log_syscall {
-            crate::println!("[Syscall Debug] PID {}: number={} args={:x?}", pid_val, num, args);
-        }
-        let res = crate::abi::syscall::dispatch_syscall(&registry, &handler, &mut ctx);
-        if log_syscall {
-            crate::println!("[Syscall Debug] PID {}: res={:?}", pid_val, res);
-        } else if res.is_err() {
-            crate::println!("[Syscall Debug] PID {}: number={} res={:?}", pid_val, num, res);
-        }
-
-        match res {
-            Ok(v) => {
-                proc.cpu_state.rax = v;
+        let registry = crate::init_abi_registry();
+        let handler = crate::abi::handler::KernelSyscallHandler;
+        let (cpu_state, is_exited) = {
+            let proc = &mut *proc_ptr;
+            let pid_val = proc.pid.0;
+            let mut ctx = crate::abi::syscall::SyscallContext::new(num, args, proc);
+            let log_syscall = should_log_syscall(pid_val, num);
+            if log_syscall {
+                crate::println!(
+                    "[Syscall Debug] PID {}: number={} args={:x?}",
+                    pid_val,
+                    num,
+                    args
+                );
             }
-            Err(e) => {
-                let errno_val = match e {
-                    crate::abi::AbiError::UnsupportedSyscall(_) => 38, // ENOSYS
-                    crate::abi::AbiError::PermissionDenied => 13, // EACCES
-                    _ => 1, // EPERM or default error
-                };
-                proc.cpu_state.rax = -(errno_val as i64) as u64;
+            let res = crate::abi::syscall::dispatch_syscall(&registry, &handler, &mut ctx);
+            if log_syscall {
+                crate::println!("[Syscall Debug] PID {}: res={:?}", pid_val, res);
+            } else if res.is_err() {
+                crate::println!(
+                    "[Syscall Debug] PID {}: number={} res={:?}",
+                    pid_val,
+                    num,
+                    res
+                );
+            }
+
+            match res {
+                Ok(v) => {
+                    proc.cpu_state.rax = v;
+                }
+                Err(e) => {
+                    let errno_val = match e {
+                        crate::abi::AbiError::UnsupportedSyscall(_) => 38, // ENOSYS
+                        crate::abi::AbiError::PermissionDenied => 13,      // EACCES
+                        _ => 1,                                            // EPERM or default error
+                    };
+                    proc.cpu_state.rax = -(errno_val as i64) as u64;
+                }
+            }
+
+            // Sanitize rflags before returning to Ring 3:
+            proc.cpu_state.rflags &= 0xFFF88AFF;
+            proc.cpu_state.rflags |= 0x200;
+
+            (
+                proc.cpu_state,
+                matches!(proc.state, crate::process::ProcessState::Exited(_)),
+            )
+        };
+
+        *frame = cpu_state;
+
+        if is_exited {
+            crate::process::scheduler::SCHEDULER.notify_exit(pid);
+            // Schedule another process instead of returning to user mode.
+            crate::process::scheduler::SCHEDULER.schedule();
+            // If schedule returns, we have no more work to do — loop halt.
+            loop {
+                x86_64::instructions::interrupts::enable_and_hlt();
             }
         }
-
-        // Sanitize rflags before returning to Ring 3:
-        proc.cpu_state.rflags &= 0xFFF88AFF;
-        proc.cpu_state.rflags |= 0x200;
-
-        (proc.cpu_state, matches!(proc.state, crate::process::ProcessState::Exited(_)))
-    };
-
-    *frame = cpu_state;
-
-    if is_exited {
-        // Schedule another process instead of returning to user mode.
-        crate::process::scheduler::SCHEDULER.schedule();
-        // If schedule returns, we have no more work to do — loop halt.
-        loop { x86_64::instructions::interrupts::enable_and_hlt(); }
     }
-}}
+}

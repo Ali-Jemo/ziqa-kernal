@@ -57,9 +57,14 @@ pub fn _print(args: ::core::fmt::Arguments) {
     // Disable interrupts while holding locks to prevent deadlocks.
     // Serial + VGA text + framebuffer console are all acquired here.
     interrupts::without_interrupts(|| {
-        let mut serial = SERIAL1.lock();
-        let mut wrapper = SerialWrapper(&mut serial);
-        wrapper.write_fmt(args).expect("Printing to serial failed");
+        // ponytail: try_lock instead of lock — if an exception/panic handler
+        // re-enters _print while we hold SERIAL1 (IF=0, can't be preempted),
+        // a blocking lock would spin forever and wedge the whole kernel.
+        // Skipping the serial write on contention is far better than a deadlock.
+        if let Some(mut serial) = SERIAL1.try_lock() {
+            let mut wrapper = SerialWrapper(&mut serial);
+            let _ = wrapper.write_fmt(args);
+        }
 
         // Also write to the global console output buffer for the GUI Terminal
         let mut console_out = ConsoleOutWrapper;
@@ -75,7 +80,9 @@ pub fn _print(args: ::core::fmt::Arguments) {
         // native compositor starts it will clear the buffer and draw its
         // own content – occasional stray shell lines overwriting it are
         // harmless (and brief).
-        if crate::drivers::fb_console::GPU_CONSOLE_ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        if crate::drivers::fb_console::GPU_CONSOLE_ACTIVE
+            .load(core::sync::atomic::Ordering::Relaxed)
+        {
             let mut fb = crate::drivers::fb_console::FB_CONSOLE.lock();
             if let Some(ref mut console) = *fb {
                 let _ = console.write_fmt(args);

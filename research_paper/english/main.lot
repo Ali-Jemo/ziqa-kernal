@@ -1,0 +1,5 @@
+\contentsline {table}{\numberline {1}{\ignorespaces Taxonomy of AI limits in low-level systems development, with mitigations applied in the ZiqaKernel{} case study.}}{12}{table.caption.6}%
+\contentsline {table}{\numberline {2}{\ignorespaces ZiqaKernel{} subsystems and the observed role of AI in each. Roles: G = generation, H = hypothesis formation, D = documentation, R = review. Effectiveness is the authors' qualitative assessment from project records.}}{14}{table.caption.9}%
+\contentsline {table}{\numberline {3}{\ignorespaces Definition of evaluation metrics for AI-assisted kernel development.}}{17}{table.caption.12}%
+\contentsline {table}{\numberline {4}{\ignorespaces AI-assisted versus traditional development across engineering dimensions (qualitative synthesis of the case study).}}{19}{table.caption.18}%
+\contentsline {table}{\numberline {5}{\ignorespaces Illustrative per-subsystem metric summary (synthetic values; see text).}}{24}{table.caption.20}%

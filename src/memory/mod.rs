@@ -1,13 +1,14 @@
+pub mod compression;
+pub mod eviction;
 /// Memory subsystem for ZiqaKernel
 /// Re-exports existing frame allocator and heap, plus adds
 /// types needed by the process manager and ELF loader.
 pub mod frame_allocator;
 pub mod heap;
 pub mod heapstats;
+pub mod page_info;
 pub mod paging;
-pub mod compression;
 pub mod swap;
-pub mod eviction;
 
 pub use frame_allocator::BootInfoFrameAllocator;
 pub use paging::{AddressSpace, MemoryRegion, MemoryRegionFlags};
@@ -61,15 +62,16 @@ pub fn verify_user_region(addr: u64, len: usize) -> bool {
         .load(core::sync::atomic::Ordering::Relaxed);
     if raw != 0 {
         let proc = unsafe { &*(raw as *const crate::process::Process) };
-        proc.vmas.iter().any(|vma| {
-            addr >= vma.start.as_u64() && end <= vma.end.as_u64()
-        })
+        proc.vmas
+            .iter()
+            .any(|vma| addr >= vma.start.as_u64() && end <= vma.end.as_u64())
     } else {
         crate::process::scheduler::with_current_task(|proc| {
-            proc.vmas.iter().any(|vma| {
-                addr >= vma.start.as_u64() && end <= vma.end.as_u64()
-            })
-        }).unwrap_or(false)
+            proc.vmas
+                .iter()
+                .any(|vma| addr >= vma.start.as_u64() && end <= vma.end.as_u64())
+        })
+        .unwrap_or(false)
     }
 }
 
@@ -103,7 +105,7 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), ()> {
     if !verify_user_region(dst, len) {
         return Err(());
     }
-    // Also verify the destination pages are writable.
+    // Also verify the destination pages are writable; resolve COW where valid.
     let start_page = dst & !(PAGE_SIZE as u64 - 1);
     let end = dst + len as u64;
     let mut page = start_page;
@@ -112,7 +114,9 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), ()> {
         match paging::get_leaf_entry_mut(vaddr) {
             Some(entry) => {
                 use x86_64::structures::paging::PageTableFlags;
-                if !entry.flags().contains(PageTableFlags::WRITABLE) {
+                if !entry.flags().contains(PageTableFlags::WRITABLE)
+                    && !paging::resolve_cow_fault(None, vaddr)
+                {
                     return Err(());
                 }
             }

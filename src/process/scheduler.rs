@@ -230,6 +230,44 @@ impl Scheduler {
         }
     }
     pub fn spawn_elf_from_vec(&self, binary: Vec<u8>) -> Option<Pid> {
+        self.spawn_elf_with_args(binary, Vec::new(), Vec::new())
+    }
+
+    /// Spawn an ELF with explicit argv/envp (Linux initial-stack layout).
+    /// Grants the standard userland capability set; argv[0] defaults to
+    /// "elf" when empty so musl/busybox always see argc >= 1.
+    /// Preempt the currently running process from the timer interrupt.
+    ///
+    /// The process is put back on the ready queue *before* switching away;
+    /// otherwise it is popped from the queue and never scheduled again.
+    /// If the interrupted context still owns the process lock, skip this
+    /// tick instead of spinning with interrupts disabled.
+    pub fn preempt_current(&self) {
+        let Some(pid) = self.current_pid() else {
+            return;
+        };
+        let Some(arc) = self.get_process(pid) else {
+            return;
+        };
+        let Some(mut proc) = arc.try_lock() else {
+            return;
+        };
+        if proc.state != ProcessState::Running {
+            return;
+        }
+        proc.state = ProcessState::Ready;
+        let vruntime = proc.vruntime;
+        drop(proc);
+        self.push_ready(pid, vruntime);
+        self.schedule();
+    }
+
+    pub fn spawn_elf_with_args(
+        &self,
+        binary: Vec<u8>,
+        argv: Vec<Vec<u8>>,
+        envp: Vec<Vec<u8>>,
+    ) -> Option<Pid> {
         let registry = crate::init_abi_registry();
         let plugin = registry.detect(&binary)?;
         let pid = self.pid_allocator.lock().alloc_pid();
@@ -237,6 +275,12 @@ impl Scheduler {
         let stack = VirtAddr::new(0x7FFF_FFFF_000);
         let mut proc = Process::new(pid, plugin.kind(), entry, stack);
         proc.binary_data = binary; // move, no copy
+        proc.argv = argv;
+        proc.envp = envp;
+        if proc.argv.is_empty() {
+            proc.argv.push(alloc::vec::Vec::from(&b"elf"[..]));
+        }
+        grant_user_caps(&mut proc);
 
         let kstack = alloc::vec![0u8; 65536];
         let top = kstack.as_ptr() as u64 + 65536;
@@ -385,7 +429,14 @@ impl Scheduler {
             }
             Err(e) => {
                 if binary.len() >= 4 {
-                    crate::println!("spawn_redox_elf: load error: {:?}, binary[0..4]={:02x} {:02x} {:02x} {:02x}", e, binary[0], binary[1], binary[2], binary[3]);
+                    crate::println!(
+                        "spawn_redox_elf: load error: {:?}, binary[0..4]={:02x} {:02x} {:02x} {:02x}",
+                        e,
+                        binary[0],
+                        binary[1],
+                        binary[2],
+                        binary[3]
+                    );
                 } else {
                     crate::println!(
                         "spawn_redox_elf: load error: {:?}, binary size={}",
@@ -449,7 +500,14 @@ impl Scheduler {
             }
             Err(e) => {
                 if binary.len() >= 4 {
-                    crate::println!("spawn_redox_elf: load error: {:?}, binary[0..4]={:02x} {:02x} {:02x} {:02x}", e, binary[0], binary[1], binary[2], binary[3]);
+                    crate::println!(
+                        "spawn_redox_elf: load error: {:?}, binary[0..4]={:02x} {:02x} {:02x} {:02x}",
+                        e,
+                        binary[0],
+                        binary[1],
+                        binary[2],
+                        binary[3]
+                    );
                 } else {
                     crate::println!(
                         "spawn_redox_elf: load error: {:?}, binary size={}",
@@ -504,24 +562,23 @@ impl Scheduler {
         false
     }
 
-    pub fn exit_process(&self, pid: Pid, code: i64) {
-        // The set of PIDs waiting to join the exiting process; we drain it
-        // from `join_waiters` so they can all be unblocked atomically.
-        let waiters = {
+    /// Deliver SIGCHLD to parent and wake `join_waiters` for an exiting process.
+    /// Safe to call after syscall dispatch has marked `proc.state = Exited`
+    /// (process lock not held by caller). Idempotent-ish: drains waiters.
+    pub fn notify_exit(&self, pid: Pid) {
+        let (parent_pid, waiters) = {
             let proc_arc = match self.get_process(pid) {
                 Some(p) => p,
                 None => return,
             };
             let mut proc = proc_arc.lock();
-            crate::println!("[PROC_EXIT] pid={} code={}", pid.0, code);
-            proc.state = ProcessState::Exited(code);
             let parent_pid = proc.parent;
-            if parent_pid != 0 {
-                self.send_signal(Pid(parent_pid), crate::process::signal::sig::SIGCHLD);
-            }
-            core::mem::replace(&mut proc.join_waiters, alloc::vec::Vec::new())
+            let waiters = core::mem::take(&mut proc.join_waiters);
+            (parent_pid, waiters)
         };
-
+        if parent_pid != 0 {
+            self.send_signal(Pid(parent_pid), crate::process::signal::sig::SIGCHLD);
+        }
         for waiter_pid in waiters {
             if let Some(proc_mutex) = self.get_process(Pid(waiter_pid)) {
                 let mut proc = proc_mutex.lock();
@@ -529,6 +586,20 @@ impl Scheduler {
                 self.push_ready(proc.pid, proc.vruntime);
             }
         }
+    }
+
+    pub fn exit_process(&self, pid: Pid, code: i64) {
+        // Mark exited and capture notification data under process lock.
+        {
+            let proc_arc = match self.get_process(pid) {
+                Some(p) => p,
+                None => return,
+            };
+            let mut proc = proc_arc.lock();
+            crate::println!("[PROC_EXIT] pid={} code={}", pid.0, code);
+            proc.state = ProcessState::Exited(code);
+        }
+        self.notify_exit(pid);
 
         if with_current_task(|p| p.pid) == Some(pid) {
             self.schedule();
@@ -618,7 +689,13 @@ impl Scheduler {
         crate::arch::without_interrupts(|| {
             let child_l4_frame = crate::memory::paging::cow_fork_parent();
             let parent_arc = self.get_process(parent_pid)?;
-            let mut parent = parent_arc.lock();
+            // Same rule as exec_process: never block on a process lock with
+            // IRQs disabled; a preempted syscall may still own it.
+            let mut parent_guard = parent_arc.try_lock();
+            let parent: &mut Process = match parent_guard.as_mut() {
+                Some(g) => &mut **g,
+                None => unsafe { get_process_lockless(&parent_arc) },
+            };
 
             let child_pid = self.pid_allocator.lock().alloc_pid();
             let mut child =
@@ -668,17 +745,67 @@ impl Scheduler {
                 if matches {
                     if let ProcessState::Exited(code) = proc.state {
                         let pid = proc.pid;
+                        let page_table_frame = proc.page_table_frame;
                         drop(proc);
                         drop(table);
 
                         let mut write_table = self.process_table.write();
                         crate::println!("[Scheduler] REAPING process PID {}!", pid.0);
                         write_table.tasks.remove(&pid);
+                        drop(write_table);
+                        if let Some(frame) = page_table_frame {
+                            let (kernel_cr3, _) = x86_64::registers::control::Cr3::read();
+                            if frame != kernel_cr3 {
+                                crate::memory::paging::release_user_address_space(frame);
+                            }
+                        }
                         return Some((pid, code));
                     }
                 }
             }
             None
+        })
+    }
+
+    /// Block until a child exits and is reaped. `options & WNOHANG` (1)
+    /// makes it single-shot. Returns None when no matching child exists.
+    ///
+    /// Uses 50 ms sleep slices instead of join_waiters: notify_exit's
+    /// waiter wakeup can race the Blocked transition and lose the wake,
+    /// while the timer path is race-free. Latency ≤ 50 ms.
+    pub fn waitpid_blocking(
+        &self,
+        parent: Pid,
+        child_pid: i64,
+        options: i32,
+    ) -> Option<(Pid, i64)> {
+        const WNOHANG: i32 = 1;
+        loop {
+            if let Some(r) = self.waitpid(parent, child_pid, options) {
+                return Some(r);
+            }
+            if options & WNOHANG != 0 || !self.has_child(parent, child_pid) {
+                return None;
+            }
+            crate::timer::sleep_ms(parent, 50);
+            self.schedule();
+            // Clear the timer's timed_out flag so later futex waits on this
+            // process don't observe a stale timeout.
+            crate::arch::without_interrupts(|| {
+                if let Some(proc_arc) = self.get_process(parent) {
+                    proc_arc.lock().timed_out = false;
+                }
+            });
+        }
+    }
+
+    pub fn has_child(&self, parent: Pid, child_pid: i64) -> bool {
+        crate::arch::without_interrupts(|| {
+            let table = self.process_table.read();
+            table.tasks.values().any(|arc| {
+                let p = arc.lock();
+                p.parent == parent.0 && (child_pid < 0 || p.pid.0 == child_pid as u64)
+            })
         })
     }
 
@@ -868,7 +995,12 @@ impl Scheduler {
                     continue;
                 }
             };
-            let new_state = { new_proc_arc.lock().state };
+            let new_state = match new_proc_arc.try_lock() {
+                Some(p) => p.state,
+                // A preempted context still owns this process lock; retry
+                // on the next tick instead of spinning with IRQs disabled.
+                None => return,
+            };
             if old_pid == Some(new_pid) {
                 // Same process selected again (likely after yield). Charge its run time and update last_run_tsc.
                 if let Some(mut p) = new_proc_arc.try_lock() {
@@ -944,7 +1076,10 @@ impl Scheduler {
                 }
             }
             let (new_cr3, new_sp, new_kstack_top, new_proc_ptr) = {
-                let mut new_proc = new_proc_arc.lock();
+                let mut new_proc = match new_proc_arc.try_lock() {
+                    Some(p) => p,
+                    None => return,
+                };
                 new_proc.state = ProcessState::Running;
                 new_proc.last_run_tsc = unsafe { core::arch::x86_64::_rdtsc() };
                 let new_proc_ptr = &mut *new_proc as *mut Process as u64;
@@ -979,7 +1114,10 @@ impl Scheduler {
             #[cfg(target_arch = "x86_64")]
             {
                 use x86_64::registers::model_specific::Msr;
-                let new_proc = new_proc_arc.lock();
+                let new_proc = match new_proc_arc.try_lock() {
+                    Some(p) => p,
+                    None => return,
+                };
                 let mut fs_msr = Msr::new(0xC0000100);
                 let mut kgs_msr = Msr::new(0xC0000102);
                 unsafe {
@@ -1169,6 +1307,9 @@ pub fn preemption_enabled() -> bool {
     PREEMPTION_ENABLED.load(Ordering::Acquire)
 }
 
+pub fn preempt_current() {
+    SCHEDULER.preempt_current();
+}
 pub fn tick() {
     SCHEDULER.tick();
 }
@@ -1178,6 +1319,22 @@ pub fn spawn(abi: AbiKind, entry: VirtAddr, stack: VirtAddr) -> Option<Pid> {
 pub fn spawn_kthread(entry: fn(*const ()), arg: *const ()) -> Option<Pid> {
     crate::arch::without_interrupts(|| SCHEDULER.spawn_kthread(entry, arg))
 }
+/// Standard capability set for spawned userland processes.
+/// Excludes DeviceIo (raw port/MMIO access stays kernel-only).
+fn grant_user_caps(proc: &mut Process) {
+    use crate::capability::{Permissions, ResourceKind};
+    let full = Permissions::full();
+    for kind in [
+        ResourceKind::File,
+        ResourceKind::Memory,
+        ResourceKind::IpcChannel,
+        ResourceKind::ProcessCreate,
+        ResourceKind::Network,
+    ] {
+        proc.capabilities.grant(kind, full, 0, None);
+    }
+}
+
 pub fn spawn_elf(binary: &[u8]) -> Option<Pid> {
     crate::arch::without_interrupts(|| SCHEDULER.spawn_elf(binary))
 }
@@ -1186,6 +1343,9 @@ pub fn spawn_redox_elf(binary: &[u8]) -> Option<Pid> {
 }
 pub fn spawn_elf_from_vec(binary: Vec<u8>) -> Option<Pid> {
     crate::arch::without_interrupts(|| SCHEDULER.spawn_elf_from_vec(binary))
+}
+pub fn spawn_elf_with_args(binary: Vec<u8>, argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Option<Pid> {
+    crate::arch::without_interrupts(|| SCHEDULER.spawn_elf_with_args(binary, argv, envp))
 }
 pub fn spawn_redox_elf_from_vec(binary: Vec<u8>) -> Option<Pid> {
     crate::arch::without_interrupts(|| SCHEDULER.spawn_redox_elf_from_vec(binary))
@@ -1367,8 +1527,8 @@ pub fn yield_now() {
 pub fn exec_process(
     pid: Pid,
     binary: &[u8],
-    _args: &[&[u8]],
-    _env: &[&[u8]],
+    args: &[&[u8]],
+    env: &[&[u8]],
 ) -> Result<(), &'static str> {
     crate::arch::without_interrupts(|| {
         let registry = crate::init_abi_registry();
@@ -1379,7 +1539,14 @@ pub fn exec_process(
         let proc_arc = SCHEDULER
             .get_process(pid)
             .ok_or("exec: process not found")?;
-        let mut proc = proc_arc.lock();
+        // A preempted kernel context may still own this lock (syscall path or
+        // timer preemption). Blocking here deadlocks with IRQs disabled, so
+        // fall back to the lockless borrow used by `with_process_mut`.
+        let mut guard = proc_arc.try_lock();
+        let proc: &mut crate::process::Process = match guard.as_mut() {
+            Some(g) => &mut **g,
+            None => unsafe { get_process_lockless(&proc_arc) },
+        };
 
         // Save old page table frame if using per-process tables
         let old_frame = proc.page_table_frame;
@@ -1403,13 +1570,18 @@ pub fn exec_process(
         proc.brk = 0x2000_0000;
         proc.mmap_bump = 0x7000_0000;
 
+        // Populate argv/envp so init_process_stack writes them onto the
+        // new user stack (argc/argv/envp/auxv layout).
+        proc.argv = args.iter().map(|a| a.to_vec()).collect();
+        proc.envp = env.iter().map(|a| a.to_vec()).collect();
+
         // Load the new ELF
         plugin
-            .load(binary, &mut proc)
+            .load(binary, proc)
             .map_err(|_| "exec: ELF load failed")?;
 
         // Reinit process stack
-        init_process_stack(&mut proc);
+        init_process_stack(proc);
 
         // Set the entry point in CPU state
         proc.cpu_state.rip = proc.entry_point.as_u64();
@@ -1418,8 +1590,20 @@ pub fn exec_process(
         proc.cpu_state.ss = crate::arch::x86_64::gdt::user_data_selector().0 as u64;
         proc.cpu_state.rflags = 0x202;
 
-        // Set argv/envp on the stack (simplified: just push null)
         proc.state = ProcessState::Ready;
+
+        // execve on the running process: activate the new address space now.
+        // The syscall return path only restores RIP/RSP, not CR3.
+        if crate::process::scheduler::SCHEDULER.current_pid() == Some(pid) {
+            if let Some(frame) = proc.page_table_frame {
+                unsafe {
+                    x86_64::registers::control::Cr3::write(
+                        frame,
+                        x86_64::registers::control::Cr3Flags::empty(),
+                    );
+                }
+            }
+        }
 
         // Free old page table frames (best-effort)
         let _ = old_frame;

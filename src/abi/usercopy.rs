@@ -74,20 +74,71 @@ impl UserSliceWo {
     }
 }
 
+/// Read a NULL-terminated vector of user strings (argv/envp style).
+///
+/// `ptrs_addr` is a user address holding an array of u64 pointers, each
+/// pointing to a NUL-terminated string, terminated by a NULL pointer.
+/// Returns the strings in order. Capped at 256 entries / 4096 bytes each.
+pub fn read_user_str_vector(
+    ptrs_addr: u64,
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, AbiError> {
+    const MAX_ENTRIES: usize = 256;
+    let mut out = alloc::vec::Vec::new();
+    if ptrs_addr == 0 {
+        return Ok(out);
+    }
+    for i in 0..MAX_ENTRIES {
+        let slot = ptrs_addr + (i as u64) * 8;
+        let mut ptr_buf = [0u8; 8];
+        copy_from_user(&mut ptr_buf, slot).map_err(|_| AbiError::Other("EFAULT: argv pointer"))?;
+        let str_ptr = u64::from_le_bytes(ptr_buf);
+        if str_ptr == 0 {
+            break;
+        }
+        out.push(read_user_string(str_ptr, 4096)?);
+    }
+    Ok(out)
+}
+
 /// Read a NUL-terminated string from userspace.
 ///
 /// Returns an owned kernel-side string. On any fault/invalid access,
 /// returns an empty `String`.
 pub fn read_user_string(addr: u64, max_len: usize) -> Result<alloc::vec::Vec<u8>, AbiError> {
     let mut out = alloc::vec::Vec::new();
-    for i in 0..max_len {
-        let off = addr + i as u64;
-        let mut b = [0u8; 1];
-        copy_from_user(&mut b, off).map_err(|_| AbiError::Other("EFAULT: read_user_string"))?;
-        if b[0] == 0 {
-            break;
+    let mut cur = addr;
+    let end = addr.saturating_add(max_len as u64);
+    let mut buf = [0u8; 4096];
+    while cur < end {
+        // Validate the user range once per page-sized chunk instead of once
+        // per byte (each copy_from_user call walks the VMA list).
+        let n = ((0x1000 - (cur & 0xFFF)) as usize).min((end - cur) as usize);
+        if copy_from_user(&mut buf[..n], cur).is_ok() {
+            match buf[..n].iter().position(|&b| b == 0) {
+                Some(z) => {
+                    out.extend_from_slice(&buf[..z]);
+                    return Ok(out);
+                }
+                None => {
+                    out.extend_from_slice(&buf[..n]);
+                    cur += n as u64;
+                }
+            }
+        } else {
+            // Chunk may straddle a VMA boundary (verify_user_region requires
+            // one VMA to cover the whole range); retry byte-wise so strings
+            // spanning adjacent VMAs still read correctly.
+            for _ in 0..n {
+                let mut b = [0u8; 1];
+                copy_from_user(&mut b, cur)
+                    .map_err(|_| AbiError::Other("EFAULT: read_user_string"))?;
+                cur += 1;
+                if b[0] == 0 {
+                    return Ok(out);
+                }
+                out.push(b[0]);
+            }
         }
-        out.push(b[0]);
     }
     Ok(out)
 }

@@ -8,7 +8,7 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_EXECVE => super::sys_execve(ctx),
         nr::SYS_GETPID => super::sys_getpid(ctx),
         nr::SYS_KILL => super::sys_kill(ctx),
-        nr::SYS_WAITPID => super::sys_waitpid(ctx),
+        nr::SYS_WAITPID | nr::SYS_WAIT4 => super::sys_waitpid(ctx),
         nr::SYS_ARCH_PRCTL => super::sys_arch_prctl(ctx),
         nr::SYS_SET_TID_ADDRESS => super::sys_set_tid_address(ctx),
         nr::SYS_GETUID | nr::SYS_GETGID | nr::SYS_GETEUID | nr::SYS_GETEGID => Ok(0),

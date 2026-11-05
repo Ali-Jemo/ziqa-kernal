@@ -1,0 +1,64 @@
+\xpg@aux {}{arabic}
+\contentsline {section}{\numberline {\pLRE {١}}المقدمة}{\pLRE {٦}}{section.1}%
+\contentsline {subsection}{\numberline {\pLRE {١}.\pLRE {١}}السياق التاريخي}{\pLRE {٦}}{subsection.1.1}%
+\contentsline {subsection}{\numberline {\pLRE {١}.\pLRE {٢}}مشكلة البحث}{\pLRE {٦}}{subsection.1.2}%
+\contentsline {subsection}{\numberline {\pLRE {١}.\pLRE {٣}}أهداف البحث}{\pLRE {٦}}{subsection.1.3}%
+\contentsline {subsection}{\numberline {\pLRE {١}.\pLRE {٤}}أهمية البحث}{\pLRE {٦}}{subsection.1.4}%
+\contentsline {subsection}{\numberline {\pLRE {١}.\pLRE {٥}}مصطلحات أساسية}{\pLRE {٧}}{subsection.1.5}%
+\contentsline {subsection}{\numberline {\pLRE {١}.\pLRE {٦}}منهجية البحث}{\pLRE {٧}}{subsection.1.6}%
+\contentsline {subsection}{\numberline {\pLRE {١}.\pLRE {٧}}هيكل البحث}{\pLRE {٧}}{subsection.1.7}%
+\contentsline {section}{\numberline {\pLRE {٢}}الخلفية النظرية}{\pLRE {٧}}{section.2}%
+\contentsline {subsection}{\numberline {\pLRE {٢}.\pLRE {١}}النماذج اللغوية ومعمارية المحوّلات}{\pLRE {٧}}{subsection.2.1}%
+\contentsline {subsection}{\numberline {\pLRE {٢}.\pLRE {٢}}نماذج توليد الشيفرة}{\pLRE {٨}}{subsection.2.2}%
+\contentsline {subsection}{\numberline {\pLRE {٢}.\pLRE {٣}}أساسيات أنظمة التشغيل}{\pLRE {٨}}{subsection.2.3}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {١}}بنية النواة}{\pLRE {٨}}{subsubsection.2.3.1}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {٢}}الجدولة}{\pLRE {٨}}{subsubsection.2.3.2}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {٣}}إدارة الذاكرة}{\pLRE {٨}}{subsubsection.2.3.3}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {٤}}التعريفات ومعماريات المعالجات}{\pLRE {٨}}{subsubsection.2.3.4}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {٥}}المعالجة الافتراضية والتبديل}{\pLRE {٨}}{subsubsection.2.3.5}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {٦}}آلات eBPF}{\pLRE {٩}}{subsubsection.2.3.6}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {٧}}أنظمة الموارد والأمن القائم على القدرات}{\pLRE {٩}}{subsubsection.2.3.7}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {٨}}التعدد اللغوي في النوى}{\pLRE {٩}}{subsubsection.2.3.8}%
+\contentsline {subsubsection}{\numberline {\pLRE {٢}.\pLRE {٣}.\pLRE {٩}}نواة Rust بلا std}{\pLRE {٩}}{subsubsection.2.3.9}%
+\contentsline {section}{\numberline {\pLRE {٣}}قدرات الذكاء الاصطناعي في تطوير البرمجيات}{\pLRE {٩}}{section.3}%
+\contentsline {subsection}{\numberline {\pLRE {٣}.\pLRE {١}}توليد الشيفرة}{\pLRE {٩}}{subsection.3.1}%
+\contentsline {subsection}{\numberline {\pLRE {٣}.\pLRE {٢}}أدلة الإنتاجية}{\pLRE {١٠}}{subsection.3.2}%
+\contentsline {subsection}{\numberline {\pLRE {٣}.\pLRE {٣}}تحليل السجلات وتوليد فرضيات الأخطاء}{\pLRE {١٠}}{subsection.3.3}%
+\contentsline {subsection}{\numberline {\pLRE {٣}.\pLRE {٤}}الاختبار الآلي والتحقق الرمزي}{\pLRE {١٠}}{subsection.3.4}%
+\contentsline {subsection}{\numberline {\pLRE {٣}.\pLRE {٥}}المكونات المتعلمة في الأنظمة}{\pLRE {١٠}}{subsection.3.5}%
+\contentsline {subsection}{\numberline {\pLRE {٣}.\pLRE {٦}}إعادة الهيكلة والترجمة والتوثيق الآلي}{\pLRE {١١}}{subsection.3.6}%
+\contentsline {section}{\numberline {\pLRE {٤}}حدود الذكاء الاصطناعي}{\pLRE {١١}}{section.4}%
+\contentsline {subsection}{\numberline {\pLRE {٤}.\pLRE {١}}الهلوسة والطبيعة الإحصائية}{\pLRE {١١}}{subsection.4.1}%
+\contentsline {subsection}{\numberline {\pLRE {٤}.\pLRE {٢}}غياب الحقيقة المرجعية للعتاد}{\pLRE {١١}}{subsection.4.2}%
+\contentsline {subsection}{\numberline {\pLRE {٤}.\pLRE {٣}}مشكلة التحقق في الشيفرات الحرجة}{\pLRE {١١}}{subsection.4.3}%
+\contentsline {subsection}{\numberline {\pLRE {٤}.\pLRE {٤}}حدود نافذة السياق}{\pLRE {١٢}}{subsection.4.4}%
+\contentsline {subsection}{\numberline {\pLRE {٤}.\pLRE {٥}}ندرة بيانات تدريب على النوى}{\pLRE {١٢}}{subsection.4.5}%
+\contentsline {subsection}{\numberline {\pLRE {٤}.\pLRE {٦}}الانحياز وإعادة الإنتاج}{\pLRE {١٢}}{subsection.4.6}%
+\contentsline {subsection}{\numberline {\pLRE {٤}.\pLRE {٧}}مخاطر أمنية}{\pLRE {١٣}}{subsection.4.7}%
+\contentsline {section}{\numberline {\pLRE {٥}}دراسة حالة: نواة ZiqaKernel / نظام YOU OS}{\pLRE {١٣}}{section.5}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {١}}نظرة عامة على المشروع}{\pLRE {١٣}}{subsection.5.1}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {٢}}معماريات النواة الفرعية}{\pLRE {١٣}}{subsection.5.2}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {٣}}تفصيل مكونات مختارة}{\pLRE {١٤}}{subsection.5.3}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {٤}}منهجية التطوير بمساعدة الذكاء الاصطناعي}{\pLRE {١٤}}{subsection.5.4}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {٥}}بنية الاختبار والتحقق في المشروع}{\pLRE {١٥}}{subsection.5.5}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {٦}}سيناريو تطوير نموذجي}{\pLRE {١٥}}{subsection.5.6}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {٧}}أين أفاد الذكاء الاصطناعي؟}{\pLRE {١٥}}{subsection.5.7}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {٨}}أمثلة إخفاء موثقة من المشروع}{\pLRE {١٥}}{subsection.5.8}%
+\contentsline {subsection}{\numberline {\pLRE {٥}.\pLRE {٩}}أين فشل الذكاء الاصطناعي؟}{\pLRE {١٦}}{subsection.5.9}%
+\contentsline {section}{\numberline {\pLRE {٦}}المنهجية والتقييم}{\pLRE {١٧}}{section.6}%
+\contentsline {subsection}{\numberline {\pLRE {٦}.\pLRE {١}}مقاييس التقييم}{\pLRE {١٧}}{subsection.6.1}%
+\contentsline {subsection}{\numberline {\pLRE {٦}.\pLRE {٢}}نمو المشروع ومساهمة الذكاء الاصطناعي}{\pLRE {١٧}}{subsection.6.2}%
+\contentsline {subsection}{\numberline {\pLRE {٦}.\pLRE {٣}}خط سير رقعة نموذجي}{\pLRE {١٧}}{subsection.6.3}%
+\contentsline {subsection}{\numberline {\pLRE {٦}.\pLRE {٤}}تفسير المقاييس}{\pLRE {١٩}}{subsection.6.4}%
+\contentsline {subsection}{\numberline {\pLRE {٦}.\pLRE {٥}}تهديدات الصلاحية}{\pLRE {١٩}}{subsection.6.5}%
+\contentsline {subsection}{\numberline {\pLRE {٦}.\pLRE {٦}}جداول مقارنة إضافية}{\pLRE {١٩}}{subsection.6.6}%
+\contentsline {section}{\numberline {\pLRE {٧}}المناقشة}{\pLRE {٢٠}}{section.7}%
+\contentsline {subsection}{\numberline {\pLRE {٧}.\pLRE {١}}تركيب النتائج}{\pLRE {٢٠}}{subsection.7.1}%
+\contentsline {subsection}{\numberline {\pLRE {٧}.\pLRE {٢}}حدود الصلاحية}{\pLRE {٢٠}}{subsection.7.2}%
+\contentsline {subsection}{\numberline {\pLRE {٧}.\pLRE {٣}}موقع النتائج من هندسة البرمجيات الكلاسيكية}{\pLRE {٢٠}}{subsection.7.3}%
+\contentsline {subsection}{\numberline {\pLRE {٧}.\pLRE {٤}}ماذا تعني هذه النتائج لمطوري النوى؟}{\pLRE {٢٠}}{subsection.7.4}%
+\contentsline {subsection}{\numberline {\pLRE {٧}.\pLRE {٥}}موقعنا من جدل «الفهم»}{\pLRE {٢١}}{subsection.7.5}%
+\contentsline {subsection}{\numberline {\pLRE {٧}.\pLRE {٦}}اعتبارات أخلاقية}{\pLRE {٢١}}{subsection.7.6}%
+\contentsline {section}{\numberline {\pLRE {٨}}الخاتمة والأعمال المستقبلية}{\pLRE {٢١}}{section.8}%
+\xpg@aux {}{english}
+\xpg@aux {}{arabic}

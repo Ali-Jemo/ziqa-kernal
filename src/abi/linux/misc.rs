@@ -19,6 +19,7 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_EVENTFD => Some(super::sys_eventfd(ctx)),
         nr::SYS_SIGNALFD => Some(super::sys_signalfd(ctx)),
         nr::SYS_GETCPU => Some(super::sys_getcpu(ctx)),
+        nr::SYS_SET_ROBUST_LIST => Some(super::sys_set_robust_list(ctx)),
         // Redox/Orbital specific syscalls (high numbers from relibc)
         536870967 => Some(Ok(0)),  // ioprio_set variant
         536870918 => Some(Ok(0)),  // fork variant

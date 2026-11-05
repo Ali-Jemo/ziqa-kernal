@@ -1,10 +1,10 @@
+use crate::abi::syscall::abi_error_to_errno;
 use crate::println;
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
 use spin::Mutex;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 use x86_64::structures::paging::PageTableFlags;
-use crate::abi::syscall::abi_error_to_errno;
 
 pub const PIC_1_OFFSET: u8 = 32;
 pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
@@ -12,9 +12,9 @@ pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
 pub static PICS: Mutex<ChainedPics> =
     Mutex::new(unsafe { ChainedPics::new(PIC_1_OFFSET, PIC_2_OFFSET) });
 
-
 lazy_static! {
-    pub static ref IRQ_WAITERS: Mutex<BTreeMap<u8, crate::process::Pid>> = Mutex::new(BTreeMap::new());
+    pub static ref IRQ_WAITERS: Mutex<BTreeMap<u8, crate::process::Pid>> =
+        Mutex::new(BTreeMap::new());
 }
 
 use alloc::collections::BTreeMap;
@@ -32,15 +32,15 @@ fn notify_irq(vector: u8) {
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 pub enum InterruptIndex {
-    Timer = 0x20,                      // 32
-    Keyboard = 0x21,                   // 33
-    IpIReschedule = 0x34,              // 52
-    IpITlbShootdown = 0x35,            // 53
-    Mouse = 0x2C,                      // 44 (IRQ 12)
-    Ata1 = 0x2E,                       // 46 (IRQ 14)
-    Ata2 = 0x2F,                       // 47 (IRQ 15)
-    Spurious = 0x30,                   // 48
-    ApicError = 0x31,                  // 49
+    Timer = 0x20,           // 32
+    Keyboard = 0x21,        // 33
+    IpIReschedule = 0x34,   // 52
+    IpITlbShootdown = 0x35, // 53
+    Mouse = 0x2C,           // 44 (IRQ 12)
+    Ata1 = 0x2E,            // 46 (IRQ 14)
+    Ata2 = 0x2F,            // 47 (IRQ 15)
+    Spurious = 0x30,        // 48
+    ApicError = 0x31,       // 49
 }
 
 pub const SYSCALL_VECTOR: u8 = 0x80;
@@ -134,7 +134,9 @@ fn terminate_current_user_process(code: i64) -> ! {
 
 extern "x86-interrupt" fn divide_by_zero_handler(frame: InterruptStackFrame) {
     println!("EXCEPTION: DIVIDE BY ZERO\n{:#?}", frame);
-    loop { x86_64::instructions::hlt(); }
+    loop {
+        x86_64::instructions::hlt();
+    }
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
@@ -151,11 +153,19 @@ extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
                 use x86_64::registers::control::{Cr3, Cr3Flags};
                 let old = Cr3::read();
                 let target = match pt_frame {
-                    Some(f) => { via = "proc-pt"; f }
-                    None => { via = "kernel-pt(shared)"; old.0 }
+                    Some(f) => {
+                        via = "proc-pt";
+                        f
+                    }
+                    None => {
+                        via = "kernel-pt(shared)";
+                        old.0
+                    }
                 };
                 if via != "kernel-pt(shared)" {
-                    unsafe { Cr3::write(target, Cr3Flags::empty()); }
+                    unsafe {
+                        Cr3::write(target, Cr3Flags::empty());
+                    }
                 }
                 unsafe {
                     let ptr = rip as *const u8;
@@ -164,39 +174,67 @@ extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
                 }
                 read_ok = true;
                 if via != "kernel-pt(shared)" {
-                    unsafe { Cr3::write(old.0, old.1); }
+                    unsafe {
+                        Cr3::write(old.0, old.1);
+                    }
                 }
             });
         }
         let cr2 = x86_64::registers::control::Cr2::read().as_u64();
         println!(
             "INVALID OPCODE in userspace @ rip={:#x} cs={:#x} rsp={:#x} rflags={:#x} ss={:#x} cr2={:#x}",
-            rip, frame.code_segment, frame.stack_pointer.as_u64(), frame.cpu_flags, frame.stack_segment, cr2
+            rip,
+            frame.code_segment,
+            frame.stack_pointer.as_u64(),
+            frame.cpu_flags,
+            frame.stack_segment,
+            cr2
         );
         println!(
             "  insn[0..2]={:02x} {:02x} read_ok={} via={} cs_is_user={}",
-            insn[0], insn[1], read_ok, via, (frame.code_segment & 0x3) == 0x3
+            insn[0],
+            insn[1],
+            read_ok,
+            via,
+            (frame.code_segment & 0x3) == 0x3
         );
         println!("  full frame: {:#?}", frame);
         terminate_current_user_process(-4);
     }
     println!("EXCEPTION: INVALID OPCODE\n{:#?}", frame);
-    loop { x86_64::instructions::hlt(); }
+    loop {
+        x86_64::instructions::hlt();
+    }
 }
 
 extern "x86-interrupt" fn stack_segment_fault_handler(frame: InterruptStackFrame, error_code: u64) {
-    println!("EXCEPTION: STACK SEGMENT FAULT (code={:#x})\n{:#?}", error_code, frame);
-    loop { x86_64::instructions::hlt(); }
+    println!(
+        "EXCEPTION: STACK SEGMENT FAULT (code={:#x})\n{:#?}",
+        error_code, frame
+    );
+    loop {
+        x86_64::instructions::hlt();
+    }
 }
 
 extern "x86-interrupt" fn invalid_tss_handler(frame: InterruptStackFrame, error_code: u64) {
-    println!("EXCEPTION: INVALID TSS (code={:#x})\n{:#?}", error_code, frame);
-    loop { x86_64::instructions::hlt(); }
+    println!(
+        "EXCEPTION: INVALID TSS (code={:#x})\n{:#?}",
+        error_code, frame
+    );
+    loop {
+        x86_64::instructions::hlt();
+    }
 }
 
 extern "x86-interrupt" fn segment_not_present_handler(frame: InterruptStackFrame, error_code: u64) {
-    println!("EXCEPTION: SEGMENT NOT PRESENT (code={:#x})\n{:#?}", error_code, frame);
-    loop { x86_64::instructions::hlt(); }
+    println!(
+        "EXCEPTION: SEGMENT NOT PRESENT (code={:#x})\n{:#?}",
+        error_code, frame
+    );
+    loop {
+        x86_64::instructions::hlt();
+    }
 }
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
@@ -220,15 +258,16 @@ extern "x86-interrupt" fn page_fault_handler(
 ) {
     use x86_64::registers::control::Cr2;
     let fault_addr = Cr2::read();
-    
+
     // Fast path: Check if this is a compressed page fault
     if crate::memory::compression::fault::handle_compressed_fault(fault_addr, error_code) {
         return;
     }
-    
+
     let handle_fault_for = |proc: &crate::process::Process| -> bool {
         // Bit 1 in page-fault error code = write access
         let is_write = (error_code.bits() & 2) != 0;
+        let is_protection = (error_code.bits() & 1) != 0; // present page
         let access_flags = if is_write {
             PageTableFlags::WRITABLE
         } else {
@@ -250,6 +289,14 @@ extern "x86-interrupt" fn page_fault_handler(
             return false;
         }
 
+        // COW: write fault on a present, read-only PTE in a writable VMA.
+        if is_write
+            && is_protection
+            && crate::memory::paging::resolve_cow_fault(proc.page_table_frame, fault_addr)
+        {
+            return true;
+        }
+
         let page_flags = crate::memory::paging::region_flags_to_page_flags(&vma.flags);
         let page_addr = fault_addr.align_down(4096u64);
         let page_offset_in_vma = page_addr.as_u64() - vma.start.as_u64();
@@ -257,13 +304,26 @@ extern "x86-interrupt" fn page_fault_handler(
         let mut temp_buf = [0u8; 4096];
         let mut init_data = None;
 
-        if !proc.binary_data.is_empty() && page_offset_in_vma < vma.file_size {
+        if let Some(path) = &vma.file_path {
+            // mmap(file): fault the page in from the VFS at the VMA's offset.
+            let file_offset = vma.file_offset.saturating_add(page_offset_in_vma);
+            if file_offset < vma.file_size {
+                let want = ((vma.file_size - file_offset).min(4096)) as usize;
+                let vfs = crate::fs::vfs::VFS.read();
+                if let Ok(n) = vfs.read_raw(path, &mut temp_buf[..want], file_offset as usize) {
+                    // temp_buf is zero-initialised: short reads leave zeros.
+                    let filled = n.min(want);
+                    init_data = Some(&temp_buf[..filled.max(1)]);
+                }
+            }
+        } else if !proc.binary_data.is_empty() && page_offset_in_vma < vma.file_size {
             let binary_offset = (vma.file_offset + page_offset_in_vma) as usize;
             let copy_len = (vma.file_size - page_offset_in_vma).min(4096) as usize;
             if binary_offset < proc.binary_data.len() {
                 let available = proc.binary_data.len() - binary_offset;
                 let actual_len = copy_len.min(available);
-                temp_buf[..actual_len].copy_from_slice(&proc.binary_data[binary_offset..binary_offset + actual_len]);
+                temp_buf[..actual_len]
+                    .copy_from_slice(&proc.binary_data[binary_offset..binary_offset + actual_len]);
                 init_data = Some(&temp_buf[..actual_len]);
             }
         }
@@ -291,6 +351,13 @@ extern "x86-interrupt" fn page_fault_handler(
     }
 
     if is_user_frame(&frame) {
+        println!(
+            "USER FAULT pid={:?} addr={:?} code={:?} rip={:?}",
+            crate::process::scheduler::SCHEDULER.current_pid(),
+            fault_addr,
+            error_code,
+            frame.instruction_pointer
+        );
         terminate_current_user_process(-11);
     }
 
@@ -326,7 +393,7 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     if crate::arch::x86_64::per_cpu::current_cpu().cpu_id == 0
         && crate::process::scheduler::preemption_enabled()
     {
-        crate::process::scheduler::SCHEDULER.schedule();
+        crate::process::scheduler::preempt_current();
     }
 }
 
@@ -398,8 +465,11 @@ extern "x86-interrupt" fn syscall_handler(_frame: InterruptStackFrame) {
         // Run entry tracepoints
         #[cfg(feature = "ebpf")]
         {
-            use crate::ebpf::attach::{TracepointType, TracepointCtx};
-            crate::ebpf::attach::EBPF_ATTACHMENTS.run(TracepointType::SyscallEntry, TracepointCtx::Syscall(ctx.info()));
+            use crate::ebpf::attach::{TracepointCtx, TracepointType};
+            crate::ebpf::attach::EBPF_ATTACHMENTS.run(
+                TracepointType::SyscallEntry,
+                TracepointCtx::Syscall(ctx.info()),
+            );
         }
 
         let handler = crate::abi::handler::KernelSyscallHandler;
@@ -418,23 +488,31 @@ extern "x86-interrupt" fn syscall_handler(_frame: InterruptStackFrame) {
         // Run exit tracepoints
         #[cfg(feature = "ebpf")]
         {
-            use crate::ebpf::attach::{TracepointType, TracepointCtx};
+            use crate::ebpf::attach::{TracepointCtx, TracepointType};
             ctx.retval = retval;
-            crate::ebpf::attach::EBPF_ATTACHMENTS.run(TracepointType::SyscallExit, TracepointCtx::Syscall(ctx.info()));
+            crate::ebpf::attach::EBPF_ATTACHMENTS.run(
+                TracepointType::SyscallExit,
+                TracepointCtx::Syscall(ctx.info()),
+            );
         }
 
         (retval, res)
     });
 
-    if crate::process::scheduler::with_current_task(|proc| {
-        matches!(
+    if let Some(exited_pid) = crate::process::scheduler::with_current_task(|proc| {
+        if matches!(
             proc.state,
             crate::process::ProcessState::Exited(_) | crate::process::ProcessState::Canceled
-        )
+        ) {
+            Some(proc.pid)
+        } else {
+            None
+        }
     })
-    .unwrap_or(false)
+    .flatten()
     {
-        crate::process::scheduler::SCHEDULER.schedule();
+        crate::process::scheduler::SCHEDULER.notify_exit(exited_pid);
+        crate::process::scheduler::preempt_current();
         loop {
             x86_64::instructions::interrupts::enable_and_hlt();
         }
@@ -470,7 +548,9 @@ extern "x86-interrupt" fn generic_interrupt_handler(frame: InterruptStackFrame) 
         if crate::arch::x86_64::apic::LAPIC_VADDR != 0 {
             let mut active = None;
             for i in (0..8).rev() {
-                let val = crate::arch::x86_64::apic::read_lapic(crate::arch::x86_64::apic::LAPIC_ISR_BASE + i * 0x10);
+                let val = crate::arch::x86_64::apic::read_lapic(
+                    crate::arch::x86_64::apic::LAPIC_ISR_BASE + i * 0x10,
+                );
                 if val != 0 {
                     let bit = 31 - val.leading_zeros();
                     active = Some((i * 32) as u8 + bit as u8);
@@ -484,7 +564,11 @@ extern "x86-interrupt" fn generic_interrupt_handler(frame: InterruptStackFrame) 
     };
 
     if let Some(v) = vector {
-        crate::println!("UNHANDLED INTERRUPT: vector {} at rip={:?}", v, frame.instruction_pointer);
+        crate::println!(
+            "UNHANDLED INTERRUPT: vector {} at rip={:?}",
+            v,
+            frame.instruction_pointer
+        );
         send_eoi(v);
     } else {
         unsafe {

@@ -1,0 +1,7 @@
+cargo:rerun-if-changed=/home/jemo/Projects/my-os-reorganized/Cargo.toml
+cargo:rustc-link-search=native=/home/jemo/Projects/my-os-reorganized/target_fresh/bootimage/bootloader/x86_64-bootloader/release/build/bootloader-306616bc5e2d51ec/out
+cargo:rustc-link-lib=static=kernel_bin-ziqa-kernel
+cargo:rerun-if-env-changed=KERNEL
+cargo:rerun-if-env-changed=KERNEL_MANIFEST
+cargo:rerun-if-changed=/home/jemo/Projects/my-os-reorganized/target_fresh/x86_64-unknown-none/release/ziqa-kernel
+cargo:rerun-if-changed=build.rs

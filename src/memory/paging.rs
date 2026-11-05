@@ -3,13 +3,13 @@ use alloc::vec::Vec;
 use lazy_static::lazy_static;
 use spin::Mutex;
 use x86_64::{
+    PhysAddr, VirtAddr,
     registers::control::{Cr3, Cr3Flags},
     structures::paging::{
-        mapper::{Translate, Mapper},
-        page_table::PageTableEntry,
         FrameAllocator, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame,
+        mapper::{Mapper, Translate},
+        page_table::PageTableEntry,
     },
-    PhysAddr, VirtAddr,
 };
 
 /// A wrapper around a mapper that also tracks the frame allocator.
@@ -18,18 +18,22 @@ pub struct MemoryMapper {
 }
 
 impl MemoryMapper {
-    pub unsafe fn new(physical_memory_offset: VirtAddr) -> Self { unsafe {
-        let level_4_table = Self::active_level_4_table(physical_memory_offset);
-        let mapper = OffsetPageTable::new(level_4_table, physical_memory_offset);
-        Self { mapper }
-    }}
+    pub unsafe fn new(physical_memory_offset: VirtAddr) -> Self {
+        unsafe {
+            let level_4_table = Self::active_level_4_table(physical_memory_offset);
+            let mapper = OffsetPageTable::new(level_4_table, physical_memory_offset);
+            Self { mapper }
+        }
+    }
 
-    unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut PageTable { unsafe {
-        let (level_4_table_frame, _) = Cr3::read();
-        let phys = level_4_table_frame.start_address();
-        let virt = physical_memory_offset + phys.as_u64();
-        &mut *(virt.as_mut_ptr())
-    }}
+    unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut PageTable {
+        unsafe {
+            let (level_4_table_frame, _) = Cr3::read();
+            let phys = level_4_table_frame.start_address();
+            let virt = physical_memory_offset + phys.as_u64();
+            &mut *(virt.as_mut_ptr())
+        }
+    }
 
     pub fn translate_addr(&self, addr: VirtAddr) -> Option<PhysAddr> {
         self.mapper.translate_addr(addr)
@@ -114,11 +118,14 @@ impl AddressSpace {
             grants: Vec::new(),
         }
     }
-    pub unsafe fn activate(&self) { unsafe {
-        let frame =
-            PhysFrame::containing_address(PhysAddr::new(&self.root_page_table as *const _ as u64));
-        Cr3::write(frame, Cr3Flags::empty());
-    }}
+    pub unsafe fn activate(&self) {
+        unsafe {
+            let frame = PhysFrame::containing_address(PhysAddr::new(
+                &self.root_page_table as *const _ as u64,
+            ));
+            Cr3::write(frame, Cr3Flags::empty());
+        }
+    }
 
     pub fn find_grant(&self, addr: VirtAddr) -> Option<&Grant> {
         self.grants.iter().find(|g| g.contains(addr))
@@ -134,18 +141,22 @@ pub fn phys_offset() -> VirtAddr {
 }
 
 /// Map a physical frame as a mutable page table reference.
-pub unsafe fn frame_as_page_table_mut(frame: PhysFrame) -> &'static mut PageTable { unsafe {
-    let po = phys_offset();
-    let virt = po + frame.start_address().as_u64();
-    &mut *(virt.as_mut_ptr())
-}}
+pub unsafe fn frame_as_page_table_mut(frame: PhysFrame) -> &'static mut PageTable {
+    unsafe {
+        let po = phys_offset();
+        let virt = po + frame.start_address().as_u64();
+        &mut *(virt.as_mut_ptr())
+    }
+}
 
 /// Map a physical frame as a read-only page table reference.
-pub unsafe fn frame_as_page_table(frame: PhysFrame) -> &'static PageTable { unsafe {
-    let po = phys_offset();
-    let virt = po + frame.start_address().as_u64();
-    &*(virt.as_ptr())
-}}
+pub unsafe fn frame_as_page_table(frame: PhysFrame) -> &'static PageTable {
+    unsafe {
+        let po = phys_offset();
+        let virt = po + frame.start_address().as_u64();
+        &*(virt.as_ptr())
+    }
+}
 
 /// Walk the active page table (from CR3) to find the leaf (L1) entry for `vaddr`,
 /// returning a mutable reference if present.
@@ -305,66 +316,56 @@ pub fn get_phys_frame(root_frame: PhysFrame, vaddr: VirtAddr) -> Option<PhysFram
 /// reachable from `root_frame`. This is called on the parent during COW fork
 /// so that both parent and child initially have read-only mappings.
 pub fn make_user_leaf_readonly(root_frame: PhysFrame) {
-    let l4 = unsafe { frame_as_page_table_mut(root_frame) };
-    for l4_idx in 0..256 {
-        if !l4[l4_idx].flags().contains(PageTableFlags::PRESENT) {
-            continue;
-        }
-        // Skip non-user L4 entries — these are kernel identity mappings
-        if !l4[l4_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
-            continue;
-        }
-        if l4[l4_idx].flags().contains(PageTableFlags::HUGE_PAGE) {
-            continue;
-        }
-        let l3_frame = match l4[l4_idx].frame() {
-            Ok(f) => f,
-            _ => continue,
-        };
-        let l3 = unsafe { frame_as_page_table_mut(l3_frame) };
+    let po = phys_offset();
+    unsafe fn pt_mut(frame: PhysFrame, po: VirtAddr) -> &'static mut PageTable {
+        unsafe { &mut *((po + frame.start_address().as_u64()).as_mut_ptr()) }
+    }
+    let l4 = unsafe { pt_mut(root_frame, po) };
+    for l4_idx in 0..256usize {
+        if !l4[l4_idx].flags().contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) { continue; }
+        if l4[l4_idx].flags().contains(PageTableFlags::HUGE_PAGE) { continue; }
+        let l3_frame = match l4[l4_idx].frame() { Ok(f) => f, _ => continue };
+        let l3 = unsafe { pt_mut(l3_frame, po) };
         for l3_idx in 0..512 {
-            if !l3[l3_idx].flags().contains(PageTableFlags::PRESENT) {
+            if !l3[l3_idx].flags().contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) { continue; }
+            if l3[l3_idx].flags().contains(PageTableFlags::HUGE_PAGE) {
+                let flags = l3[l3_idx].flags();
+                if flags.contains(PageTableFlags::WRITABLE) {
+                    let addr = l3[l3_idx].addr();
+                    if let Some(pi) = crate::memory::page_info::get_page_info(addr.as_u64()) {
+                        if !pi.is_used() { pi.init_used(crate::memory::page_info::RefKind::Cow); let _ = pi.add_ref(); } else { let _ = pi.add_ref(); }
+                    }
+                    l3[l3_idx].set_addr(addr, flags & !PageTableFlags::WRITABLE);
+                }
                 continue;
             }
-            // Skip non-user L3 entries
-            if !l3[l3_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
-                continue;
-            }
-            let l2_frame = match l3[l3_idx].frame() {
-                Ok(f) => f,
-                _ => continue,
-            };
-            let l2 = unsafe { frame_as_page_table_mut(l2_frame) };
+            let l2_frame = match l3[l3_idx].frame() { Ok(f) => f, _ => continue };
+            let l2 = unsafe { pt_mut(l2_frame, po) };
             for l2_idx in 0..512 {
-                if !l2[l2_idx].flags().contains(PageTableFlags::PRESENT) {
-                    continue;
-                }
-                // Skip non-user L2 entries
-                if !l2[l2_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
-                    continue;
-                }
+                if !l2[l2_idx].flags().contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) { continue; }
                 if l2[l2_idx].flags().contains(PageTableFlags::HUGE_PAGE) {
+                    let flags = l2[l2_idx].flags();
+                    if flags.contains(PageTableFlags::WRITABLE) {
+                        let addr = l2[l2_idx].addr();
+                        if let Some(pi) = crate::memory::page_info::get_page_info(addr.as_u64()) {
+                            if !pi.is_used() { pi.init_used(crate::memory::page_info::RefKind::Cow); let _ = pi.add_ref(); } else { let _ = pi.add_ref(); }
+                        }
+                        l2[l2_idx].set_addr(addr, flags & !PageTableFlags::WRITABLE);
+                    }
                     continue;
                 }
-                let l1_frame = match l2[l2_idx].frame() {
-                    Ok(f) => f,
-                    _ => continue,
-                };
-                let l1 = unsafe { frame_as_page_table_mut(l1_frame) };
+                let l1_frame = match l2[l2_idx].frame() { Ok(f) => f, _ => continue };
+                let l1 = unsafe { pt_mut(l1_frame, po) };
                 for l1_idx in 0..512 {
                     let entry = &mut l1[l1_idx];
-                    if !entry.flags().contains(PageTableFlags::PRESENT) {
-                        continue;
-                    }
-                    // Skip non-user leaf entries
-                    if !entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
-                        continue;
-                    }
+                    if !entry.flags().contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) { continue; }
                     let flags = entry.flags();
                     if flags.contains(PageTableFlags::WRITABLE) {
                         let addr = entry.addr();
-                        let new_flags = flags & !PageTableFlags::WRITABLE;
-                        entry.set_addr(addr, new_flags);
+                        if let Some(pi) = crate::memory::page_info::get_page_info(addr.as_u64()) {
+                            if !pi.is_used() { pi.init_used(crate::memory::page_info::RefKind::Cow); let _ = pi.add_ref(); } else { let _ = pi.add_ref(); }
+                        }
+                        entry.set_addr(addr, flags & !PageTableFlags::WRITABLE);
                     }
                 }
             }
@@ -374,8 +375,39 @@ pub fn make_user_leaf_readonly(root_frame: PhysFrame) {
 
 /// Recursively clone the user page table hierarchy (L4 entries 0–255).
 /// Kernel entries (256–511) are copied by pointer (shared).
-/// All leaf pages in the clone retain the same flags (already read-only
-/// because the parent's pages were made read-only first).
+/// Writable user leaf pages are marked COW (read-only) and PageInfo refcount
+/// bumped for the shared mapping; caller should run `make_user_leaf_readonly`
+/// on the source first or use `cow_fork_parent`.
+/// Deep-copy a page-table subtree, duplicating the table pages (PTEs still
+/// point at the same physical frames). Used for the low-half kernel tree so a
+/// process can map user pages there without corrupting the shared kernel map.
+fn deep_copy_table(
+    src_frame: PhysFrame,
+    level: u8,
+    fa: &mut BootInfoFrameAllocator,
+) -> Option<PhysFrame> {
+    let src = unsafe { frame_as_page_table(src_frame) };
+    let new_frame = fa.allocate_frame()?;
+    let new = unsafe { frame_as_page_table_mut(new_frame) };
+    for i in 0..512 {
+        if !src[i].flags().contains(PageTableFlags::PRESENT) {
+            continue;
+        }
+        if level == 1 || src[i].flags().contains(PageTableFlags::HUGE_PAGE) {
+            new[i] = src[i].clone();
+            continue;
+        }
+        if let Ok(child) = src[i].frame() {
+            if let Some(copied) = deep_copy_table(child, level - 1, fa) {
+                new[i].set_addr(copied.start_address(), src[i].flags());
+            } else {
+                new[i] = src[i].clone();
+            }
+        }
+    }
+    Some(new_frame)
+}
+
 pub fn clone_user_table_tree(
     src_frame: PhysFrame,
     level: u8,
@@ -397,6 +429,17 @@ pub fn clone_user_table_tree(
         // the child then triple-faults (handler unmapped) → silent reboot loop.
         // User-accessible L4 entries are the process's own space and are cloned
         // recursively below.
+        if is_l4 && src[i].addr().as_u64() < 0x0000_8000_0000_0000 {
+            // Low half: private copy of the kernel tree. The ELF loader may
+            // place user segments here (0x1000000); sharing the table pages
+            // would rewrite the kernel's own mappings.
+            if let Ok(child) = src[i].frame() {
+                if let Some(copied) = deep_copy_table(child, 3, fa) {
+                    new[i].set_addr(copied.start_address(), src[i].flags());
+                    continue;
+                }
+            }
+        }
         if is_l4 && !src[i].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
             new[i] = src[i].clone();
             continue;
@@ -408,6 +451,14 @@ pub fn clone_user_table_tree(
         // Handle huge pages at intermediate levels — copy as-is (leaf-like)
         if level > 1 && src[i].flags().contains(PageTableFlags::HUGE_PAGE) {
             let cow_flags = if src[i].flags().contains(PageTableFlags::WRITABLE) {
+                if let Some(pi) = crate::memory::page_info::get_page_info(src[i].addr().as_u64()) {
+                    if pi.is_used() {
+                        let _ = pi.add_ref();
+                    } else {
+                        pi.init_used(crate::memory::page_info::RefKind::Cow);
+                        let _ = pi.add_ref();
+                    }
+                }
                 src[i].flags() & !PageTableFlags::WRITABLE
             } else {
                 src[i].flags()
@@ -421,6 +472,14 @@ pub fn clone_user_table_tree(
             let flags = src[i].flags();
             // Mark writable pages as COW (read-only)
             let cow_flags = if flags.contains(PageTableFlags::WRITABLE) {
+                if let Some(pi) = crate::memory::page_info::get_page_info(src[i].addr().as_u64()) {
+                    if pi.is_used() {
+                        let _ = pi.add_ref();
+                    } else {
+                        pi.init_used(crate::memory::page_info::RefKind::Cow);
+                        let _ = pi.add_ref();
+                    }
+                }
                 flags & !PageTableFlags::WRITABLE
             } else {
                 flags
@@ -446,13 +505,15 @@ pub fn clone_user_table_tree(
 /// Create an `OffsetPageTable` for the currently active (CR3) page table.
 /// This must be used instead of `KERNEL_MAPPER` after per-process page tables
 /// are in use, since `KERNEL_MAPPER` is initialized once at boot.
-pub unsafe fn current_mapper() -> OffsetPageTable<'static> { unsafe {
-    let po = phys_offset();
-    let (l4_frame, _) = Cr3::read();
-    let l4_virt = po + l4_frame.start_address().as_u64();
-    let l4 = &mut *(l4_virt.as_mut_ptr());
-    OffsetPageTable::new(l4, po)
-}}
+pub unsafe fn current_mapper() -> OffsetPageTable<'static> {
+    unsafe {
+        let po = phys_offset();
+        let (l4_frame, _) = Cr3::read();
+        let l4_virt = po + l4_frame.start_address().as_u64();
+        let l4 = &mut *(l4_virt.as_mut_ptr());
+        OffsetPageTable::new(l4, po)
+    }
+}
 
 /// Perform the COW fork page table operations:
 /// 1. Make all writable user leaf pages read-only in the parent
@@ -470,23 +531,34 @@ pub fn cow_fork_parent() -> Option<PhysFrame> {
     let child_l4 = clone_user_table_tree(parent_l4_frame, 4, fa)?;
     drop(fa_guard);
 
-    smp_tlb_flush_all();
+    x86_64::instructions::tlb::flush_all();
+    if crate::arch::x86_64::per_cpu::cpu_count() > 1 {
+        crate::arch::x86_64::smp::tlb_shootdown_all(0);
+    }
 
     Some(child_l4)
 }
 
 pub fn smp_tlb_flush_all() {
     x86_64::instructions::tlb::flush_all();
-    crate::arch::x86_64::smp::tlb_shootdown_all(0);
+    if crate::arch::x86_64::per_cpu::cpu_count() > 1 {
+        crate::arch::x86_64::smp::tlb_shootdown_all(0);
+    }
 }
 
 pub fn smp_tlb_flush(vaddr: VirtAddr) {
     x86_64::instructions::tlb::flush(vaddr);
-    crate::arch::x86_64::smp::tlb_shootdown_all(vaddr.as_u64());
+    if crate::arch::x86_64::per_cpu::cpu_count() > 1 {
+        crate::arch::x86_64::smp::tlb_shootdown_all(vaddr.as_u64());
+    }
 }
 
 /// Handle a page fault by querying the AddressSpace grants.
-pub fn handle_page_fault(addr_space: &AddressSpace, fault_addr: VirtAddr, access_flags: PageTableFlags) -> bool {
+pub fn handle_page_fault(
+    addr_space: &AddressSpace,
+    fault_addr: VirtAddr,
+    access_flags: PageTableFlags,
+) -> bool {
     let grant = match addr_space.find_grant(fault_addr) {
         Some(g) => g,
         None => return false, // Invalid access
@@ -497,9 +569,11 @@ pub fn handle_page_fault(addr_space: &AddressSpace, fault_addr: VirtAddr, access
         return false; // Access violation
     }
 
-    // If it's a COW grant and write access is requested, handle COW fault
+    // If it's a COW grant and write access is requested, resolve COW fault.
     if grant.flags.copy_on_write && access_flags.contains(PageTableFlags::WRITABLE) {
-        return false; // COW not yet implemented
+        // AddressSpace uses its own root table, but grants currently drive demand paging
+        // through the active mapping path in this helper; resolve against CR3/current root.
+        return resolve_cow_fault(None, fault_addr);
     }
 
     // Otherwise, perform demand paging (map physical frame)
@@ -524,63 +598,215 @@ pub fn demand_page(addr_space: &AddressSpace, fault_addr: VirtAddr) -> bool {
     };
 
     let po = phys_offset();
-    let l4 = unsafe { frame_as_page_table_mut(PhysFrame::containing_address(PhysAddr::new(&addr_space.root_page_table as *const _ as u64))) };
+    let l4 = unsafe {
+        frame_as_page_table_mut(PhysFrame::containing_address(PhysAddr::new(
+            &addr_space.root_page_table as *const _ as u64,
+        )))
+    };
     let mut mapper = unsafe { OffsetPageTable::new(l4, po) };
     let page = Page::containing_address(fault_addr);
-    
+
     let page_flags = region_flags_to_page_flags(&grant.flags);
+    if page_flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+        if let Some(pi) = crate::memory::page_info::get_page_info(frame.start_address().as_u64()) {
+            pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+        }
+    }
 
     let mut fa_guard = FRAME_ALLOCATOR.lock();
     let fa = fa_guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
-    unsafe {
-        mapper
-            .map_to(page, frame, page_flags, fa)
-            .is_ok()
+    match unsafe { mapper.map_to(page, frame, page_flags, fa) } {
+        Ok(flusher) => {
+            flusher.flush();
+            true
+        }
+        Err(_) => {
+            if let Some(pi) =
+                crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+            {
+                pi.mark_free();
+            }
+            unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+            false
+        }
     }
 }
 
-/// Handle a copy-on-write page fault by allocating a new frame, copying the
-/// faulted page content, and mapping the new frame as writable.
-pub fn handle_cow_fault(pt_frame: PhysFrame, fault_addr: VirtAddr) -> bool {
+/// Resolve a copy-on-write fault: copy a present read-only user leaf page
+/// into a fresh frame and remap it writable, preserving original flags.
+/// Returns `true` only when the faulting page was a COW candidate.
+/// Map a COW-shared 4KiB leaf (RO, user) into `root_frame` pointing at `frame`.
+/// Used by COW smoke/tests; assumes VA unmapped. Caller manages PageInfo refcount.
+pub fn map_cow_shared_leaf(root_frame: PhysFrame, vaddr: VirtAddr, frame: PhysFrame) -> bool {
+    let mut fa_guard = FRAME_ALLOCATOR.lock();
+    let fa = match fa_guard.as_mut() { Some(f) => f, None => return false };
+    let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
+    let l4 = unsafe { frame_as_page_table_mut(root_frame) };
+    let po = phys_offset();
+    let idx4 = ((vaddr.as_u64() >> 39) & 0x1ff) as usize;
+    let idx3 = ((vaddr.as_u64() >> 30) & 0x1ff) as usize;
+    let idx2 = ((vaddr.as_u64() >> 21) & 0x1ff) as usize;
+    let idx1 = ((vaddr.as_u64() >> 12) & 0x1ff) as usize;
+    unsafe fn ensure(pt: &mut PageTable, idx: usize, fa: &mut BootInfoFrameAllocator, po: VirtAddr) -> Option<&'static mut PageTable> {
+        if !pt[idx].flags().contains(PageTableFlags::PRESENT) || pt[idx].flags().contains(PageTableFlags::HUGE_PAGE) {
+            let f = fa.allocate_frame()?;
+            let v = po + f.start_address().as_u64();
+            unsafe { core::ptr::write_bytes(v.as_mut_ptr::<u8>(), 0, 4096); }
+            pt[idx].set_addr(f.start_address(), PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE);
+        }
+        let f = pt[idx].frame().ok()?;
+        unsafe { Some(&mut *((po + f.start_address().as_u64()).as_mut_ptr())) }
+    }
+    let l3 = match unsafe { ensure(l4, idx4, fa, po) } { Some(t) => t, None => return false };
+    let l2 = match unsafe { ensure(l3, idx3, fa, po) } { Some(t) => t, None => return false };
+    let l1 = match unsafe { ensure(l2, idx2, fa, po) } { Some(t) => t, None => return false };
+    l1[idx1].set_addr(frame.start_address(), flags);
+    true
+}
+
+pub fn resolve_cow_fault(root_frame: Option<PhysFrame>, fault_addr: VirtAddr) -> bool {
+    let vaddr = fault_addr.align_down(4096u64);
+    let root = root_frame.unwrap_or_else(|| Cr3::read().0);
+    let entry = match get_leaf_entry_mut_in(root, vaddr) {
+        Some(e) => e,
+        None => return false,
+    };
+    let flags = entry.flags();
+    if !flags.contains(PageTableFlags::PRESENT)
+        || flags.contains(PageTableFlags::WRITABLE)
+        || !flags.contains(PageTableFlags::USER_ACCESSIBLE)
+    {
+        return false;
+    }
+
+    let old_frame = match entry.frame() {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+
+    // Sole owner (untracked frame or refcount <= 1): upgrade in place.
+    let shared = match crate::memory::page_info::get_page_info(old_frame.start_address().as_u64()) {
+        Some(pi) if pi.is_used() => pi.ref_count() > 1,
+        _ => false,
+    };
+    if !shared {
+        entry.set_addr(old_frame.start_address(), flags | PageTableFlags::WRITABLE);
+        if let Some(pi) =
+            crate::memory::page_info::get_page_info(old_frame.start_address().as_u64())
+        {
+            if pi.is_used() {
+                pi.upgrade_to_shared(); // no longer COW-shared with this mapping
+            }
+        }
+        smp_tlb_flush(vaddr);
+        return true;
+    }
+
     let new_frame = {
         let mut fa_guard = FRAME_ALLOCATOR.lock();
-        let fa = fa_guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
+        let fa = match fa_guard.as_mut() {
+            Some(fa) => fa,
+            None => return false,
+        };
         fa.allocate_frame()
     };
     let new_frame = match new_frame {
         Some(f) => f,
         None => return false,
     };
+    if let Some(pi) = crate::memory::page_info::get_page_info(new_frame.start_address().as_u64()) {
+        pi.init_used(crate::memory::page_info::RefKind::Shared);
+    }
 
     let po = phys_offset();
-
-    // Copy content from the faulting (read-only COW) page to the new frame
-    let src = po + fault_addr.as_u64();
-    let dst = po + new_frame.start_address().as_u64();
+    let src = (po + old_frame.start_address().as_u64()).as_ptr::<u8>();
+    let dst = (po + new_frame.start_address().as_u64()).as_mut_ptr::<u8>();
     unsafe {
-        core::ptr::copy_nonoverlapping(src.as_u64() as *const u8, dst.as_u64() as *mut u8, 0x1000);
+        core::ptr::copy_nonoverlapping(src, dst, 4096);
     }
 
-    // Map the new frame as writable in the process's page table
-    let l4 = unsafe { frame_as_page_table_mut(pt_frame) };
-    let mut mapper = unsafe { OffsetPageTable::new(l4, po) };
-    let page = Page::containing_address(fault_addr);
-
-    let mut fa_guard = FRAME_ALLOCATOR.lock();
-    let fa = fa_guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
-
-    unsafe {
-        mapper
-            .map_to(
-                page,
-                new_frame,
-                PageTableFlags::PRESENT
-                    | PageTableFlags::WRITABLE
-                    | PageTableFlags::USER_ACCESSIBLE,
-                fa,
-            )
-            .is_ok()
+    entry.set_addr(new_frame.start_address(), flags | PageTableFlags::WRITABLE);
+    if let Some(pi) = crate::memory::page_info::get_page_info(old_frame.start_address().as_u64()) {
+        if pi.remove_ref() == Some(0) {
+            pi.mark_free();
+            // Safe: no PTE references this frame after remap + TLB shootdown path.
+            unsafe { crate::memory::frame_allocator::deallocate_frame(old_frame) };
+        }
     }
+    smp_tlb_flush(vaddr);
+    true
+}
+
+/// Compatibility wrapper for older call sites; prefer `resolve_cow_fault`.
+pub fn handle_cow_fault(pt_frame: PhysFrame, fault_addr: VirtAddr) -> bool {
+    resolve_cow_fault(Some(pt_frame), fault_addr)
+}
+
+/// Release a user leaf frame with COW/PageInfo awareness.
+fn release_user_leaf_frame(frame: PhysFrame) {
+    if frame.start_address().as_u64() == 0 {
+        return;
+    }
+    if let Some(pi) = crate::memory::page_info::get_page_info(frame.start_address().as_u64()) {
+        if pi.is_used() {
+            if pi.remove_ref() == Some(0) {
+                pi.mark_free();
+                unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+            }
+            return;
+        }
+        pi.mark_free();
+    }
+    // Untracked frame (demand/ELF mapping without PageInfo): treat as sole-owned.
+    unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+}
+
+/// Recursively release user-owned page-table subtrees.
+/// Skips kernel-shared mappings (non-user L4 entries were shared by reference
+/// in `clone_user_table_tree` and must not be freed here).
+fn release_user_page_table(frame: PhysFrame, level: u8, is_root: bool) {
+    let table = unsafe { frame_as_page_table(frame) };
+    for i in 0..512 {
+        let entry = &table[i];
+        if !entry.flags().contains(PageTableFlags::PRESENT) {
+            continue;
+        }
+        // L4: kernel-only entries are shared with kernel CR3; never descend/free.
+        if is_root && !entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+            continue;
+        }
+
+        if level == 1 {
+            if entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+                if let Ok(f) = entry.frame() {
+                    release_user_leaf_frame(f);
+                }
+            }
+            continue;
+        }
+
+        if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            if entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+                if let Ok(f) = entry.frame() {
+                    // ponytail: huge pages (2MiB/1GiB) need multi-frame dealloc; leak safer than corruption.
+                    release_user_leaf_frame(f);
+                }
+            }
+            continue;
+        }
+
+        if let Ok(child) = entry.frame() {
+            release_user_page_table(child, level - 1, false);
+            unsafe { crate::memory::frame_allocator::deallocate_frame(child) };
+        }
+    }
+}
+
+/// Release a process-owned address space created by `create_process_page_table`.
+/// Must NOT be called for `KERNEL_CR3`/shared kernel page tables.
+pub fn release_user_address_space(root_frame: PhysFrame) {
+    release_user_page_table(root_frame, 4, true);
+    unsafe { crate::memory::frame_allocator::deallocate_frame(root_frame) };
 }
 
 fn fill_frame(frame: PhysFrame, init_data: Option<&[u8]>) {
@@ -611,7 +837,10 @@ fn map_allocated_frame(
         unsafe { map_or_replace(&mut mapper, page, frame, page_flags, fa) }
     } else {
         let mut guard = KERNEL_MAPPER.lock();
-        let mapper = &mut guard.as_mut().expect("KERNEL_MAPPER not initialized").mapper;
+        let mapper = &mut guard
+            .as_mut()
+            .expect("KERNEL_MAPPER not initialized")
+            .mapper;
         unsafe { map_or_replace(mapper, page, frame, page_flags, fa) }
     }
 }
@@ -622,22 +851,47 @@ unsafe fn map_or_replace(
     frame: PhysFrame,
     page_flags: PageTableFlags,
     fa: &mut BootInfoFrameAllocator,
-) -> Result<(), &'static str> { unsafe {
-    match mapper.map_to(page, frame, page_flags, fa) {
-        Ok(flusher) => {
-            flusher.flush();
-            Ok(())
-        }
-        Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
-            crate::println!("[MAP_ELF] page already mapped at {:#x}", page.start_address().as_u64());
-            Err("Page already mapped")
-        }
-        Err(e) => {
-            crate::println!("[MAP_ELF] map_to failed at {:#x}: {:?}", page.start_address().as_u64(), e);
-            Err("map failed")
+) -> Result<(), &'static str> {
+    unsafe {
+        match mapper.map_to(page, frame, page_flags, fa) {
+            Ok(flusher) => {
+                flusher.flush();
+                Ok(())
+            }
+            Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
+                // Re-exec or a shared kernel identity page: take the address
+                // over instead of failing the load.
+                if let Ok((_old, old_flush)) = mapper.unmap(page) {
+                    old_flush.flush();
+                    if let Ok(flusher) = mapper.map_to(page, frame, page_flags, fa) {
+                        flusher.flush();
+                        return Ok(());
+                    }
+                }
+                // Could not take it over: return the fresh frame.
+                if let Some(pi) =
+                    crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+                {
+                    pi.mark_free();
+                }
+                unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+                crate::println!(
+                    "[MAP] page already mapped at {:#x}",
+                    page.start_address().as_u64()
+                );
+                Err("Page already mapped")
+            }
+            Err(e) => {
+                crate::println!(
+                    "[MAP_ELF] map_to failed at {:#x}: {:?}",
+                    page.start_address().as_u64(),
+                    e
+                );
+                Err("map failed")
+            }
         }
     }
-}}
+}
 
 pub fn map_elf_region(
     root_frame: Option<PhysFrame>,
@@ -658,7 +912,9 @@ pub fn map_elf_region(
             .load(core::sync::atomic::Ordering::Acquire);
         let pid = if raw != 0 {
             unsafe { (*(raw as *const crate::process::Process)).pid.0 }
-        } else { 0u64 };
+        } else {
+            0u64
+        };
         crate::println!(
             "[ELF_MAP] PID={} root_frame={:?} vaddr={:#x}..{:#x} size={:#x}",
             pid,
@@ -681,7 +937,8 @@ pub fn map_elf_region(
             if binary_offset < binary.len() {
                 let copy_len = (file_size - page_file_offset)
                     .min(4096)
-                    .min((binary.len() - binary_offset) as u64) as usize;
+                    .min((binary.len() - binary_offset) as u64)
+                    as usize;
                 Some(&binary[binary_offset..binary_offset + copy_len])
             } else {
                 None
@@ -689,13 +946,34 @@ pub fn map_elf_region(
         } else {
             None
         };
+        if page_flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+            if let Some(pi) =
+                crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+            {
+                pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+            }
+        }
         fill_frame(frame, init_data);
-        map_allocated_frame(
+        if let Err(e) = map_allocated_frame(
             root_frame,
             Page::containing_address(page_addr),
             frame,
             page_flags,
-        )?;
+        ) {
+            // map_or_replace frees on PageAlreadyMapped (marks PageInfo free).
+            if let Some(pi) =
+                crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+            {
+                if pi.is_used() {
+                    pi.mark_free();
+                    unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+                }
+                // else: already freed by map_or_replace
+            } else {
+                unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -714,15 +992,35 @@ pub fn demand_page_for_root(
         Some(f) => f,
         None => return false,
     };
+    if page_flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+        if let Some(pi) = crate::memory::page_info::get_page_info(frame.start_address().as_u64()) {
+            pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+        }
+    }
 
     fill_frame(frame, init_data);
-    map_allocated_frame(
+    match map_allocated_frame(
         root_frame,
         Page::containing_address(fault_addr),
         frame,
         page_flags,
-    )
-    .is_ok()
+    ) {
+        Ok(()) => true,
+        Err(_) => {
+            // map_or_replace frees on PageAlreadyMapped (marks PageInfo free).
+            if let Some(pi) =
+                crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+            {
+                if pi.is_used() {
+                    pi.mark_free();
+                    unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+                }
+            } else {
+                unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+            }
+            false
+        }
+    }
 }
 
 /// Demand page using a process page table.
@@ -736,13 +1034,19 @@ pub fn demand_page_for_frame(
 }
 /// Map all Grant regions of a process into the shared kernel page table.
 /// Since create_process_page_table() returns None, we use KERNEL_MAPPER.
-pub fn map_process_regions(addr_space: &AddressSpace, binary_data: &[u8]) -> Result<(), &'static str> {
+pub fn map_process_regions(
+    addr_space: &AddressSpace,
+    binary_data: &[u8],
+) -> Result<(), &'static str> {
     let po = phys_offset();
-    
+
     // Get mutable access to the mapper through MutexGuard
     let mut guard = KERNEL_MAPPER.lock();
-    let mapper = &mut guard.as_mut().expect("KERNEL_MAPPER not initialized").mapper;
-    
+    let mapper = &mut guard
+        .as_mut()
+        .expect("KERNEL_MAPPER not initialized")
+        .mapper;
+
     let mut fa_guard = FRAME_ALLOCATOR.lock();
     let fa = fa_guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
     for grant in &addr_space.grants {
@@ -753,6 +1057,13 @@ pub fn map_process_regions(addr_space: &AddressSpace, binary_data: &[u8]) -> Res
         for addr in (start_addr..end_addr).step_by(4096) {
             let page = x86_64::structures::paging::Page::containing_address(VirtAddr::new(addr));
             let frame = fa.allocate_frame().ok_or("OOM mapping process region")?;
+            if page_flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                if let Some(pi) =
+                    crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+                {
+                    pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+                }
+            }
 
             unsafe {
                 mapper
@@ -770,7 +1081,11 @@ pub fn map_process_regions(addr_space: &AddressSpace, binary_data: &[u8]) -> Res
             if copy_size > 0 {
                 let dst = (po + frame.start_address().as_u64()).as_mut_ptr::<u8>();
                 unsafe {
-                    core::ptr::copy_nonoverlapping(binary_data.as_ptr().add(binary_offset), dst, copy_size);
+                    core::ptr::copy_nonoverlapping(
+                        binary_data.as_ptr().add(binary_offset),
+                        dst,
+                        copy_size,
+                    );
                 }
             }
         }
@@ -823,6 +1138,11 @@ pub fn handle_brk(
                 continue;
             }
             let frame = fa.allocate_frame().ok_or("OOM in brk")?;
+            if let Some(pi) =
+                crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+            {
+                pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+            }
             let flags = PageTableFlags::PRESENT
                 | PageTableFlags::WRITABLE
                 | PageTableFlags::USER_ACCESSIBLE
@@ -842,6 +1162,11 @@ pub fn handle_brk(
                 continue;
             }
             let frame = fa.allocate_frame().ok_or("OOM in brk")?;
+            if let Some(pi) =
+                crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+            {
+                pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+            }
             let flags = PageTableFlags::PRESENT
                 | PageTableFlags::WRITABLE
                 | PageTableFlags::USER_ACCESSIBLE
@@ -868,6 +1193,14 @@ pub fn handle_brk(
 pub fn create_process_page_table() -> Option<PhysFrame> {
     let mut fa_guard = FRAME_ALLOCATOR.lock();
     let fa = fa_guard.as_mut()?;
-    let (kernel_l4, _) = Cr3::read();
+    // Clone the *boot kernel* table, never the caller's CR3: execve/spawn from
+    // a running process would otherwise inherit that process's user mappings.
+    let kernel_cr3 = crate::process::scheduler::KERNEL_CR3
+        .load(core::sync::atomic::Ordering::SeqCst);
+    let kernel_l4 = if kernel_cr3 != 0 {
+        PhysFrame::containing_address(x86_64::PhysAddr::new(kernel_cr3))
+    } else {
+        Cr3::read().0
+    };
     clone_user_table_tree(kernel_l4, 4, fa)
 }

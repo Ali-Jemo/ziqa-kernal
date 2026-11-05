@@ -21,6 +21,7 @@ games = []
 wasm = []
 zig-hotpaths = []
 userspace-drivers-test = []
+ul-test = []
 perf-benchmarks = []
 orbital = ["shell", "vfs", "fat32"]
 embed-orbital = ["orbital"]
@@ -60,6 +61,11 @@ pc-keyboard = { version = "0.7.0" }
 pic8259 = { version = "0.10.1" }
 uart_16550 = { version = "0.3.0" }
 x86_64 = { version = "0.14.12", features = ["nightly", "instructions"] }
+
+[patch.crates-io]
+# bootloader 0.9.34's bundled x86_64-bootloader.json uses the removed
+# "x86-softfloat" rustc-abi spelling; new rustc accepts "softfloat".
+bootloader = { path = "third_party/bootloader-0.9.34-fixed" }
 
 [profile.dev]
 opt-level = 0

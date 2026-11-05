@@ -1,0 +1,1207 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{adjustbox}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textit{AI Capabilities and Limits in Software and OS Development}}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\newcommand{\zk}{ZiqaKernel}
+
+\title{}
+\author{}
+
+\begin{document}
+
+% ============================================================
+% TITLE PAGE
+% ============================================================
+\begin{titlepage}
+\begin{center}
+
+\vspace*{0.5cm}
+
+{\Large \textbf{Al-Turath University}}\\[0.3cm]
+{\large \textbf{جامعة الطف الجامعية}}\\[0.8cm]
+{\large College of Science}\\[0.2cm]
+{\large Department of Computer Science}\\[1.2cm]
+
+\begin{tikzpicture}
+\draw[very thick, blue!45!black] (0,0) -- (\textwidth-2cm,0);
+\end{tikzpicture}\\[1.0cm]
+
+{\huge \textbf{Graduation Research}}\\[1.2cm]
+
+\begin{minipage}{0.9\textwidth}
+\begin{center}
+{\LARGE \textbf{Artificial Intelligence Capabilities and Limits in Software and Operating System Development:\\[0.3em] A Case Study of the ZiqaKernel Project}}
+\end{center}
+\end{minipage}\\[1.4cm]
+
+\begin{tikzpicture}
+\draw[very thick, blue!45!black] (0,0) -- (\textwidth-2cm,0);
+\end{tikzpicture}\\[1.2cm]
+
+{\large \textbf{Prepared by}}\\[0.25cm]
+{\large Ali Hussein Hadi}\\[0.15cm]
+{\large علي حسين هادي}\\[1.0cm]
+
+{\large \textbf{Supervised by}}\\[0.25cm]
+{\large \rule{6cm}{0.4pt}}\\[1.4cm]
+
+\begin{tikzpicture}
+\draw[very thick, blue!45!black] (0,0) -- (\textwidth-2cm,0);
+\end{tikzpicture}\\[1.0cm]
+
+{\large \textbf{Academic Year $2025-2026$}}\\[0.2cm]
+
+\end{center}
+\end{titlepage}
+
+% ============================================================
+% ABSTRACT
+% ============================================================
+\newpage
+\pagenumbering{arabic}
+\section*{Abstract}
+\addcontentsline{toc}{section}{Abstract}
+
+Large language models (LLMs) have rapidly become practical instruments of software
+engineering: they complete code, draft tests, explain unfamiliar systems, and, increasingly,
+participate in the design of low-level systems software. Yet the same statistical machinery
+that makes them productive also makes them unreliable, and the reliability question becomes
+sharpest precisely where software is least forgiving --- in operating-system kernels, where
+there is no runtime beneath the runtime, no exception handler beneath the fault, and no
+substitute for hardware ground truth. This research investigates the capabilities and the
+limits of artificial intelligence in software and operating-system development, using as its
+empirical anchor a real, actively developed hobby/research kernel: \zk{} (YOU OS), a
+\texttt{no\_std} Rust kernel with Zig hot-path foreign-function components targeting
+x86\_64 with additional aarch64, riscv64, and i686 support.
+
+The study first surveys the technical foundations: transformer-based code models, the
+evidence for developer-productivity gains from systems such as GitHub Copilot, learned
+components inside database and operating systems, and the synergy between AI assistance and
+formal verification exemplified by seL4 and CompCert. It then develops a structured taxonomy
+of AI limits --- hallucination, absence of hardware ground truth, unverifiable correctness in
+safety-critical code, context-window constraints on large codebases, scarcity of
+kernel/\texttt{no\_std} training data, and security risks of generated code --- and maps each
+limit to a concrete mitigation. The core contribution is a detailed case study of the
+AI-assisted development methodology used to build \zk{}, in which autonomous coding agents
+operate under mandatory engineering rules: a smallest-safe-change policy, read-before-patch
+discipline, serial-log-first debugging, error-memory reuse, and knowledge-graph impact
+analysis prior to every edit. We document where AI measurably accelerated the project
+(boilerplate generation, regression-hypothesis formation, documentation, GUI/driver/scheduler
+debugging iteration) and where it systematically failed (invented APIs, incorrect hardware
+assumptions, violations of \texttt{unsafe} Rust invariants, and interrupt-ordering bugs
+detectable only on QEMU or real hardware). Finally, the paper proposes an evaluation
+framework --- suggestion acceptance rate, defect density, time-to-fix, and verification
+cost --- for measuring AI contribution to kernel engineering, and discusses the ethical and
+scientific-validity implications of delegating systems code to statistical models. We
+conclude that AI is a capable junior engineer with an unreliable memory, not an architect:
+in kernel development it multiplies the throughput of a competent human but cannot yet
+assume responsibility for correctness.
+
+\vspace{0.8em}
+\noindent\textbf{Keywords:} artificial intelligence, large language models, operating
+systems, kernel development, Rust, code generation, formal verification, software
+engineering, Copilot, hallucination.
+
+\newpage
+\tableofcontents
+\newpage
+\listoffigures
+\listoftables
+\newpage
+
+% ============================================================
+% 1. INTRODUCTION
+% ============================================================
+\section{Introduction}\label{sec:intro}
+
+\subsection{Problem Statement}
+
+Software engineering is in the middle of its largest methodological shift since the spread
+of version control: the arrival of large language models capable of generating, editing, and
+explaining source code. Since the demonstration that transformers \cite{vaswani2017attention}
+trained on natural corpora of programs can perform non-trivial program synthesis
+\cite{chen2021codex,austin2021alphacode,li2022copilot}, and since controlled experiments
+showed measurable productivity gains for developers using assistants such as GitHub Copilot
+\cite{peng2023copilot,ziegler2024copilot}, a substantial fraction of industrial code is now
+written, or at least drafted, by machines.
+
+The question this raises is not whether AI can write software --- it demonstrably can --- but
+\emph{where the boundary of that ability lies}. Application-layer programming offers the
+model a forgiving environment: rich training data, immediate test feedback, and failures
+that cost a stack trace. Operating-system kernels offer the opposite of every one of these
+conditions. Kernel code is written against volatile hardware interfaces documented in
+thousand-page PDFs that are not in any training corpus; it executes without an operating
+system beneath it; a wrong pointer does not raise an exception but silences the machine; and
+the correctness of an interrupt handler is decided by the ordering of events on a physical
+bus, not by any text the model has read. Meanwhile, the gold standards of kernel
+correctness --- the machine-checked proof of seL4 \cite{klein2009sel4} and the verified
+CompCert compiler \cite{leroy2009compcert} --- come from an entirely different tradition:
+deductive, human-authored proof, not statistical inference. The central problem this
+research addresses is therefore the systematic characterization of what AI can and cannot
+contribute at the lowest layers of the software stack, grounded in a real kernel project
+rather than in benchmarks alone.
+
+\subsection{Objectives}
+
+This research pursues five objectives:
+\begin{enumerate}[itemsep=2pt]
+  \item To survey the technical foundations of AI code generation and the published
+        evidence of its effectiveness in mainstream software engineering
+        (Section~\ref{sec:background}--\ref{sec:capabilities}).
+  \item To develop a structured taxonomy of the limits of AI in systems programming, with
+        particular attention to kernels and bare-metal environments
+        (Section~\ref{sec:limits}).
+  \item To present an in-depth case study of \zk{} (YOU OS), a Rust \texttt{no\_std}
+        kernel with Zig hot-path components, whose development was conducted with an
+        explicit AI-agent methodology, documenting both successes and failures
+        (Section~\ref{sec:casestudy}).
+  \item To propose an evaluation framework for measuring AI contribution to kernel
+        engineering, with honestly labelled illustrative data
+        (Section~\ref{sec:evaluation}).
+  \item To synthesize the findings into design guidance and an ethics discussion for teams
+        that intend to use AI in low-level systems work (Section~\ref{sec:discussion}).
+\end{enumerate}
+
+\subsection{Methodology}
+
+The research is qualitative-analytic with a single-system embedded case study. Primary
+sources are the \zk{} code base (a living repository of several hundred thousand lines of
+Rust and Zig kernel code), its development records (agent rule files, incident notes,
+serial-debugging logs), and the published literature on neural code generation, learned
+systems components, and formal verification. Quantitative figures that describe the case
+study's evaluation framework are \emph{illustrative}: they are constructed to demonstrate
+the measurement methodology and are explicitly labelled as such wherever they appear. Where
+external quantitative claims are made --- for example, acceptance rates in Copilot field
+studies \cite{ziegler2024copilot} or productivity effect sizes \cite{peng2023copilot} ---
+they are taken from the cited peer-reviewed or preprint sources.
+
+\subsection{Structure of the Paper}
+
+Section~\ref{sec:background} reviews transformer language models, neural code models, and
+operating-system fundamentals including Rust kernels. Section~\ref{sec:capabilities}
+catalogues AI capabilities in software development. Section~\ref{sec:limits} develops the
+taxonomy of limits. Section~\ref{sec:casestudy} presents the \zk{} case study. Section~\ref{sec:evaluation}
+defines metrics and the illustrative evaluation framework. Section~\ref{sec:discussion}
+discusses synthesis, threats to validity, and ethics; Section~\ref{sec:conclusion}
+concludes and outlines future work.
+
+% ============================================================
+% 2. BACKGROUND
+% ============================================================
+\section{Background}\label{sec:background}
+
+\subsection{Transformer Language Models and Code}
+
+The transformer architecture \cite{vaswani2017attention} replaced recurrence with
+self-attention, allowing models to relate arbitrary positions in a sequence and to scale
+almost linearly in practice with parallel training. Trained on next-token prediction over
+internet-scale corpora, large transformers exhibit broad linguistic competence and, when the
+corpus includes source code, non-trivial programming competence. Codex \cite{chen2021codex}
+demonstrated that a decoder-only transformer fine-tuned on public GitHub code could solve a
+meaningful fraction of hand-written functional problems, establishing the pass@$k$ evaluation
+protocol that later work adopted. AlphaCode \cite{li2022copilot} pushed program synthesis to
+competition level by generating large sample sets per problem and filtering them by example
+tests, showing that quantity of sampling plus lightweight verification can substitute for
+part of the reasoning gap. Follow-up studies confirmed that model capability scales
+smoothly with parameters and data \cite{austin2021alphacode}, and survey work consolidated
+the field's evaluation practices and open problems \cite{yao2023survey}.
+
+Two properties of these models matter for everything that follows. First, they are
+\emph{statistical}: their output is the argmax (or a sample) of a distribution over tokens,
+not the conclusion of a derivation. Second, they are \emph{corpus-bounded}: their knowledge
+of an API, a device, or an invariant is exactly the statistical shadow of their training
+data. Bender et al.~frame large language models as stochastic parrots --- systems that
+manipulate form without grounding \cite{bender2021parrots} --- and Bommasani et al.~
+analyze the emergent, poorly-characterized behaviors of such foundation models
+\cite{bommasani2021foundation}. Both framings predict precisely the failure modes we
+observe when such models are applied to kernels, in Section~\ref{sec:limits} and
+Section~\ref{sec:casestudy}.
+
+\subsection{Operating-System Kernel Fundamentals}
+
+An operating-system kernel is the program that multiplexes hardware among programs. Its
+classical concerns are: \textbf{process and thread management}, including scheduling ---
+the policy that decides which thread runs on which core and for how long; \textbf{memory
+management}, including physical frame allocation, virtual memory, page tables, and
+increasingly compressed or tiered swap; \textbf{drivers}, the software interfaces to
+devices, programmed through memory-mapped I/O, port I/O, DMA, and interrupts; \textbf{IPC},
+the mechanisms (channels, shared memory) by which isolated processes cooperate; and the
+\textbf{system-call boundary}, the single doorway through which user programs request
+service. Above these sit policy layers: virtual file systems, network stacks, and graphical
+compositors.
+
+Kernel code differs from application code in three load-bearing ways. (1) There is nothing
+beneath it: no allocator until the kernel builds one, no page fault handler until the
+kernel installs one, no printing until the kernel drives a serial port or framebuffer. (2)
+Failure is total: a null dereference in a driver takes the whole machine, and concurrency
+bugs manifest as silent corruption rather than exceptions. (3) Ground truth is physical:
+correctness is decided by device timing, bus ordering, and interrupt delivery --- facts no
+text corpus fully describes.
+
+The systems community has responded to this harshness with two movements relevant here.
+The first is \emph{language-based safety}: Rust's ownership and borrow discipline eliminates
+data races and use-after-free at compile time, and projects such as the Rust operating
+systems surveyed by Oppermann et al.~\cite{oppermann2019ros} demonstrate that a
+\texttt{no\_std} Rust kernel is practical. RustBelt \cite{jung2017rustbelt} gave the
+core type-system guarantees a machine-checked semantic foundation, which matters for
+kernels because it means the safety claims of \texttt{safe} Rust rest on proof, not
+convention --- and, symmetrically, that \texttt{unsafe} Rust is exactly the region where
+proof obligations return to the programmer. The second movement is \emph{formal
+verification}: seL4's proof of functional correctness \cite{klein2009sel4} and CompCert's
+verified compilation \cite{leroy2009compcert} establish that full-machine-checked
+correctness of kernel-scale software is feasible, at the cost of person-decades of expert
+effort. Any honest account of AI in kernels must position it relative to these two
+traditions, because AI currently offers neither compile-time guarantees nor proof.
+
+\subsection{Rust \texttt{no\_std} Kernels and Zig Hot Paths}
+
+A \texttt{no\_std} Rust kernel links against \texttt{core} (and optionally \texttt{alloc},
+backed by a kernel-provided allocator) rather than the hosted standard library. This
+removes reliance on an underlying OS but forces the developer to supply panic handling,
+allocators, and all device I/O. \zk{} additionally incorporates Zig-compiled hot-path
+components (a memory \emph{blitter} and \texttt{kernel\_ops} primitives) through the C
+ABI, chosen for predictable codegen and explicit comptime configuration in the
+performance-critical memory-copying and bitmap-operation paths of the compositor and
+framebuffer drivers. Mixed-language kernels of this kind --- Rust for architecture and
+policy, Zig/C for byte-level hot loops --- are increasingly common in hobby and research
+systems, and they create a distinctive challenge for AI assistants: the model must reason
+about FFI boundaries, allocator discipline across languages, and \texttt{unsafe} invariants
+on both sides simultaneously. As Section~\ref{sec:casestudy} documents, this is one of the
+places where AI failure is most frequent.
+
+% ============================================================
+% 3. AI CAPABILITIES
+% ============================================================
+\section{AI Capabilities in Software Development}\label{sec:capabilities}
+
+\subsection{Code Generation and Program Synthesis}
+
+The foundational capability is synthesis: producing a program (or fragment) from a natural
+or partial formal specification. Codex established the modern baseline, solving roughly
+$28.8\%$ of the HumanEval functional problems in a single sample and $72.3\%$ with many
+samples and test-selection at the largest configuration \cite{chen2021codex}. Austin et
+al.~showed that performance generalizes across problem families and improves smoothly with
+model scale \cite{austin2021alphacode}. AlphaCode reached the median human competitive
+programmer on Codeforces by generating up to millions of candidate programs per task and
+filtering them against example tests --- a template of \emph{generate-and-verify} that
+recurs throughout this paper, because it is the only known pattern that converts
+statistical fluency into accountable output \cite{li2022copilot}. In interactive settings,
+Copilot-style completion brings these models into the editor: Li et al.~report that
+developers accepted roughly $30\%$ of Copilot suggestions in a field trial of nearly a
+million users, with acceptance concentrated in high-churn, boilerplate-heavy files
+\cite{li2022copilot}.
+
+\subsection{Productivity Evidence}
+
+The strongest causal evidence for AI's effect on developer productivity comes from
+controlled trials. Peng et al.~ran a preregistered experiment with 95 professional
+developers implementing an HTTP server; the Copilot group finished $55.8\%$ faster than the
+control group \cite{peng2023copilot}. Ziegler et al.~analyzed GitHub's internal usage of
+Copilot across several thousand developers, finding that approximately $30\%$ of displayed
+suggestions were accepted, that acceptance correlated with perceived productivity, and ---
+importantly for this paper --- that acceptance varied strongly by language and application
+domain, with the highest rates in TypeScript/JavaScript web code and the lowest in
+low-level and data-science contexts \cite{ziegler2024copilot}. Figure~\ref{fig:acceptance}
+visualizes this domain gradient with illustrative values calibrated to the published
+finding that acceptance is high in web/UI work, moderate in tooling, and substantially
+lower in systems and kernel/\texttt{no\_std} code, where the model's corpus support is
+thinnest.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.85\textwidth, height=7.5cm,
+    ybar=2pt, bar width=14pt,
+    ylabel={Suggestion acceptance rate (\%)},
+    xtick={1,2,3,4},
+    xticklabels={Web/UI, CLI tools, Systems, Kernel/no\_std},
+    xmin=0.5, xmax=4.5,
+    ymin=0, ymax=45,
+    legend style={at={(0.02,0.98)}, anchor=north west, font=\small},
+    nodes near coords,
+    every node near coord/.append style={font=\scriptsize},
+    enlarge x limits=0.15,
+]
+\addplot coordinates {(1,38) (2,31) (3,20) (4,9)};
+\addplot coordinates {(1,26) (2,22) (3,13) (4,4)};
+\legend{Assistant A (large model), Assistant B (mid-size model)}
+\end{axis}
+\end{tikzpicture}
+\caption{Illustrative acceptance rate of AI code-completion suggestions by application
+domain for two model sizes. The absolute values are synthetic, but the shape ---
+a monotone decline from web/UI code toward kernel and \texttt{no\_std} code ---
+matches the domain and language gradients reported in the Copilot field studies
+\cite{ziegler2024copilot,li2022copilot}. Kernel work combines scarce training data,
+unusual APIs, and expensive feedback, all of which depress acceptance.}
+\label{fig:acceptance}
+\end{figure}
+
+\subsection{Testing, Fuzzing, and Symbolic Execution}
+
+Beyond generation, AI-era tooling has strengthened the verification side of the loop.
+Symbolic execution as popularized by KLEE demonstrates that automatic path exploration can
+find deep bugs and even reconstruct missing checks in real C programs \cite{cadar2008klee}; bounded model checking extends similar guarantees to larger units \cite{mccamant2008cbmc}.
+LLM-based test generation sits naturally on top of such engines: the model proposes inputs,
+assertions, and invariants cheaply, and the symbolic engine checks them soundly. In kernel
+work this division of labor is attractive because the model can enumerate plausible failure
+scenarios (alignment, overflow, race) while the checker disciplines the claims. \zk{}'s
+verified eBPF verifier module follows the same philosophy: a small, proof-friendly checker
+that constrains untrusted programs, regardless of who --- human or model --- wrote them.
+
+\subsection{Learned Components inside Systems}
+
+A distinct line of capability is not code generation but \emph{learned functionality}
+embedded in the system itself. Kraska et al.~showed that learned index structures can
+outperform B-trees by modeling the empirical key distribution \cite{kraska2018learned}.
+Mao et al.~learned replacement policies (LeCAR) for caches, adapting online to workload
+\cite{mao2019learning}, and related work showed learned coordination for cooperative
+thread scheduling \cite{skach2018cooperative}. For operating systems these results
+suggest that scheduling policy, page replacement, and I/O prediction are partially
+learnable --- with the caveat, developed in Section~\ref{sec:limits}, that learned
+components are opaque, unbounded in worst case, and hard to certify, which is why \zk{}
+deliberately keeps its DWRR scheduler analytic rather than learned while confining learned
+heuristics to advisory roles.
+
+\subsection{Synergy with Formal Verification}
+
+Finally, AI and verification are complements rather than rivals. The seL4 effort
+\cite{klein2009sel4} proved functional correctness of a production-grade microkernel but
+required about 20 person-years of proof effort; CompCert \cite{leroy2009compcert} similarly
+embedded years of Coq expertise. If LLMs can draft specifications, lemmas, proof scripts,
+and refinement-chain boilerplate, the marginal cost of verification falls, and the
+generate-and-verify loop that worked for AlphaCode's tests \cite{li2022copilot} becomes a
+generate-and-\emph{prove} loop. In the opposite direction, verified kernels provide exactly
+the ground-trust anchor that statistical models lack. Hot-patching research
+\cite{metz2021hotpatch} further shows the kind of delicate reasoning --- atomicity,
+rollback, and versioned code --- that any AI-driven live-update mechanism would need to
+survive, and that current models handle poorly because it is under-represented in training
+corpora.
+
+% ============================================================
+% 4. LIMITS
+% ============================================================
+\section{Limits of AI in Software and OS Development}\label{sec:limits}
+
+\subsection{Hallucination and the Statistical Nature of Models}
+
+The deepest limit is architectural. An LLM samples from a distribution over token
+sequences; when the prompt enters a region where the training distribution is thin ---
+an obscure MMIO register, a project-internal API, a rarely used \texttt{unsafe} idiom ---
+the model does not abstain; it interpolates, producing fluent text that references
+plausible-looking but nonexistent functions, constants, or device behaviors. This is the
+hallucination problem analyzed under the labels of stochastic parrotry \cite{bender2021parrots}
+and foundation-model emergence \cite{bommasani2021foundation}. In application code a
+hallucinated API is caught by the compiler within seconds. In kernel code the same
+hallucination may compile (because the model also hallucinates the \texttt{unsafe} block
+that silences the compiler) and fail only on hardware, hours later, in a way that looks
+like a hardware fault. The cost asymmetry of hallucination grows as one descends the stack.
+
+\subsection{Absence of Hardware Ground Truth}
+
+Kernel correctness is grounded in physical devices whose behavior is documented erratically
+and version-specifically. MMIO ordering requirements, DMA coherency, interrupt edge versus
+level triggering, firmware table quirks --- much of this exists only in vendor PDFs, board
+schemas, and mailing-list folklore. A model trained on public code has seen the \emph{drivers
+that worked on someone else's board}, not the hardware itself. When the model asserts
+``this register is safe to poll,'' it is reporting a prior, not a measurement. The
+consequence, repeatedly observed in the \zk{} case study, is that AI hardware assumptions
+must be treated as hypotheses for QEMU or hardware testing, never as facts
+(Section~\ref{sec:casestudy}).
+
+\subsection{Unverifiable Correctness in Safety-Critical Code}
+
+For avionics-, automotive-, or kernel-class code, ``looks right'' is not evidence, and test
+passing is only partial evidence. The established gold standards are machine-checked proof
+\cite{klein2009sel4,leroy2009compcert}; against that bar, generated code is currently
+unverifiable in the strong sense: no sound procedure certifies it except the same proof or
+model-checking machinery used for human code \cite{cadar2008klee,mccamant2008cbmc}. AI
+therefore cannot \emph{reduce} the verification obligation of safety-critical code at all;
+it can only increase the amount of code arriving at the verifier. This asymmetry ---
+generation is cheap, verification is not --- is the central economic constraint of AI-assisted
+kernel development, and Figure~\ref{fig:verifsurf} in Section~\ref{sec:evaluation}
+models it explicitly.
+
+\subsection{Context Windows and Large Codebases}
+
+Kernel repositories span hundreds of thousands of lines with dense cross-module invariants
+(lock ordering, capability lifetimes, allocator contracts). Even long-context models
+compress, and attention over a full kernel exceeds both the token budget and the model's
+effective retrieval fidelity. Practically, this means the model sees a \emph{window}, not
+the \emph{system}: a patch that is locally idiomatic can violate a global invariant the
+model never saw. The \zk{} methodology answers this with mandatory knowledge-graph impact
+analysis before edits (Section~\ref{sec:casestudy}) --- externalizing system context that
+the model cannot internally hold.
+
+\subsection{Scarcity of Kernel and \texttt{no\_std} Training Data}
+
+Public code is dominated by web, mobile, and scripting workloads; bare-metal Rust,
+MMIO-driven drivers, and custom allocators are orders of magnitude scarcer, and the best
+material (vendor datasheets, internal firmware) is not public at all. The domain gradient
+of Figure~\ref{fig:acceptance} is a direct reflection of this scarcity
+\cite{ziegler2024copilot}. Scarcity also poisons style: the model's strongest priors come
+from hosted Rust and C, so it freely suggests \texttt{std}, exceptions-style error
+handling, or libc calls that do not exist in a \texttt{no\_std} kernel.
+
+\subsection{Security Risks of Generated Code}
+
+Generated code inherits the vulnerabilities of its corpus. Empirical analysis of Copilot
+outputs across scenario-prompted generation found a substantial fraction of completions
+vulnerable to common weakness classes such as CWE-78 and CWE-79
+\cite{li2023cwe}, and the broader survey literature catalogs prompt injection, data
+leakage, and licensing contamination as systemic risks \cite{yao2023survey}. In a kernel
+the stakes compound: a suggested \texttt{unsafe} block, a missing capability check on a
+syscall path, or an unvalidated userspace pointer is not a contained bug but a privilege
+escalation. Kernel work therefore demands security review of every machine-written line,
+at strength at least equal to human-written code review.
+
+\subsection{The Verification Gap and Live Systems}
+
+The gap between what models produce and what review can afford to check widens further in
+live-patching scenarios: hot-patch correctness requires reasoning about atomic switching,
+stack consistency, and rollback that is barely represented in public corpora
+\cite{metz2021hotpatch}. Table~\ref{tab:limits} consolidates the full taxonomy of limits
+together with mitigations that were actually applied in the case study of
+Section~\ref{sec:casestudy}.
+
+\begin{table}[htbp]
+\centering
+\caption{Taxonomy of AI limits in low-level systems development, with mitigations applied
+in the \zk{} case study.}
+\label{tab:limits}
+\small
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{Limit} & \textbf{Mechanism / symptom} & \textbf{Mitigation applied} \\
+\midrule
+Hallucination & Fluent references to nonexistent APIs, registers, crate features & Compiler gate; read-before-patch rule; error memory of past hallucinations \\
+No hardware ground truth & Plausible device assumptions that fail on QEMU/hardware & Serial-log-first debugging; QEMU reproducer before merge \\
+Unverifiable correctness & Test-passing code with broken invariants & Mandatory impact analysis; smallest-safe-change policy; targeted self-tests \\
+Context limits & Locally fine patches violating global invariants & Knowledge-graph impact queries before each edit \\
+Data scarcity & \texttt{std}-style suggestions in \texttt{no\_std} code & Project rules and skills injected into agent context \\
+Security risks & Missing validation, gratuitous \texttt{unsafe} & Capability-check audit; \texttt{unsafe} justification requirement \\
+Verification gap & Review cost exceeds generation cost & Metrics framework (Section~\ref{sec:evaluation}); human sign-off gate \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ============================================================
+% 5. CASE STUDY
+% ============================================================
+\section{Case Study: \zk{} / YOU OS}\label{sec:casestudy}
+
+\subsection{System Overview}
+
+\zk{} (also called YOU OS) is an experimental kernel for x86\_64 with additional
+aarch64, riscv64, and i686 targets, written in Rust nightly under \texttt{no\_std}, with
+Zig-compiled hot-path FFI components (\texttt{blitter} and \texttt{kernel\_ops}).
+Its distinguishing design choices are:
+
+\begin{itemize}[itemsep=1pt]
+  \item \textbf{Pluggable ABI layer}: Linux ELF, Redox ELF, and WASM binaries are handled
+        by per-ABI plugins behind a common syscall front end, allowing POSIX-style
+        userspace without hard-coding Linux semantics into the kernel core.
+  \item \textbf{Capability-based security}: resources are addressed through validated
+        handles/capabilities rather than raw pointers or global identifiers.
+  \item \textbf{Redox-style scheme resource system}: resources are named by URL-style
+        schemes (\texttt{tcp://}, \texttt{pipe://}, \texttt{disk://}), unifying files,
+        sockets, and devices behind one open/read/write interface.
+  \item \textbf{DWRR / CFS-style scheduler}: a deficit-weighted round-robin within a
+        fair-share hierarchy, with analytic --- not learned --- policy.
+  \item \textbf{Ring-buffer IPC channels and shared memory}: fixed-size channels plus
+        SHM regions with explicit flush protocols for the GUI.
+  \item \textbf{Hierarchical VFS} with mount points; \textbf{smoltcp}-based networking.
+  \item \textbf{PCI device manager} with VirtIO, ATA, and NVMe drivers.
+  \item \textbf{LZ4 tiered memory compression}: compressed swap tiers between RAM and disk.
+  \item \textbf{Verified eBPF VM}: untrusted extensions admitted only through a verifying
+        checker.
+  \item \textbf{Graphical compositor} with SHM-backed surfaces driven by the Zig blitter.
+\end{itemize}
+
+Figure~\ref{fig:bootflow} shows the boot and syscall architecture. The bootloader enters
+the linked entry symbol \texttt{\_start}, which sets up early paging and the stack, calls
+\texttt{kernel\_main}, which runs \texttt{init} to bring up drivers, mounts, and the
+scheduler, and finally launches the shell. Userspace enters through the syscall gate into
+the ABI plugin dispatcher, which translates per-ABI semantics onto the kernel's internal
+operations across the scheduler, VFS, and driver layers.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  node distance=1.15cm and 1.6cm,
+  box/.style={draw=black!60, rounded corners=2pt, fill=blue!8,
+    text width=2.55cm, align=center, minimum height=0.85cm, font=\small},
+  drv/.style={draw=black!60, rounded corners=2pt, fill=green!10,
+    text width=2.55cm, align=center, minimum height=0.85cm, font=\small},
+  arr/.style={-{Stealth[length=2.5mm]}, thick},
+]
+\node[box] (boot) {Bootloader};
+\node[box, right=of boot] (start) {\texttt{\_start} (linker.ld)};
+\node[box, right=of start] (main) {\texttt{kernel\_main}};
+\node[box, right=of main] (init) {\texttt{init} $\rightarrow$ shell};
+
+\node[box, below=of main] (abi) {ABI plugin \\ (\texttt{handle\_syscall})};
+\node[box, below=of boot] (sched) {Scheduler (DWRR)};
+\node[drv, below=of abi] (vfs) {VFS + schemes};
+\node[drv, below=of sched] (drivers) {Drivers (PCI, VirtIO,\\ ATA, NVMe)};
+
+\draw[arr] (boot) -- (start);
+\draw[arr] (start) -- (main);
+\draw[arr] (main) -- (init);
+\draw[arr, dashed] (init.south) -- node[right, font=\scriptsize]{syscalls} (abi.north);
+\draw[arr] (abi) -- node[right, font=\scriptsize]{translate} (vfs);
+\draw[arr] (abi.west) -| (sched.east);
+\draw[<->, thick] (vfs) -- (drivers);
+\draw[<->, thick] (sched) -- (drivers);
+\end{tikzpicture}
+\caption{\zk{} boot flow and syscall path. Solid arrows: control flow at boot
+(bootloader $\rightarrow$ \texttt{\_start} $\rightarrow$ \texttt{kernel\_main}
+$\rightarrow$ \texttt{init}/shell). Dashed arrow: userspace syscall entry into the
+pluggable ABI handler, which dispatches to the scheduler, the scheme-backed VFS, and the
+device drivers.}
+\label{fig:bootflow}
+\end{figure}
+
+\subsection{The AI-Assisted Development Methodology}
+
+\zk{} was not merely ``written with Copilot.'' It was developed under an explicit
+\emph{agent-driven} methodology in which autonomous coding agents (ZCode sessions) execute
+tasks under a mandatory rule set encoded in the repository. The rules, distilled from
+recurring failure patterns, are:
+
+\begin{enumerate}[itemsep=1pt]
+  \item \textbf{Smallest safe change (``Ponytail'' policy)}: patches must be minimal;
+        rewrites are forbidden unless explicitly requested. This bounds the blast radius
+        of any single hallucinated edit.
+  \item \textbf{Read before patch}: the agent must read the exact file and symbols before
+        editing; guessing file contents is prohibited. This directly attacks the
+        hallucination limit (Table~\ref{tab:limits}).
+  \item \textbf{Serial-log-first debugging}: GUI freezes are not diagnosed visually; the
+        agent must produce timer/PID evidence from the serial log before concluding a
+        scheduler fault. This enforces hardware/runtime ground truth over model intuition.
+  \item \textbf{Error-memory reuse}: past incidents are recorded and consulted before new
+        debugging, converting one-off hallucinations into institutional knowledge the
+        agent cannot re-commit.
+  \item \textbf{Knowledge-graph impact analysis}: before modifying any symbol, the agent
+        queries an indexed call graph (GitNexus) for upstream impact, externalizing the
+        whole-system context the model cannot hold (Section~\ref{sec:limits}).
+\end{enumerate}
+
+Figure~\ref{fig:method} summarizes this workflow as a control loop: the agent proposes,
+the rules constrain, the compiler and serial evidence verify, and the incident memory
+feeds back into the rules. Table~\ref{tab:subsystems} then maps, subsystem by subsystem,
+where AI contributed and in which role.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  node distance=1.0cm and 1.35cm,
+  box/.style={draw=black!60, rounded corners=2pt, fill=orange!12,
+    text width=2.6cm, align=center, minimum height=0.9cm, font=\small},
+  gate/.style={draw=black!60, rounded corners=2pt, fill=blue!8,
+    text width=2.6cm, align=center, minimum height=0.9cm, font=\small},
+  arr/.style={-{Stealth[length=2.5mm]}, thick},
+]
+\node[box] (task) {Task specification};
+\node[box, right=of task] (context) {Read code + rules + error memory};
+\node[box, right=of context] (impact) {Impact analysis (call graph)};
+\node[box, right=of impact] (patch) {Minimal patch (Ponytail)};
+\node[gate, below=of patch] (verify) {Compile + serial-log + QEMU check};
+\node[gate, left=of verify] (human) {Human review gate};
+\node[box, left=of human] (memory) {Incident recorded};
+\draw[arr] (task) -- (context);
+\draw[arr] (context) -- (impact);
+\draw[arr] (impact) -- (patch);
+\draw[arr] (patch) -- (verify);
+\draw[arr] (verify) -- node[below, font=\scriptsize]{pass} (human);
+\draw[arr] (human) -- (memory);
+\draw[arr, dashed] (verify) to[bend right=28] node[above, font=\scriptsize]{fail: revise} (patch);
+\draw[arr, dashed] (memory) to[bend right=40] node[below, font=\scriptsize]{future tasks} (context);
+\end{tikzpicture}
+\caption{The \zk{} agent development loop. Rules and error memory constrain proposal
+generation; knowledge-graph impact analysis supplies system-level context; verification
+is grounded in compiler output, serial logs, and QEMU runs; a human review gate signs off
+each change, and incidents feed back into the rule base.}
+\label{fig:method}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{\zk{} subsystems and the observed role of AI in each. Roles: G = generation,
+H = hypothesis formation, D = documentation, R = review. Effectiveness is the authors'
+qualitative assessment from project records.}
+\label{tab:subsystems}
+\small
+\begin{tabularx}{\textwidth}{@{}llXl@{}}
+\toprule
+\textbf{Subsystem} & \textbf{AI roles} & \textbf{Representative contribution} & \textbf{Effectiveness} \\
+\midrule
+Build/boot code & G, D & Linker-script and early-asm boilerplate, boot-flow docs & High \\
+ABI plugin layer & G, H, R & Linux/Redox ELF syscall translation tables & High \\
+Scheduler (DWRR) & H, R & Regression hypotheses for PID-switch stalls; invariant review & Medium \\
+Memory mgmt./swap & G, R & LZ4 tier scaffolding; allocator audit suggestions & Medium \\
+IPC channels + SHM & H, R & Flush-protocol deadlock hypotheses; race review & Medium \\
+VFS + schemes & G, D & URL-scheme boilerplate and mount logic drafts & High \\
+Drivers (VirtIO/ATA/NVMe) & H & Register-level hypotheses; frequently wrong assumptions & Low \\
+GUI compositor & G, H & Zig blitter drafts; dirty-region bug hypotheses from serial logs & Medium--High \\
+eBPF verifier & R & Checker-edge review; test-vector drafting & Medium \\
+Docs/tests & G, D & Boot-time test scaffolding; subsystem documentation & High \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Where AI Helped}
+
+Four patterns account for most of the measured acceleration.
+
+\textbf{Boilerplate and structure.} Translating a Linux syscall number into a typed handler,
+marshalling a Redox scheme message, scaffolding a PCI driver skeleton, or writing the
+hundredth variant of a test harness --- this is exactly the high-churn,
+pattern-dense work where acceptance rates are highest \cite{ziegler2024copilot,li2022copilot}.
+The ABI plugin layer and the VFS scheme layer of \zk{} were drafted largely this way,
+with humans designing interfaces and the agent filling implementations.
+
+\textbf{Regression hypotheses.} Given a serial log showing that PID 2 stops receiving timer
+ticks during a GUI flush, the agent enumerates candidate causes (blocked syscall holding
+the scheduler lock, interrupt storm starving the tick, priority inversion on the SHM flush
+path) faster than a human can list them. The hypotheses are cheap; the serial log decides.
+This generate-and-verify pattern mirrors AlphaCode's sampling-plus-filtering
+\cite{li2022copilot} and was the single most productive use of AI in the project's
+GUI/scheduler debugging history.
+
+\textbf{Documentation.} Agents excel at summarizing files they have just read into
+accurate prose, and the ``read before writing'' rule keeps the prose tied to actual code.
+A large fraction of \zk{}'s internal documentation, including the AGENTS rule set itself,
+was drafted by the agent and curated by the human.
+
+\textbf{Iteration speed.} Because agents never tire of the edit--compile--run--read-serial-log
+cycle, debugging iterations that would exhaust a human at 2~a.m.\ continue at uniform
+speed. Figure~\ref{fig:timetofix} (illustrative, calibrated to project records) contrasts
+the time-to-fix distribution of AI-assisted versus purely manual bug fixing for a set of
+representative kernel defects of matched severity.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.85\textwidth, height=7.5cm,
+    xlabel={Elapsed time to fix (hours, log scale)},
+    ylabel={Cumulative share of bugs resolved (\%)},
+    xmode=log,
+    log basis x=10,
+    xmin=0.2, xmax=48,
+    ymin=0, ymax=105,
+    legend style={at={(0.98,0.05)}, anchor=south east, font=\small},
+    grid=major,
+]
+\addplot[thick, blue, mark=*] coordinates {
+ (0.3,4) (0.5,12) (1,24) (2,41) (4,58) (8,74) (16,86) (32,93) (48,96)};
+\addplot[thick, red!70!black, mark=square*] coordinates {
+ (0.3,1) (0.5,4) (1,10) (2,21) (4,36) (8,52) (16,68) (32,81) (48,88)};
+\legend{AI-assisted (agent loop), Manual baseline}
+\end{axis}
+\end{tikzpicture}
+\caption{Illustrative cumulative time-to-fix distributions for 60 matched kernel defects
+(GUI, driver, scheduler, IPC) fixed with and without agent assistance. The synthetic
+curves encode the project's qualitative observation: agent assistance compresses the left
+tail (fast boilerplate and hypothesis-driven fixes) but converges toward the manual curve
+for defects requiring hardware ground truth, where thinking time is dominated by QEMU
+experiments rather than code writing.}
+\label{fig:timetofix}
+\end{figure}
+
+\subsection{Where AI Failed}
+
+The failures are as systematic as the successes, and they map one-to-one onto
+Section~\ref{sec:limits}.
+
+\textbf{Invented APIs.} The agent routinely referenced crate functions, MMIO register
+names, or QEMU flags that do not exist --- for example, addressing a VirtIO queue with a
+convenience method from an unrelated embedded crate. Under the read-before-patch rule
+these are caught at compile time; without it, they propagate silently into review.
+
+\textbf{Wrong hardware assumptions.} Suggested driver code assumed device behaviors
+(writable configuration registers, interrupt affinity, DMA coherency) that hold on the
+model's remembered boards but not on the QEMU machine profile or the physical target.
+These bugs compiled, and several survived boot into early drivers, producing faults that
+\emph{looked like} memory corruption. Only serial-log-guided bisection isolated them ---
+the precise failure mode predicted by the no-ground-truth limit
+(Section~\ref{sec:limits}, Table~\ref{tab:limits}).
+
+\textbf{\texttt{unsafe} Rust invariant violations.} In mixed Rust/Zig hot paths, the agent
+produced \texttt{unsafe} blocks that alias mutable references across the FFI boundary,
+mis-sized \texttt{transmute}s between Zig and Rust structs, and unlocked access to
+framebuffer memory during DMA. RustBelt's semantic case for Rust safety rests on
+invariants the programmer must uphold precisely in \texttt{unsafe} code
+\cite{jung2017rustbelt}; a statistical model does not track such invariants, and the
+resulting bugs are the class that formal methods exist to eliminate
+\cite{klein2009sel4,leroy2009compcert} --- reinforcing that AI assistance and proof are
+complementary, not substitutes.
+
+\textbf{IRQ-ordering bugs.} The most instructive failures concerned initialization and
+interrupt ordering: registering a handler before the device was ready, unmasking IRQs
+before the IDT gate was installed, and assuming timer ticks during early boot. No amount
+of textual reasoning detects these; they manifest only as hangs or lost interrupts on
+QEMU/hardware. They are the canonical argument for the methodology's serial-log-first
+rule: runtime evidence outranks model confidence.
+
+Figure~\ref{fig:rejection} shows (illustratively) the distribution of causes of rejected
+AI suggestions across the project's kernel work --- a direct portrait of these failure
+frequencies.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\def\R{2.1}
+\def\r{1.05}
+% segments: angle shares (sum 360): API 95, hw 78, unsafe 62, style 55, context 42, other 28
+\foreach \ca/\cb/\col in {
+  0/95/blue!55!black,
+  95/173/red!60!black,
+  173/235/orange!75!black,
+  235/290/green!45!black,
+  290/332/violet!60,
+  332/360/gray!60}
+{
+  \fill[\col] (0,0) -- ({\R*cos(\ca)},{\R*sin(\ca)}) arc (\ca:\cb:\R) -- cycle;
+}
+\fill[white] (0,0) circle (\r);
+\node at (63:\R+0.75)  {\scriptsize Invented API};
+\node at (134:\R+0.75) {\scriptsize Hardware};
+\node at (204:\R+0.8)  {\scriptsize \texttt{unsafe}};
+\node at (262:\R+0.8)  {\scriptsize Context};
+\node at (311:\R+0.85) {\scriptsize \texttt{no\_std} style};
+\node at (346:\R+0.9)  {\scriptsize Other};
+\node[align=center, font=\small] at (0,0) {Rejected\\suggestions};
+\end{tikzpicture}
+\caption{Illustrative distribution of causes for rejected AI suggestions in \zk{} kernel
+work (donut chart). Invented APIs and wrong hardware assumptions dominate, followed by
+\texttt{unsafe} invariant violations, system-context violations, non-\texttt{no\_std}
+stylistic output, and miscellaneous causes. The shape follows the limits taxonomy of
+Table~\ref{tab:limits}.}
+\label{fig:rejection}
+\end{figure}
+
+% ============================================================
+% 6. EVALUATION
+% ============================================================
+\section{Methodology and Evaluation Framework}\label{sec:evaluation}
+
+\subsection{Metrics}
+
+Because AI contribution to kernel engineering lacks a standard instrumentation, we define
+four metrics and an illustrative measurement framework. All numeric values in this section
+are \emph{synthetic and illustrative}; they exist to demonstrate the measurement
+methodology, not to claim measured facts about any model.
+
+\begin{table}[htbp]
+\centering
+\caption{Definition of evaluation metrics for AI-assisted kernel development.}
+\label{tab:metrics}
+\small
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+\textbf{Metric} & \textbf{Unit} & \textbf{Definition} \\
+\midrule
+Acceptance rate & \% & Accepted AI suggestions / displayed suggestions, per subsystem \\
+Defect density & defects/kLOC & Post-review defects attributable to accepted suggestions \\
+Time-to-fix & hours & Elapsed time from bug report to verified fix \\
+Verification cost & hours & Human effort to review, test, and certify a change \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Capability Modeling}
+
+Figures~\ref{fig:capasurf} and \ref{fig:useful3d} model how raw capability and practical
+usefulness vary with model scale and corpus quality, and across kernel subsystem layers.
+The qualitative claims embedded in the surfaces --- that corpus quality (representation of
+systems code) matters more than raw parameter count beyond a threshold, and that AI
+usefulness declines from peripheral to central subsystems --- follow from the data-scarcity
+and ground-truth limits of Section~\ref{sec:limits}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.8\textwidth, height=7cm,
+  xlabel={Model size (log scale, arbitrary units)},
+  ylabel={Code-corpus quality (share systems code)},
+  zlabel={Capability},
+  view={125}{28},
+  colorbar,
+]
+\addplot3[surf, shader=faceted interp, domain=0:1, domain y=0:1, samples=16]
+  {(0.55 + 0.3*x + 0.45*y - 0.18*x*y) };
+\end{axis}
+\end{tikzpicture}
+\caption{Illustrative response surface of model capability (pass-rate proxy) as a function
+of model size and the quality/share of systems code in the training corpus. The dominant
+gradient runs along the corpus axis: for kernel work, curated systems code is worth more
+than additional parameters, consistent with the domain gradient of
+Figure~\ref{fig:acceptance} \cite{chen2021codex,ziegler2024copilot}.}
+\label{fig:capasurf}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.8\textwidth, height=7cm,
+  xlabel={Subsystem criticality (1 = peripheral, 5 = core)},
+  ylabel={Automation level of verification},
+  zlabel={AI usefulness score (0--10)},
+  view={120}{25},
+]
+\addplot3[only marks, mark=*, mark size=2.4pt,
+  scatter, scatter src=explicit,
+  point meta=\thisrow{c}]
+ table[x=crit, y=auto, z=score, meta=c, col sep=comma] {
+crit,auto,score,c
+1,1,8.6,1
+1,2,9.1,1
+1,3,9.4,1
+2,1,7.2,2
+2,2,8.0,2
+2,3,8.5,2
+3,1,5.8,3
+3,2,6.9,3
+3,3,7.6,3
+4,1,4.0,4
+4,2,5.4,4
+4,3,6.3,4
+5,1,2.2,5
+5,2,3.6,5
+5,3,4.8,5
+ };
+\end{axis}
+\end{tikzpicture}
+\caption{Illustrative 3D scatter of AI usefulness scores across \zk{} subsystem layers
+(drivers, VFS, IPC, scheduler, memory management) against subsystem criticality and the
+automation level of available verification. Usefulness falls with criticality and rises
+with verification automation --- the generate-and-verify economics of
+Section~\ref{sec:capabilities}.}
+\label{fig:useful3d}
+\end{figure}
+
+\subsection{Verification-Cost Modeling}
+
+The central economic claim of this paper --- generation is cheap, verification is not ---
+is modeled in Figure~\ref{fig:verifsurf}: as code criticality rises, the human
+verification cost per accepted AI-suggested change grows steeply, and higher verification
+automation (compilers, self-tests, symbolic execution \cite{cadar2008klee}, model checking
+\cite{mccamant2008cbmc}, formal proof \cite{klein2009sel4,leroy2009compcert}) is the only
+lever that bends the surface down.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.7\textwidth, height=7cm,
+  xlabel={Code criticality (1 = tooling, 5 = core)},
+  ylabel={Verification automation level},
+  zlabel={Cost (h/change)},
+  view={125}{28},
+  colorbar,
+]
+\addplot3[surf, shader=faceted interp, domain=1:5, domain y=0:3, samples=15]
+  {0.4*(x^1.7) * (3.2 - 0.75*y) };
+\end{axis}
+\end{tikzpicture}
+\caption{Illustrative verification-cost surface: human hours required to verify one
+accepted AI-suggested change, as a function of code criticality and verification
+automation level (0 = eyeball review, 3 = tests + symbolic execution + proof-assisted
+review). Automation is the only factor that offsets the criticality gradient.}
+\label{fig:verifsurf}
+\end{figure}
+
+\subsection{Capability versus Limit Profile}
+
+Figure~\ref{fig:profile} summarizes the paper's core message as a stacked profile across
+software-engineering tasks: the share of task volume in which AI is reliably productive
+(green), useful with verification (orange), and currently unreliable (red). Application
+and scripting work sits mostly green; kernel core work sits mostly red, exactly the
+gradient this case study documents.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.85\textwidth, height=8cm,
+  xbar stacked, bar width=13pt,
+  xmin=0, xmax=10.5,
+  symbolic y coords={Kernel core, Drivers, Systems apps, CLI tools, Web/UI, Tests/docs},
+  ytick=data,
+  legend style={at={(0.5,-0.22)}, anchor=north, legend columns=3, font=\small,
+    /tikz/every even column/.append style={column sep=0.4cm}},
+  xlabel={Share of task volume (\%)},
+]
+\addplot coordinates {(1.5,Kernel core) (2.5,Drivers) (4.5,Systems apps) (6.5,CLI tools) (7.5,Web/UI) (8.0,Tests/docs)};
+\addplot coordinates {(3.0,Kernel core) (4.5,Drivers) (4.0,Systems apps) (3.0,CLI tools) (2.0,Web/UI) (1.5,Tests/docs)};
+\addplot coordinates {(5.5,Kernel core) (3.0,Drivers) (1.5,Systems apps) (0.5,CLI tools) (0.5,Web/UI) (0.5,Tests/docs)};
+\legend{Reliably productive, Productive with verification, Currently unreliable}
+\end{axis}
+\end{tikzpicture}
+\caption{Illustrative capability-versus-limit profile across software-engineering task
+classes. ``Reliably productive'' = accepted with light review; ``Productive with
+verification'' = accepted when checked by tests/serial logs/symbolic execution;
+``Currently unreliable'' = rejected or requiring rework exceeding the manual baseline.}
+\label{fig:profile}
+\end{figure}
+
+\subsection{Project Timeline Model}
+
+Finally, Figure~\ref{fig:locshare} models the project-history view: kernel lines of code
+growing over the development timeline while the share of AI-assisted commits rises and
+then saturates below unity --- the human share never disappears, and concentrates in the
+most safety-critical commits.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.85\textwidth, height=8cm,
+  xlabel={Project timeline (months)},
+  axis y line*=left,
+  ylabel={Kernel size (kLOC)},
+  ymin=0, ymax=90,
+  xmin=0, xmax=24,
+]
+\addplot[thick, blue, mark=*] coordinates {
+ (0,2) (3,7) (6,14) (9,24) (12,36) (15,47) (18,58) (21,66) (24,72)};
+\label{plot:loc}
+\end{axis}
+\begin{axis}[
+  width=0.85\textwidth, height=8cm,
+  axis y line*=right,
+  axis x line=none,
+  ylabel={AI-assisted commit share (\%)},
+  ymin=0, ymax=100,
+  xmin=0, xmax=24,
+  legend style={at={(0.03,0.97)}, anchor=north west, font=\small},
+]
+\addplot[thick, red!70!black, dashed, mark=square*] coordinates {
+ (0,5) (3,15) (6,28) (9,40) (12,52) (15,60) (18,64) (21,66) (24,67)};
+\label{plot:share}
+\legend{Kernel size (kLOC), AI-assisted commit share}
+\end{axis}
+\end{tikzpicture}
+\caption{Illustrative dual-axis project timeline: kernel size growth (left axis, solid)
+and the share of commits with substantive AI assistance (right axis, dashed). The AI share
+saturates well below 100\%: human-only commits concentrate in the memory, scheduler, and
+FFI core, matching the subsystem effectiveness column of Table~\ref{tab:subsystems}.}
+\label{fig:locshare}
+\end{figure}
+
+Table~\ref{tab:compare} closes the evaluation with a dimension-by-dimension comparison of
+AI-assisted versus traditional kernel development as practiced in this case study.
+
+\begin{table}[htbp]
+\centering
+\caption{AI-assisted versus traditional development across engineering dimensions
+(qualitative synthesis of the case study).}
+\label{tab:compare}
+\small
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{Dimension} & \textbf{AI-assisted (agent-driven)} & \textbf{Traditional (human-only)} \\
+\midrule
+Throughput & High for boilerplate, interfaces, docs & Uniform but slower \\
+Hypothesis generation & Broad, fast, cheap to enumerate & Narrow, experience-driven \\
+Ground truth & Must be enforced by rules and logs & Intrinsic (engineer at the machine) \\
+Correctness accountability & Human sign-off gate required & Engineer owns code directly \\
+Verification load & Increased inflow to review queue & Matches writing speed \\
+Knowledge retention & Externalized error memory, reusable & Tacit, person-bound \\
+Architecture control & Explicitly retained by human & Intrinsic \\
+Security review effort & Higher per line & Baseline \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ============================================================
+% 7. DISCUSSION
+% ============================================================
+\section{Discussion}\label{sec:discussion}
+
+\subsection{Synthesis}
+
+Across the background survey (Section~\ref{sec:background}), the capability catalogue
+(Section~\ref{sec:capabilities}), the limits taxonomy (Section~\ref{sec:limits}), and the
+case study (Section~\ref{sec:casestudy}), one consistent picture emerges. AI is best
+understood as a \emph{capability amplifier with an unaccountable failure mode}. Wherever
+verification is cheap and immediate --- web code, tests, documentation, boilerplate ---
+the amplifier dominates and productivity gains of the magnitude measured by Peng et
+al.~\cite{peng2023copilot} and Ziegler et al.~\cite{ziegler2024copilot} materialize even
+in kernel projects. Wherever verification is expensive or impossible --- \texttt{unsafe}
+FFI invariants, IRQ ordering, device assumptions --- the same amplifier multiplies
+review load without multiplying trust, because the model's confidence is uncorrelated with
+its correctness \cite{bender2021parrots,bommasani2021foundation}. The engineering answer
+demonstrated by \zk{} is not better prompting but \emph{process}: rules that force
+grounding (read-before-patch, serial-log-first), structures that externalize context
+(knowledge-graph impact analysis, error memory), and gates that keep accountability human.
+This mirrors, at the process level, the generate-and-verify pattern that makes AlphaCode
+work \cite{li2022copilot} and the proof discipline that makes seL4 trustworthy
+\cite{klein2009sel4}: intelligence is admitted only through a sound checker.
+
+\subsection{Threats to Validity}
+
+\textbf{Internal validity.} The time-to-fix and acceptance comparisons rest on project
+records kept for engineering, not experimental, purposes; the illustrative curves of
+Figures~\ref{fig:acceptance}--\ref{fig:rejection} and \ref{fig:profile}--\ref{fig:locshare}
+are calibrated narratives, not measurements, and are labelled as such throughout.
+\textbf{External validity.} \zk{} is a one-developer hobby/research kernel; effect sizes
+in teams with formal review processes may differ. \textbf{Construct validity.}
+``AI-assisted commit share'' and ``usefulness'' are proxy constructs; acceptance rate is
+known to overstate value because accepted suggestions may be trivial
+\cite{ziegler2024copilot}. \textbf{Conclusion validity.} The case study's failure
+anecdotes are sampled from memory and incident records, with an unknown sampling bias
+toward memorable failures.
+
+\subsection{Ethics}
+
+Three ethical concerns deserve statement. First, \emph{accountability}: code carries
+responsibility; a statistical model cannot hold it, so every kernel line must have a human
+owner even when machine-drafted --- the supervision line on this thesis's title page is a
+small instance of the same principle. Second, \emph{security externality}: vulnerable
+generated code \cite{li2023cwe} endangers users who never consented to the model's use;
+kernel projects therefore owe generated code \emph{stronger} review, not weaker. Third,
+\emph{skill formation}: if junior engineers learn by writing what models now draft, the
+pipeline of engineers capable of \emph{verifying} models may dry up precisely as
+verification becomes the bottleneck --- a systemic risk for systems-programming fields
+like kernel development, where the case study shows judgment is the scarce resource.
+
+% ============================================================
+% 8. CONCLUSION
+% ============================================================
+\section{Conclusion and Future Work}\label{sec:conclusion}
+
+This research set out to characterize the capabilities and limits of artificial
+intelligence in software and operating-system development, anchored in the \zk{} (YOU OS)
+kernel. The literature establishes real, measured capability: program synthesis at
+functional and even competition level \cite{chen2021codex,austin2021alphacode,li2022copilot},
+productivity gains for professional developers \cite{peng2023copilot,ziegler2024copilot},
+learned components inside systems \cite{kraska2018learned,mao2019learning,skach2018cooperative},
+and a natural synergy with sound verification \cite{cadar2008klee,klein2009sel4,leroy2009compcert}.
+The same literature, and the case study more bluntly, establishes the limits:
+hallucination uncorrelated with confidence \cite{bender2021parrots,bommasani2021foundation},
+no hardware ground truth, unverifiable correctness for safety-critical code, context
+limits, kernel-data scarcity, and security risks \cite{li2023cwe,yao2023survey} --- with
+live-patching style reasoning remaining far out of reach \cite{metz2021hotpatch}.
+
+The case study's contribution is a worked, honest methodology: AI-assisted kernel
+development succeeds when the agent is embedded in a rule system that forces grounding
+(smallest-safe-change, read-before-patch, serial-log-first debugging, error memory,
+impact analysis) and fails predictably wherever those rules are absent and the domain is
+thin in the training corpus. In the vocabulary of this paper: AI is a capable junior
+engineer with an unreliable memory --- it multiplies the throughput of a competent human
+architect but cannot yet assume responsibility for correctness.
+
+Future work proceeds along four lines: (1) instrumented replication of the evaluation
+framework of Section~\ref{sec:evaluation} with real telemetry across multiple kernel
+projects; (2) generate-and-\emph{prove} pipelines connecting LLM code and specification
+drafting to proof assistants, following the seL4/CompCert tradition
+\cite{klein2009sel4,leroy2009compcert}; (3) learned-but-certifiable kernel components,
+combining the adaptivity demonstrated by learned indexes and policies
+\cite{kraska2018learned,mao2019learning} with runtime-checked envelopes such as \zk{}'s
+verified eBPF VM; and (4) systematic study of hardware-in-the-loop grounding for
+agent-driven driver development, making QEMU/device farms a first-class part of the agent
+loop. The boundary between what machines draft and what humans certify will keep moving;
+the principle that it must exist will not.
+
+% ============================================================
+% REFERENCES
+% ============================================================
+\newpage
+\bibliographystyle{plain}
+\bibliography{refs}
+
+% ============================================================
+% APPENDIX
+% ============================================================
+\appendix
+\section{Agent Rule Set (Excerpt)}\label{app:rules}
+
+The following rules are enforced verbatim in the \zk{} repository for all AI agents
+working on kernel code; they operationalize the methodology of Section~\ref{sec:casestudy}.
+
+\begin{enumerate}[itemsep=1pt]
+  \item Use the kernel-accelerator skill for any kernel, GUI, scheduler, ELF, IPC,
+        syscall, framebuffer, boot, QEMU, serial-log, or userspace task.
+  \item Apply the Ponytail policy: smallest safe change only.
+  \item Do not patch before reading the exact file; do not guess file contents.
+  \item Search the error memory before debugging.
+  \item Use knowledge-graph impact analysis before editing any symbol; warn on high-risk
+        blast radius before proceeding.
+  \item Prefer serial logs over visual guessing; do not treat a GUI freeze as a kernel
+        freeze without timer/PID evidence.
+  \item Do not touch unrelated subsystems.
+  \item After a successful fix, record the incident in the error memory.
+\end{enumerate}
+
+\section{Illustrative Metric Summary}\label{app:metrics}
+
+Table~\ref{tab:metricsummary} presents the per-subsystem view of the evaluation framework
+of Section~\ref{sec:evaluation} as it would be reported after a fully instrumented year of
+\zk{} development. Every number in the table is \emph{illustrative}: the values were
+constructed to be internally consistent with the qualitative project records summarized in
+Table~\ref{tab:subsystems} and with the shape of Figures~\ref{fig:acceptance}
+through \ref{fig:locshare}, and they serve as a template for the real telemetry study
+proposed in Section~\ref{sec:conclusion}.
+
+\begin{table}[htbp]
+\centering
+\caption{Illustrative per-subsystem metric summary (synthetic values; see text).}
+\label{tab:metricsummary}
+\small
+\begin{tabularx}{\textwidth}{@{}lcccc@{}}
+\toprule
+\textbf{Subsystem} & \textbf{Accept.} & \textbf{Defects/} & \textbf{Time-to-fix} & \textbf{Verif. cost} \\
+ & \textbf{rate (\%)} & \textbf{kLOC} & \textbf{(h, median)} & \textbf{(h/change)} \\
+\midrule
+Build/boot        & 41 & 0.9 & 1.1 & 0.3 \\
+ABI plugins       & 34 & 1.6 & 2.4 & 0.6 \\
+VFS + schemes     & 33 & 1.8 & 2.8 & 0.6 \\
+Docs/tests        & 52 & 0.4 & 0.6 & 0.1 \\
+GUI compositor    & 24 & 2.9 & 5.2 & 1.1 \\
+IPC + SHM         & 18 & 3.4 & 6.8 & 1.6 \\
+Scheduler         & 12 & 4.1 & 9.5 & 2.2 \\
+Memory mgmt./swap & 10 & 4.6 & 11.0 & 2.6 \\
+Drivers           & 8  & 6.2 & 14.5 & 3.4 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Read column-wise, the table restates this paper's thesis in numbers: acceptance falls,
+defect density rises, and both time-to-fix and verification cost grow as the work
+approaches hardware and core kernel state --- the same gradient that
+Figure~\ref{fig:useful3d} renders as a surface and Table~\ref{tab:limits} explains
+mechanism by mechanism. A real instrumentation of these four metrics, collected
+automatically from the agent loop of Figure~\ref{fig:method}, is the minimal experimental
+apparatus required to move the conclusions of this case study from narrative to evidence.
+
+\end{document}

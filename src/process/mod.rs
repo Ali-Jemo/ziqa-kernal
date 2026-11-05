@@ -118,7 +118,7 @@ pub struct FileDesc {
     pub offset: usize,
 }
 
-const MAX_FDS: usize = 8;
+const MAX_FDS: usize = 64;
 
 pub struct FdTable {
     entries: [Option<FileDesc>; MAX_FDS],
@@ -332,6 +332,12 @@ pub struct Process {
     pub elf_phdr: u64,
     pub elf_phent: u64,
     pub elf_phnum: u64,
+    /// Main executable entry point (AT_ENTRY), before any interpreter override.
+    pub elf_entry: u64,
+    /// Interpreter load base (AT_BASE); `None` when no PT_INTERP was loaded.
+    pub interp_base: Option<u64>,
+    /// Robust futex list head (set_robust_list); owner-death handling pending.
+    pub robust_list_head: u64,
     /// Userspace argv strings copied to the initial stack.
     pub argv: alloc::vec::Vec<alloc::vec::Vec<u8>>,
     /// Userspace envp strings copied to the initial stack as `KEY=VALUE`.
@@ -395,6 +401,9 @@ impl Process {
             elf_phdr: 0,
             elf_phent: 0,
             elf_phnum: 0,
+            elf_entry: entry.as_u64(),
+            interp_base: None,
+            robust_list_head: 0,
             argv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
         }

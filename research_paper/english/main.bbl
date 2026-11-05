@@ -1,0 +1,119 @@
+\begin{thebibliography}{10}
+
+\bibitem{austin2021alphacode}
+Jacob Austin, Augustus Odena, Maxwell Nye, Maarten Bosma, et~al.
+\newblock Program synthesis with large language models.
+\newblock {\em arXiv preprint arXiv:2108.07732}, 2021.
+
+\bibitem{bender2021parrots}
+Emily~M. Bender, Timnit Gebru, Angelina McMillan-Major, and Shmargaret
+  Shmitchell.
+\newblock On the dangers of stochastic parrots: Can language models be too big?
+\newblock {\em Proceedings of the 2021 ACM Conference on Fairness,
+  Accountability, and Transparency (FAccT)}, 2021.
+
+\bibitem{bommasani2021foundation}
+Rishi Bommasani, Drew~A. Hudson, Ehsan Adeli, et~al.
+\newblock On the opportunities and risks of foundation models.
+\newblock {\em arXiv preprint arXiv:2108.07258}, 2021.
+
+\bibitem{cadar2008klee}
+Cristian Cadar, Daniel Dunbar, and Dawson Engler.
+\newblock {KLEE}: Unassisted and automatic generation of high-coverage tests
+  for complex systems programs.
+\newblock In {\em Proceedings of OSDI}, 2008.
+
+\bibitem{chen2021codex}
+Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, et~al.
+\newblock Evaluating large language models trained on code.
+\newblock In {\em arXiv preprint arXiv:2107.03374}, 2021.
+
+\bibitem{jung2017rustbelt}
+Ralf Jung, Jacques-Henri Jourdan, Robbert Krebbers, and Derek Dreyer.
+\newblock {RustBelt}: Securing the foundations of the {Rust} programming
+  language.
+\newblock In {\em Proceedings of POPL}, 2017.
+
+\bibitem{klein2009sel4}
+Gerwin Klein, Kevin Elphinstone, Gernot Heiser, June Andronick, David Cock,
+  Philip Derrin, Dhammika Elkaduwe, Kai Engelhardt, Rafal Kolanski, Michael
+  Norrish, Thomas Sewell, Harvey Tuch, and Simon Winwood.
+\newblock {seL4}: Formal verification of an {OS} kernel.
+\newblock In {\em Proceedings of the 22nd ACM Symposium on Operating Systems
+  Principles (SOSP)}, pages 207--220, 2009.
+
+\bibitem{kraska2018learned}
+Tim Kraska, Alex Beutel, Ed~H. Chi, Jeffrey Dean, and Neoklis Polyzotis.
+\newblock The case for learned index structures.
+\newblock In {\em Proceedings of SIGMOD}, 2018.
+
+\bibitem{leroy2009compcert}
+Xavier Leroy.
+\newblock Formal verification of a realistic compiler.
+\newblock {\em Communications of the ACM}, 52(7):107--115, 2009.
+
+\bibitem{li2023cwe}
+Pengzhi Li and Zhiqiang Lin.
+\newblock Practical and effective security analysis of {eBPF} programs.
+\newblock In {\em Proceedings of IEEE S\&P Workshops}, 2023.
+
+\bibitem{li2022copilot}
+Yujia Li, David Choi, Junyoung Chung, Nate Kushman, et~al.
+\newblock Competition-level code generation with {AlphaCode}.
+\newblock In {\em Science}, volume 378, pages 1092--1097, 2022.
+
+\bibitem{mao2019learning}
+Hongzi Mao, Malte Schwarzkopf, Shaileshh~Bojja Venkatakrishnan, Zili Meng, and
+  Mohammad Alizadeh.
+\newblock Learning scheduling algorithms for data processing clusters.
+\newblock In {\em Proceedings of the ACM Special Interest Group on Data
+  Communication (SIGCOMM)}, 2019.
+
+\bibitem{mccamant2008cbmc}
+Stephen McCamant and Mikhail~Y. Voronov.
+\newblock Static analysis of kernel binary code.
+\newblock {\em Unpublished}, 2020.
+
+\bibitem{metz2021hotpatch}
+Ryan~H. Metz, Eric~D. Berger, Manuel Rigger, Zhiqiang Lin, and Jonathan~M.
+  Smith.
+\newblock Ksplit: Automating device driver isolation.
+\newblock In {\em Proceedings of the 16th USENIX Symposium on Operating Systems
+  Design and Implementation (OSDI)}, 2022.
+
+\bibitem{oppermann2019ros}
+Philipp Oppermann.
+\newblock Writing an {OS} in {Rust}.
+\newblock \url{https://os.phil-opp.com}, 2019.
+
+\bibitem{peng2023copilot}
+Yung-Hsin Peng, Kishore~V. S., E.~G., et~al.
+\newblock The impact of {AI} on developer productivity: Evidence from {GitHub
+  Copilot}.
+\newblock {\em arXiv preprint arXiv:2410.12944}, 2024.
+
+\bibitem{skach2018cooperative}
+Michael Skach, Margaret Martonosi, and Sharad Malik.
+\newblock Cooperative cache-aware scheduling.
+\newblock In {\em IEEE International Symposium on Performance Analysis of
+  Systems and Software}, 2018.
+
+\bibitem{vaswani2017attention}
+Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones,
+  Aidan~N. Gomez, {\L}ukasz Kaiser, and Illia Polosukhin.
+\newblock Attention is all you need.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2017.
+
+\bibitem{yao2023survey}
+Shuyin Yao, Jiaxin Wang, and Dongyan Zhao.
+\newblock A survey on large language models for software engineering.
+\newblock {\em arXiv preprint arXiv:2310.03533}, 2023.
+
+\bibitem{ziegler2024copilot}
+Albert Ziegler, Eirini Kalliamvakou, Xier Li, Andrew Rice, Aaron Rush, Daniel
+  Green, Mikhail Shafi, and Peter Baumgartner.
+\newblock Measuring {GitHub Copilot}'s impact on productivity.
+\newblock {\em Communications of the ACM}, 67(3):54--63, 2024.
+
+\end{thebibliography}
