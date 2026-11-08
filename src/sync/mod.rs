@@ -19,12 +19,10 @@
 //!     let bar = BAR.read(token.token());  // L0 — ok, L0 < L1
 //! }
 //! ```
-pub use self::ordered::*;
+pub use self::futex::FUTEX_MANAGER;
 pub use self::wait_condition::WaitCondition;
 pub use self::wait_queue::WaitQueue;
-pub use self::futex::FUTEX_MANAGER;
 
-pub mod ordered;
+pub mod futex;
 pub mod wait_condition;
 pub mod wait_queue;
-pub mod futex;

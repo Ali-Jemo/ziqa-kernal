@@ -58,17 +58,25 @@ pub fn get(
         .send_slice(request.as_bytes())
         .map_err(|_| "HTTP send failed")?;
 
-    // Receive response
+    // Receive response (cap to limit remote-driven kernel memory use)
     let mut response_data: Vec<u8> = Vec::new();
+    const MAX_HTTP_RESPONSE: usize = 2 * 1024 * 1024;
     let recv_start = crate::timer::uptime_ms();
     while crate::timer::uptime_ms() - recv_start < 10000 {
         stack.poll();
         let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
         if socket.can_recv() {
             let _ = socket.recv(|data| {
-                response_data.extend_from_slice(data);
-                (data.len(), ())
+                let room = MAX_HTTP_RESPONSE.saturating_sub(response_data.len());
+                let take = data.len().min(room);
+                if take > 0 {
+                    response_data.extend_from_slice(&data[..take]);
+                }
+                (data.len(), ()) // consume to avoid stalling
             });
+            if response_data.len() >= MAX_HTTP_RESPONSE {
+                break;
+            }
         }
         if !socket.is_active() || (!socket.may_recv() && !response_data.is_empty()) {
             break;

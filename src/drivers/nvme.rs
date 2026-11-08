@@ -24,12 +24,13 @@ use crate::abi::AbiError;
 use crate::drivers::block::BlockDevice;
 use crate::drivers::block_registry;
 use crate::drivers::device_manager::Driver;
-use crate::drivers::pci::{bar_address, enable_bus_mastering, enable_memory_space, PciDevice};
+use crate::drivers::pci::{PciDevice, bar_address, enable_bus_mastering, enable_memory_space};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use spin::Mutex;
-use x86_64::VirtAddr;
+use x86_64::{PhysAddr, VirtAddr};
+use x86_64::structures::paging::{PhysFrame, Size4KiB};
 
 // ── PCI identifiers ──────────────────────────────────────────────────────────
 const PCI_CLASS_STORAGE: u8 = 0x01;
@@ -67,7 +68,7 @@ const CC_IOCQES_SHIFT: u32 = 20;
 
 // ── Controller Status (CSTS) bits ────────────────────────────────────────────
 const CSTS_RDY: u32 = 1;
-const CSTS_CFS: u32 = 1 << 1;  // Controller Fatal Status
+const CSTS_CFS: u32 = 1 << 1; // Controller Fatal Status
 
 // ── Admin opcodes ────────────────────────────────────────────────────────────
 const ADMIN_OPCODE_CREATE_IO_CQ: u8 = 0x05;
@@ -106,18 +107,32 @@ const MAX_IO_QUEUES: usize = 8;
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
 struct SubmissionQueueEntry {
-    opcode: u8, flags: u8, command_id: u16, nsid: u32,
-    reserved: [u32; 2], metadata_ptr: u64,
-    prp1: u64, prp2: u64,
-    cdw10: u32, cdw11: u32, cdw12: u32, cdw13: u32, cdw14: u32, cdw15: u32,
+    opcode: u8,
+    flags: u8,
+    command_id: u16,
+    nsid: u32,
+    reserved: [u32; 2],
+    metadata_ptr: u64,
+    prp1: u64,
+    prp2: u64,
+    cdw10: u32,
+    cdw11: u32,
+    cdw12: u32,
+    cdw13: u32,
+    cdw14: u32,
+    cdw15: u32,
 }
 
 /// Completion Queue Entry (16 bytes)
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
 struct CompletionQueueEntry {
-    command_specific: u32, reserved: u32,
-    sq_head_pointer: u16, sq_id: u16, command_id: u16, phase_tag_status: u16,
+    command_specific: u32,
+    reserved: u32,
+    sq_head_pointer: u16,
+    sq_id: u16,
+    command_id: u16,
+    phase_tag_status: u16,
 }
 
 /// Controller Identify Data Structure (4096 bytes).
@@ -125,29 +140,45 @@ struct CompletionQueueEntry {
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct IdentifyController {
-    vendor_id: u16, subsystem_vendor_id: u16,
-    serial_number: [u8; 20], model_number: [u8; 40], firmware_revision: [u8; 8],
-    recommended_arb_burst: u8, ieee_oui: [u8; 3], capabilities: u8,
-    reserved: [u8; 17],
+    vendor_id: u16,
+    subsystem_vendor_id: u16,
+    serial_number: [u8; 20],
+    model_number: [u8; 40],
+    firmware_revision: [u8; 8],
+    recommended_arb_burst: u8,
+    ieee_oui: [u8; 3],
+    capabilities: u8,
+    reserved: [u8; 439],
     num_namespaces: u32,
-    capabilities_2: [u8; 3836],
+    capabilities_2: [u8; 3576],
 }
 
 /// Namespace Identify Data Structure (4096 bytes).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct IdentifyNamespace {
-    ns_size: u64, ns_capacity: u64, ns_utilization: u64,
-    ns_features: u8, num_lba_formats: u8, formatted_lba_size: u8,
-    metadata_capabilities: u8, endgiance_group_id: u16, ns_attributes: u8,
-    nvm_set_id: u16, reserved: [u8; 4021],
+    ns_size: u64,
+    ns_capacity: u64,
+    ns_utilization: u64,
+    ns_features: u8,
+    num_lba_formats: u8,
+    formatted_lba_size: u8,
+    metadata_capabilities: u8,
+    endgiance_group_id: u16,
+    ns_attributes: u8,
+    nvm_set_id: u16,
+    reserved: [u8; 4021],
 }
 
 /// Queue pair state — shared ring buffer of SQ/CQ entries.
 struct QueuePair {
-    sq_base: VirtAddr, cq_base: VirtAddr,
-    sq_size: u16, cq_size: u16,
-    sq_tail: u16, cq_head: u16, cq_phase: bool,
+    sq_base: VirtAddr,
+    cq_base: VirtAddr,
+    sq_size: u16,
+    cq_size: u16,
+    sq_tail: u16,
+    cq_head: u16,
+    cq_phase: bool,
     doorbell_stride: u32,
 }
 
@@ -173,20 +204,31 @@ fn virt_to_phys(virt: usize) -> u64 {
         }
     }
     let po = crate::memory::paging::phys_offset().as_u64();
-    if virt as u64 >= po { (virt as u64) - po } else { 0 }
+    if virt as u64 >= po {
+        (virt as u64) - po
+    } else {
+        0
+    }
 }
 
-fn alloc_dma_page() -> (u64, VirtAddr) {
+fn alloc_dma_page() -> Result<(u64, VirtAddr), AbiError> {
     use crate::memory::FRAME_ALLOCATOR;
     use crate::memory::paging::phys_offset;
     use x86_64::structures::paging::FrameAllocator;
-    let mut fa = FRAME_ALLOCATOR.lock();
-    let f = fa.as_mut().expect("frame allocator not ready");
-    let frame = f.allocate_frame().expect("OOM allocating NVMe DMA frame");
+    let frame = {
+        let mut fa = FRAME_ALLOCATOR.lock();
+        let f = fa.as_mut().ok_or(AbiError::Other("frame allocator not ready"))?;
+        f.allocate_frame().ok_or(AbiError::Other("NVMe DMA OOM"))?
+    };
     let paddr = frame.start_address().as_u64();
     let vaddr = VirtAddr::new(phys_offset().as_u64() + paddr);
     unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr::<u8>(), 0, 4096) };
-    (paddr, vaddr)
+    Ok((paddr, vaddr))
+}
+
+fn free_dma_page(phys: u64) {
+    let frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(PhysAddr::new(phys));
+    unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
 }
 
 /// Decode NVMe completion status into a human-readable string.
@@ -235,7 +277,11 @@ fn nvme_status_str(phase_tag_status: u16) -> &'static str {
 
 /// Read a string from an NVMe ASCII field (padded with spaces, not NUL-terminated).
 fn nvme_str(field: &[u8]) -> alloc::string::String {
-    let end = field.iter().rposition(|&c| c != b' ' && c != 0).map(|i| i + 1).unwrap_or(0);
+    let end = field
+        .iter()
+        .rposition(|&c| c != b' ' && c != 0)
+        .map(|i| i + 1)
+        .unwrap_or(0);
     core::str::from_utf8(&field[..end]).unwrap_or("?").into()
 }
 
@@ -243,17 +289,59 @@ fn nvme_str(field: &[u8]) -> alloc::string::String {
 
 impl NvmeController {
     // ── MMIO register accessors ───────────────────────────────────────────────
-    fn read_cap(&self) -> u64 { unsafe { read_volatile((self.mmio_base.as_u64() + CAP_OFFSET as u64) as *const u64) } }
-    fn read_vs(&self) -> u32 { unsafe { read_volatile((self.mmio_base.as_u64() + VS_OFFSET as u64) as *const u32) } }
-    fn read_cc(&self) -> u32 { unsafe { read_volatile((self.mmio_base.as_u64() + CC_OFFSET as u64) as *const u32) } }
-    fn write_cc(&self, val: u32) { unsafe { write_volatile((self.mmio_base.as_u64() + CC_OFFSET as u64) as *mut u32, val); } }
-    fn read_csts(&self) -> u32 { unsafe { read_volatile((self.mmio_base.as_u64() + CSTS_OFFSET as u64) as *const u32) } }
-    fn read_aqa(&self) -> u32 { unsafe { read_volatile((self.mmio_base.as_u64() + AQA_OFFSET as u64) as *const u32) } }
-    fn write_aqa(&self, val: u32) { unsafe { write_volatile((self.mmio_base.as_u64() + AQA_OFFSET as u64) as *mut u32, val); } }
-    fn read_asq(&self) -> u64 { unsafe { read_volatile((self.mmio_base.as_u64() + ASQ_OFFSET as u64) as *const u64) } }
-    fn write_asq(&self, val: u64) { unsafe { write_volatile((self.mmio_base.as_u64() + ASQ_OFFSET as u64) as *mut u64, val); } }
-    fn read_acq(&self) -> u64 { unsafe { read_volatile((self.mmio_base.as_u64() + ACQ_OFFSET as u64) as *const u64) } }
-    fn write_acq(&self, val: u64) { unsafe { write_volatile((self.mmio_base.as_u64() + ACQ_OFFSET as u64) as *mut u64, val); } }
+    fn read_cap(&self) -> u64 {
+        unsafe { read_volatile((self.mmio_base.as_u64() + CAP_OFFSET as u64) as *const u64) }
+    }
+    fn read_vs(&self) -> u32 {
+        unsafe { read_volatile((self.mmio_base.as_u64() + VS_OFFSET as u64) as *const u32) }
+    }
+    fn read_cc(&self) -> u32 {
+        unsafe { read_volatile((self.mmio_base.as_u64() + CC_OFFSET as u64) as *const u32) }
+    }
+    fn write_cc(&self, val: u32) {
+        unsafe {
+            write_volatile(
+                (self.mmio_base.as_u64() + CC_OFFSET as u64) as *mut u32,
+                val,
+            );
+        }
+    }
+    fn read_csts(&self) -> u32 {
+        unsafe { read_volatile((self.mmio_base.as_u64() + CSTS_OFFSET as u64) as *const u32) }
+    }
+    fn read_aqa(&self) -> u32 {
+        unsafe { read_volatile((self.mmio_base.as_u64() + AQA_OFFSET as u64) as *const u32) }
+    }
+    fn write_aqa(&self, val: u32) {
+        unsafe {
+            write_volatile(
+                (self.mmio_base.as_u64() + AQA_OFFSET as u64) as *mut u32,
+                val,
+            );
+        }
+    }
+    fn read_asq(&self) -> u64 {
+        unsafe { read_volatile((self.mmio_base.as_u64() + ASQ_OFFSET as u64) as *const u64) }
+    }
+    fn write_asq(&self, val: u64) {
+        unsafe {
+            write_volatile(
+                (self.mmio_base.as_u64() + ASQ_OFFSET as u64) as *mut u64,
+                val,
+            );
+        }
+    }
+    fn read_acq(&self) -> u64 {
+        unsafe { read_volatile((self.mmio_base.as_u64() + ACQ_OFFSET as u64) as *const u64) }
+    }
+    fn write_acq(&self, val: u64) {
+        unsafe {
+            write_volatile(
+                (self.mmio_base.as_u64() + ACQ_OFFSET as u64) as *mut u64,
+                val,
+            );
+        }
+    }
 
     fn sq_db_offset(&self, qid: u16) -> u64 {
         (DB_BASE + (2 * qid as usize) * self.doorbell_stride as usize) as u64
@@ -262,36 +350,64 @@ impl NvmeController {
         (DB_BASE + (2 * qid as usize + 1) * self.doorbell_stride as usize) as u64
     }
     fn write_sq_tail(&self, qid: u16, val: u32) {
-        unsafe { write_volatile((self.mmio_base.as_u64() + self.sq_db_offset(qid)) as *mut u32, val); }
+        unsafe {
+            write_volatile(
+                (self.mmio_base.as_u64() + self.sq_db_offset(qid)) as *mut u32,
+                val,
+            );
+        }
     }
     fn write_cq_head(&self, qid: u16, val: u32) {
-        unsafe { write_volatile((self.mmio_base.as_u64() + self.cq_db_offset(qid)) as *mut u32, val); }
+        unsafe {
+            write_volatile(
+                (self.mmio_base.as_u64() + self.cq_db_offset(qid)) as *mut u32,
+                val,
+            );
+        }
     }
 
     // ── Command execution ─────────────────────────────────────────────────────
 
     /// Poll a completion queue until an entry with matching phase tag appears.
     /// Returns the CQ entry, updating the queue head pointer and doorbell.
-    fn poll_cq(qp: &mut QueuePair, _qid: u16, _ctrl: &NvmeController) -> Result<CompletionQueueEntry, AbiError> {
+    fn poll_cq(
+        qp: &mut QueuePair,
+        _qid: u16,
+        _ctrl: &NvmeController,
+    ) -> Result<CompletionQueueEntry, AbiError> {
         let mut timeout = 1_000_000u32;
         while timeout > 0 {
-            let entry = unsafe {
-                &*((qp.cq_base.as_u64() + (qp.cq_head as u64 * CQ_ENTRY_SIZE as u64)) as *const CompletionQueueEntry)
+            // SAFETY: the completion queue owns this DMA slot until its head is advanced;
+            // volatile access observes updates made by the controller.
+            let cqe = unsafe {
+                read_volatile(
+                    (qp.cq_base.as_u64() + (qp.cq_head as u64 * CQ_ENTRY_SIZE as u64))
+                        as *const CompletionQueueEntry,
+                )
             };
-            let phase = (entry.phase_tag_status & 1) != 0;
+            let phase = (cqe.phase_tag_status & 1) != 0;
             if phase == qp.cq_phase {
-                let cqe = *entry;
                 qp.cq_head = (qp.cq_head + 1) % qp.cq_size;
-                if qp.cq_head == 0 { qp.cq_phase = !qp.cq_phase; }
+                if qp.cq_head == 0 {
+                    qp.cq_phase = !qp.cq_phase;
+                }
                 _ctrl.write_cq_head(_qid, qp.cq_head as u32);
                 let sc = (cqe.phase_tag_status >> 1) & 0xFF;
-                if sc != 0 {
+                if (cqe.phase_tag_status >> 1) & 0x7FF != 0 {
                     let sc_val = sc;
                     let sct_val = (cqe.phase_tag_status >> 9) & 0x7;
-                    crate::println!("[NVMe] cmd failed: sct={} sc={} ({})",
-                        sct_val, sc_val, nvme_status_str(cqe.phase_tag_status));
+                    crate::println!(
+                        "[NVMe] cmd failed: sct={} sc={} ({})",
+                        sct_val,
+                        sc_val,
+                        nvme_status_str(cqe.phase_tag_status)
+                    );
                     return Err(AbiError::Other("NVMe device error"));
                 }
+                // Command completed: return it now. Without this the loop kept
+                // spinning past a consumed CQ entry and the caller always timed
+                // out after 1,000,000 iterations.
+                return Ok(cqe);
             }
             timeout -= 1;
             core::hint::spin_loop();
@@ -300,11 +416,15 @@ impl NvmeController {
     }
 
     /// Submit a command on the admin queue (QID 0) and wait for completion.
-    fn submit_admin_cmd(&self, cmd: &SubmissionQueueEntry) -> Result<CompletionQueueEntry, AbiError> {
+    fn submit_admin_cmd(
+        &self,
+        cmd: &SubmissionQueueEntry,
+    ) -> Result<CompletionQueueEntry, AbiError> {
         let mut admin = self.admin_queue.lock();
         let tail = admin.sq_tail;
         let entry = unsafe {
-            &mut *((admin.sq_base.as_u64() + (tail as u64 * SQ_ENTRY_SIZE as u64)) as *mut SubmissionQueueEntry)
+            &mut *((admin.sq_base.as_u64() + (tail as u64 * SQ_ENTRY_SIZE as u64))
+                as *mut SubmissionQueueEntry)
         };
         *entry = *cmd;
         admin.sq_tail = (admin.sq_tail + 1) % admin.sq_size;
@@ -313,14 +433,19 @@ impl NvmeController {
     }
 
     /// Submit a command on an I/O queue and wait for completion.
-    fn submit_io_cmd(&self, qid: usize, cmd: &SubmissionQueueEntry) -> Result<CompletionQueueEntry, AbiError> {
+    fn submit_io_cmd(
+        &self,
+        qid: usize,
+        cmd: &SubmissionQueueEntry,
+    ) -> Result<CompletionQueueEntry, AbiError> {
         if qid >= self.io_queues.len() {
             return Err(AbiError::Other("NVMe IO queue out of range"));
         }
         let mut qp = self.io_queues[qid].lock();
         let tail = qp.sq_tail;
         let entry = unsafe {
-            &mut *((qp.sq_base.as_u64() + (tail as u64 * SQ_ENTRY_SIZE as u64)) as *mut SubmissionQueueEntry)
+            &mut *((qp.sq_base.as_u64() + (tail as u64 * SQ_ENTRY_SIZE as u64))
+                as *mut SubmissionQueueEntry)
         };
         *entry = *cmd;
         qp.sq_tail = (qp.sq_tail + 1) % qp.sq_size;
@@ -331,35 +456,83 @@ impl NvmeController {
     // ── Admin commands ─────────────────────────────────────────────────────────
 
     fn identify_controller(&self) -> Result<IdentifyController, AbiError> {
-        let ctrl_data: IdentifyController = unsafe { core::mem::zeroed() };
-        let phys = virt_to_phys(&ctrl_data as *const _ as usize);
+        let (phys, data) = alloc_dma_page()?;
         let cmd = SubmissionQueueEntry {
-            opcode: ADMIN_OPCODE_IDENTIFY, flags: 0, command_id: 1, nsid: 0,
-            reserved: [0; 2], metadata_ptr: 0, prp1: phys, prp2: 0,
-            cdw10: CNS_CONTROLLER as u32, cdw11: 0, cdw12: 0, cdw13: 0, cdw14: 0, cdw15: 0,
+            opcode: ADMIN_OPCODE_IDENTIFY,
+            flags: 0,
+            command_id: 1,
+            nsid: 0,
+            reserved: [0; 2],
+            metadata_ptr: 0,
+            prp1: phys,
+            prp2: 0,
+            cdw10: CNS_CONTROLLER as u32,
+            cdw11: 0,
+            cdw12: 0,
+            cdw13: 0,
+            cdw14: 0,
+            cdw15: 0,
         };
-        self.submit_admin_cmd(&cmd)?;
-        Ok(ctrl_data)
+        let res = self.submit_admin_cmd(&cmd);
+        let out = if res.is_ok() {
+            // SAFETY: completion gives the driver ownership of this initialized DMA page.
+            Ok(unsafe { core::ptr::read_unaligned(data.as_ptr::<IdentifyController>()) })
+        } else {
+            Err(res.err().unwrap())
+        };
+        free_dma_page(phys);
+        out
     }
 
     fn identify_namespace(&self, nsid: u32) -> Result<IdentifyNamespace, AbiError> {
-        let ns_data: IdentifyNamespace = unsafe { core::mem::zeroed() };
-        let phys = virt_to_phys(&ns_data as *const _ as usize);
+        let (phys, data) = alloc_dma_page()?;
         let cmd = SubmissionQueueEntry {
-            opcode: ADMIN_OPCODE_IDENTIFY, flags: 0, command_id: 2, nsid,
-            reserved: [0; 2], metadata_ptr: 0, prp1: phys, prp2: 0,
-            cdw10: CNS_NAMESPACE as u32, cdw11: 0, cdw12: 0, cdw13: 0, cdw14: 0, cdw15: 0,
+            opcode: ADMIN_OPCODE_IDENTIFY,
+            flags: 0,
+            command_id: 2,
+            nsid,
+            reserved: [0; 2],
+            metadata_ptr: 0,
+            prp1: phys,
+            prp2: 0,
+            cdw10: CNS_NAMESPACE as u32,
+            cdw11: 0,
+            cdw12: 0,
+            cdw13: 0,
+            cdw14: 0,
+            cdw15: 0,
         };
-        self.submit_admin_cmd(&cmd)?;
-        Ok(ns_data)
+        let res = self.submit_admin_cmd(&cmd);
+        let out = if res.is_ok() {
+            Ok(unsafe { core::ptr::read_unaligned(data.as_ptr::<IdentifyNamespace>()) })
+        } else {
+            Err(res.err().unwrap())
+        };
+        free_dma_page(phys);
+        out
     }
 
-    fn set_features(&self, feature_id: u32, cdw11: u32, cdw12: u32) -> Result<CompletionQueueEntry, AbiError> {
+    fn set_features(
+        &self,
+        feature_id: u32,
+        cdw11: u32,
+        cdw12: u32,
+    ) -> Result<CompletionQueueEntry, AbiError> {
         let cmd = SubmissionQueueEntry {
-            opcode: ADMIN_OPCODE_SET_FEATURES, flags: 0, command_id: 0x10, nsid: 0,
-            reserved: [0; 2], metadata_ptr: 0, prp1: 0, prp2: 0,
-            cdw10: feature_id, cdw11, cdw12,
-            cdw13: 0, cdw14: 0, cdw15: 0,
+            opcode: ADMIN_OPCODE_SET_FEATURES,
+            flags: 0,
+            command_id: 0x10,
+            nsid: 0,
+            reserved: [0; 2],
+            metadata_ptr: 0,
+            prp1: 0,
+            prp2: 0,
+            cdw10: feature_id,
+            cdw11,
+            cdw12,
+            cdw13: 0,
+            cdw14: 0,
+            cdw15: 0,
         };
         self.submit_admin_cmd(&cmd)
     }
@@ -376,21 +549,40 @@ impl NvmeController {
 
     fn create_io_cq(&self, qid: u16, cq_phys: u64) -> Result<(), AbiError> {
         let cmd = SubmissionQueueEntry {
-            opcode: ADMIN_OPCODE_CREATE_IO_CQ, flags: 0, command_id: 3, nsid: 0,
-            reserved: [0; 2], metadata_ptr: 0, prp1: cq_phys, prp2: 0,
+            opcode: ADMIN_OPCODE_CREATE_IO_CQ,
+            flags: 0,
+            command_id: 3,
+            nsid: 0,
+            reserved: [0; 2],
+            metadata_ptr: 0,
+            prp1: cq_phys,
+            prp2: 0,
             cdw10: ((IO_Q_SIZE as u32 - 1) << 16) | (qid as u32),
-            cdw11: 1, cdw12: 0, cdw13: 0, cdw14: 0, cdw15: 0,
+            cdw11: 1,
+            cdw12: 0,
+            cdw13: 0,
+            cdw14: 0,
+            cdw15: 0,
         };
         self.submit_admin_cmd(&cmd).map(drop)
     }
 
     fn create_io_sq(&self, qid: u16, sq_phys: u64) -> Result<(), AbiError> {
         let cmd = SubmissionQueueEntry {
-            opcode: ADMIN_OPCODE_CREATE_IO_SQ, flags: 0, command_id: 4, nsid: 0,
-            reserved: [0; 2], metadata_ptr: 0, prp1: sq_phys, prp2: 0,
+            opcode: ADMIN_OPCODE_CREATE_IO_SQ,
+            flags: 0,
+            command_id: 4,
+            nsid: 0,
+            reserved: [0; 2],
+            metadata_ptr: 0,
+            prp1: sq_phys,
+            prp2: 0,
             cdw10: ((IO_Q_SIZE as u32 - 1) << 16) | (qid as u32),
             cdw11: ((qid as u32) << 16) | (qid as u32),
-            cdw12: 0, cdw13: 0, cdw14: 0, cdw15: 0,
+            cdw12: 0,
+            cdw13: 0,
+            cdw14: 0,
+            cdw15: 0,
         };
         self.submit_admin_cmd(&cmd).map(drop)
     }
@@ -412,7 +604,13 @@ unsafe impl Sync for NvmeBlockDevice {}
 impl NvmeBlockDevice {
     fn new(controller: Arc<NvmeController>, nsid: u32, namespace_size: u64) -> Self {
         let qc = controller.io_queues.len();
-        Self { controller, nsid, namespace_size, queue_count: qc, next_queue: Mutex::new(0) }
+        Self {
+            controller,
+            nsid,
+            namespace_size,
+            queue_count: qc,
+            next_queue: Mutex::new(0),
+        }
     }
 
     fn next_qid(&self) -> usize {
@@ -425,25 +623,51 @@ impl NvmeBlockDevice {
 
 impl BlockDevice for NvmeBlockDevice {
     fn read_sectors(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), AbiError> {
+        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > self.namespace_size
+            && self.namespace_size != 0
+        {
+            return Err(AbiError::OutOfBounds);
+        }
+        let byte_len = (count as usize).checked_mul(SECTOR_SIZE).ok_or(AbiError::OutOfBounds)?;
+        if buf.len() < byte_len {
+            return Err(AbiError::OutOfBounds);
+        }
         let mut remaining = count as u64;
         let mut current_lba = sector;
         let mut offset = 0usize;
         while remaining > 0 {
             let chunk = remaining.min(BUF_PAGE_SECTORS as u64) as u16;
-            let (bounce_phys, bounce_virt) = alloc_dma_page();
+            let (bounce_phys, bounce_virt) = alloc_dma_page()?;
             let qid = self.next_qid();
             let cmd = SubmissionQueueEntry {
-                opcode: IO_OPCODE_READ, flags: 0, command_id: 5, nsid: self.nsid,
-                reserved: [0; 2], metadata_ptr: 0, prp1: bounce_phys, prp2: 0,
+                opcode: IO_OPCODE_READ,
+                flags: 0,
+                command_id: 5,
+                nsid: self.nsid,
+                reserved: [0; 2],
+                metadata_ptr: 0,
+                prp1: bounce_phys,
+                prp2: 0,
                 cdw10: (current_lba & 0xFFFFFFFF) as u32,
                 cdw11: (current_lba >> 32) as u32,
                 cdw12: (chunk as u32) - 1,
-                cdw13: 0, cdw14: 0, cdw15: 0,
+                cdw13: 0,
+                cdw14: 0,
+                cdw15: 0,
             };
-            self.controller.submit_io_cmd(qid, &cmd)?;
-            unsafe {
-                core::ptr::copy_nonoverlapping(bounce_virt.as_ptr::<u8>(), buf.as_mut_ptr().add(offset), (chunk as usize) * SECTOR_SIZE);
+            let res = self.controller.submit_io_cmd(qid, &cmd);
+            if let Err(e) = res {
+                free_dma_page(bounce_phys);
+                return Err(e);
             }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bounce_virt.as_ptr::<u8>(),
+                    buf.as_mut_ptr().add(offset),
+                    (chunk as usize) * SECTOR_SIZE,
+                );
+            }
+            free_dma_page(bounce_phys);
             offset += (chunk as usize) * SECTOR_SIZE;
             current_lba += chunk as u64;
             remaining -= chunk as u64;
@@ -452,26 +676,49 @@ impl BlockDevice for NvmeBlockDevice {
     }
 
     fn write_sectors(&self, sector: u64, count: u32, buf: &[u8]) -> Result<(), AbiError> {
+        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > self.namespace_size
+            && self.namespace_size != 0
+        {
+            return Err(AbiError::OutOfBounds);
+        }
+        let byte_len = (count as usize).checked_mul(SECTOR_SIZE).ok_or(AbiError::OutOfBounds)?;
+        if buf.len() < byte_len {
+            return Err(AbiError::OutOfBounds);
+        }
         let mut remaining = count as u64;
         let mut current_lba = sector;
         let mut offset = 0usize;
         while remaining > 0 {
             let chunk = remaining.min(BUF_PAGE_SECTORS as u64) as u16;
-            let (bounce_phys, bounce_virt) = alloc_dma_page();
+            let (bounce_phys, bounce_virt) = alloc_dma_page()?;
             let copy_size = (chunk as usize) * SECTOR_SIZE;
             unsafe {
-                core::ptr::copy_nonoverlapping(buf.as_ptr().add(offset), bounce_virt.as_mut_ptr::<u8>(), copy_size);
+                core::ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(offset),
+                    bounce_virt.as_mut_ptr::<u8>(),
+                    copy_size,
+                );
             }
             let qid = self.next_qid();
             let cmd = SubmissionQueueEntry {
-                opcode: IO_OPCODE_WRITE, flags: 0, command_id: 6, nsid: self.nsid,
-                reserved: [0; 2], metadata_ptr: 0, prp1: bounce_phys, prp2: 0,
+                opcode: IO_OPCODE_WRITE,
+                flags: 0,
+                command_id: 6,
+                nsid: self.nsid,
+                reserved: [0; 2],
+                metadata_ptr: 0,
+                prp1: bounce_phys,
+                prp2: 0,
                 cdw10: (current_lba & 0xFFFFFFFF) as u32,
                 cdw11: (current_lba >> 32) as u32,
                 cdw12: (chunk as u32) - 1,
-                cdw13: 0, cdw14: 0, cdw15: 0,
+                cdw13: 0,
+                cdw14: 0,
+                cdw15: 0,
             };
-            self.controller.submit_io_cmd(qid, &cmd)?;
+            let res = self.controller.submit_io_cmd(qid, &cmd);
+            free_dma_page(bounce_phys);
+            res?;
             offset += copy_size;
             current_lba += chunk as u64;
             remaining -= chunk as u64;
@@ -489,7 +736,9 @@ impl BlockDevice for NvmeBlockDevice {
 pub struct NvmeDriver;
 
 impl Driver for NvmeDriver {
-    fn name(&self) -> &str { "NVMe" }
+    fn name(&self) -> &str {
+        "NVMe"
+    }
 
     fn pci_match(&self, device: &PciDevice) -> bool {
         device.class == PCI_CLASS_STORAGE
@@ -498,16 +747,26 @@ impl Driver for NvmeDriver {
     }
 
     fn init(&self, device: &PciDevice) -> Result<(), ()> {
-        crate::println!("[NVMe] Found controller at {:02X}:{:02X}.{}", device.bus, device.dev, device.func);
+        crate::println!(
+            "[NVMe] Found controller at {:02X}:{:02X}.{}",
+            device.bus,
+            device.dev,
+            device.func
+        );
 
         enable_bus_mastering(device.address);
         enable_memory_space(device.address);
 
         let bar0 = device.bars[0];
-        if bar0 == 0 { crate::println!("[NVMe] No BAR0 found"); return Err(()); }
+        if bar0 == 0 {
+            crate::println!("[NVMe] No BAR0 found");
+            return Err(());
+        }
         let (bar_addr, is_64) = bar_address(bar0);
         let mut mmio_phys = bar_addr as u64;
-        if is_64 { mmio_phys |= (device.bars[1] as u64) << 32; }
+        if is_64 {
+            mmio_phys |= (device.bars[1] as u64) << 32;
+        }
         let mmio_base = VirtAddr::new(crate::memory::paging::phys_offset().as_u64() + mmio_phys);
 
         let cap = unsafe { read_volatile(mmio_base.as_ptr() as *const u64) };
@@ -515,40 +774,62 @@ impl Driver for NvmeDriver {
         let doorbell_stride = 1u32 << (((cap & CAP_DSTRD_MASK) >> CAP_DSTRD_SHIFT) as u32 + 2);
 
         // ── Allocate and enable admin queue ────────────────────────────────────
-        let (_admin_sq_phys, admin_sq) = alloc_dma_page();
-        let (_admin_cq_phys, admin_cq) = alloc_dma_page();
+        let (admin_sq_phys, admin_sq) = alloc_dma_page().map_err(|_| ())?;
+        let (admin_cq_phys, admin_cq) = match alloc_dma_page() {
+            Ok(v) => v,
+            Err(_) => { free_dma_page(admin_sq_phys); return Err(()); }
+        };
 
         let mut controller = NvmeController {
             mmio_base,
             admin_queue: Mutex::new(QueuePair {
-                sq_base: admin_sq, cq_base: admin_cq,
+                sq_base: admin_sq,
+                cq_base: admin_cq,
                 sq_size: ADMIN_Q_SIZE.min(max_q_entries + 1),
                 cq_size: ADMIN_Q_SIZE.min(max_q_entries + 1),
-                sq_tail: 0, cq_head: 0, cq_phase: true, doorbell_stride,
+                sq_tail: 0,
+                cq_head: 0,
+                cq_phase: true,
+                doorbell_stride,
             }),
             io_queues: Vec::new(),
             doorbell_stride,
         };
 
+        let asq_phys = admin_sq_phys;
+        let acq_phys = admin_cq_phys;
         controller.write_aqa(((ADMIN_Q_SIZE as u32 - 1) << 16) | (ADMIN_Q_SIZE as u32 - 1));
-        controller.write_asq(virt_to_phys(admin_sq.as_u64() as usize));
-        controller.write_acq(virt_to_phys(admin_cq.as_u64() as usize));
+        controller.write_asq(asq_phys);
+        controller.write_acq(acq_phys);
         controller.write_cc(
-            CC_EN | CC_CSS_NVM
-            | (12 << CC_MPS_SHIFT)
-            | (6 << CC_IOSQES_SHIFT)
-            | (4 << CC_IOCQES_SHIFT),
+            CC_EN
+                | CC_CSS_NVM
+                // MPS=0: 4 KiB memory pages, matching the driver's DMA buffers.
+                // (MPS field is bits 10:7; 12 there means 2^(12+12)=16 MiB.)
+                | (0 << CC_MPS_SHIFT)
+                | (6 << CC_IOSQES_SHIFT)
+                | (4 << CC_IOCQES_SHIFT),
         );
 
         let mut timeout = 1_000_000u32;
         while timeout > 0 {
-            if controller.read_csts() & CSTS_RDY != 0 { break; }
+            if controller.read_csts() & CSTS_RDY != 0 {
+                break;
+            }
             timeout -= 1;
             core::hint::spin_loop();
         }
-        if timeout == 0 { crate::println!("[NVMe] Controller failed to become ready"); return Err(()); }
+        if timeout == 0 {
+            crate::println!("[NVMe] Controller failed to become ready");
+            return Err(());
+        }
         let vs = controller.read_vs();
-        crate::println!("[NVMe] Controller ready, version {}.{}.{}", (vs >> 16) as u8, (vs >> 8) as u8, vs as u8);
+        crate::println!(
+            "[NVMe] Controller ready, version {}.{}.{}",
+            (vs >> 16) as u8,
+            (vs >> 8) as u8,
+            vs as u8
+        );
 
         // ── Identify controller ───────────────────────────────────────────────
         let id_ctrl = controller.identify_controller().map_err(|_| {
@@ -559,35 +840,71 @@ impl Driver for NvmeDriver {
         let serial = nvme_str(&id_ctrl.serial_number);
         let model = nvme_str(&id_ctrl.model_number);
         let fw = nvme_str(&id_ctrl.firmware_revision);
-        crate::println!("[NVMe] vendor={:#06x} model='{}' serial='{}' fw='{}' namespaces={}",
-            vendor_id, model, serial, fw, num_namespaces);
+        crate::println!(
+            "[NVMe] vendor={:#06x} model='{}' serial='{}' fw='{}' namespaces={}",
+            vendor_id,
+            model,
+            serial,
+            fw,
+            num_namespaces
+        );
 
         // ── Async event configuration ─────────────────────────────────────────
         let _ = controller.set_features_async_event();
-        crate::println!("[NVMe] async event config: {}",
-            if true { "OK" } else { "not supported" });
+        crate::println!(
+            "[NVMe] async event config: {}",
+            if true { "OK" } else { "not supported" }
+        );
 
         // ── Negotiate queue count ──────────────────────────────────────────────
         let desired_queues = MAX_IO_QUEUES;
-        let granted_queues = controller.set_features_num_queues(desired_queues as u32).unwrap_or(1);
+        let granted_queues = controller
+            .set_features_num_queues(desired_queues as u32)
+            .unwrap_or(1);
         let nq = granted_queues.max(1) as usize;
-        crate::println!("[NVMe] I/O queues: {} (requested {}, granted {})", nq, desired_queues, granted_queues);
+        crate::println!(
+            "[NVMe] I/O queues: {} (requested {}, granted {})",
+            nq,
+            desired_queues,
+            granted_queues
+        );
 
         // ── Create I/O queue pairs ────────────────────────────────────────────
         let q_size = IO_Q_SIZE.min(max_q_entries + 1);
         for qi in 0..nq {
             let qid = (qi + 1) as u16;
-            let (cq_phys, cq_base) = alloc_dma_page();
-            let (sq_phys, sq_base) = alloc_dma_page();
-            controller.create_io_cq(qid, cq_phys).map_err(|_| {
+            let (cq_phys, cq_base) = alloc_dma_page().map_err(|_| {
+                crate::println!("[NVMe] Failed to allocate IO CQ {} DMA", qid);
+            })?;
+            let (sq_phys, sq_base) = match alloc_dma_page() {
+                Ok(v) => v,
+                Err(_) => {
+                    free_dma_page(cq_phys);
+                    crate::println!("[NVMe] Failed to allocate IO SQ {} DMA", qid);
+                    return Err(());
+                }
+            };
+            if controller.create_io_cq(qid, cq_phys).is_err() {
+                free_dma_page(cq_phys);
+                free_dma_page(sq_phys);
                 crate::println!("[NVMe] Failed to create IO CQ {}", qid);
-            })?;
-            controller.create_io_sq(qid, sq_phys).map_err(|_| {
+                return Err(());
+            }
+            if controller.create_io_sq(qid, sq_phys).is_err() {
+                free_dma_page(cq_phys);
+                free_dma_page(sq_phys);
                 crate::println!("[NVMe] Failed to create IO SQ {}", qid);
-            })?;
+                return Err(());
+            }
             controller.io_queues.push(Mutex::new(QueuePair {
-                sq_base, cq_base, sq_size: q_size, cq_size: q_size,
-                sq_tail: 0, cq_head: 0, cq_phase: true, doorbell_stride,
+                sq_base,
+                cq_base,
+                sq_size: q_size,
+                cq_size: q_size,
+                sq_tail: 0,
+                cq_head: 0,
+                cq_phase: true,
+                doorbell_stride,
             }));
         }
 
@@ -597,7 +914,9 @@ impl Driver for NvmeDriver {
         for nsid in 1..=num_namespaces {
             if let Ok(ns) = controller.identify_namespace(nsid) {
                 let nss: u64 = ns.ns_size;
-                if nss == 0 { continue; }
+                if nss == 0 {
+                    continue;
+                }
                 let lba_idx = (ns.formatted_lba_size & 0x07) as usize;
                 let lba_data_size: u64 = if lba_idx < ns.num_lba_formats.max(1) as usize {
                     // LBA format descriptors start at byte 0x30 in the 4096-byte buffer.
@@ -612,8 +931,13 @@ impl Driver for NvmeDriver {
                     SECTOR_SIZE as u64
                 };
                 let ns_mb = nss * lba_data_size / 1024 / 1024;
-                crate::println!("[NVMe] Namespace {}: {} LBAs ({} MB, {} B/sector)",
-                    nsid, nss, ns_mb, lba_data_size);
+                crate::println!(
+                    "[NVMe] Namespace {}: {} LBAs ({} MB, {} B/sector)",
+                    nsid,
+                    nss,
+                    ns_mb,
+                    lba_data_size
+                );
                 let dev_name = alloc::format!("nvme0n{}", nsid);
                 let bd = Arc::new(NvmeBlockDevice::new(Arc::clone(&controller), nsid, nss));
                 block_registry::register(&dev_name, "nvme", bd);
@@ -621,7 +945,11 @@ impl Driver for NvmeDriver {
             }
         }
 
-        crate::println!("[NVMe] Initialized: {} namespaces, {} I/O queues", ns_count, nq);
+        crate::println!(
+            "[NVMe] Initialized: {} namespaces, {} I/O queues",
+            ns_count,
+            nq
+        );
         Ok(())
     }
 }

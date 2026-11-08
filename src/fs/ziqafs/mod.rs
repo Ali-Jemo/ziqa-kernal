@@ -21,11 +21,11 @@ pub mod vfs;
 
 // Re-export the public surface so callers can use `ziqafs::*` as before.
 pub use types::{
-    FsckResult, Inode, JournalOp, StatFs, Superblock, BITMAP_BLOCK, BLOCK_SIZE, BMAP_CLEAN,
-    BMAP_DIRTY, FIRST_DATA_BLOCK, INODE_COUNT, INODE_MODE_DIR, INODE_MODE_FILE, INODE_TABLE_BLOCK,
-    JOURNAL_BLOCK, MAGIC, ROOT_INODE, SECTOR_SIZE, SECTORS_PER_BLOCK, SUPERBLOCK_BLOCK,
+    BITMAP_BLOCK, BLOCK_SIZE, BMAP_CLEAN, BMAP_DIRTY, FIRST_DATA_BLOCK, FsckResult, INODE_COUNT,
+    INODE_MODE_DIR, INODE_MODE_FILE, INODE_TABLE_BLOCK, Inode, JOURNAL_BLOCK, JournalOp, MAGIC,
+    ROOT_INODE, SECTOR_SIZE, SECTORS_PER_BLOCK, SUPERBLOCK_BLOCK, StatFs, Superblock,
 };
-pub use vfs::{mount_into_vfs, ZiqaFsFile, ZIQAFS};
+pub use vfs::{ZIQAFS, ZiqaFsFile, mount_into_vfs};
 
 use crate::abi::AbiError;
 use crate::drivers::block::BlockDevice;
@@ -52,6 +52,20 @@ impl ZiqaFs {
         if sb.block_size != BLOCK_SIZE as u32 {
             return Err(AbiError::Other("Block size mismatch"));
         }
+        // Legacy 32-inode images may reference slots that overlap the journal.
+        // Never rewrite them: recovery must be performed on an offline copy.
+        if sb.inode_count != INODE_COUNT {
+            return Err(AbiError::Other(
+                "Unsupported ZiqaFS inode count; offline recovery required",
+            ));
+        }
+        if sb.first_data_block != FIRST_DATA_BLOCK
+            || sb.total_blocks < FIRST_DATA_BLOCK
+            || sb.total_blocks > (BLOCK_SIZE * 8) as u32
+            || u64::from(sb.total_blocks) * SECTORS_PER_BLOCK as u64 > device.total_sectors()
+        {
+            return Err(AbiError::Other("Invalid ZiqaFS block geometry"));
+        }
         Ok(Arc::new(spin::Mutex::new(Self { device, sb })))
     }
 
@@ -59,11 +73,10 @@ impl ZiqaFs {
 
     pub fn format(device: Arc<dyn BlockDevice>) -> Result<Arc<spin::Mutex<Self>>, AbiError> {
         use block::{set_bitmap_bit, write_blocks};
-        use types::{JournalHeader, JOURNAL_MAGIC};
+        use types::{JOURNAL_MAGIC, JournalHeader};
 
         let mut buf = alloc::boxed::Box::new([0u8; BLOCK_SIZE]);
-        let total_blocks =
-            (device.total_sectors() * SECTOR_SIZE as u64 / BLOCK_SIZE as u64) as u32;
+        let total_blocks = (device.total_sectors() * SECTOR_SIZE as u64 / BLOCK_SIZE as u64) as u32;
         let data_blocks = total_blocks.saturating_sub(FIRST_DATA_BLOCK);
         let sb = Superblock {
             magic: MAGIC,
@@ -73,6 +86,7 @@ impl ZiqaFs {
             block_size: BLOCK_SIZE as u32,
             flags: BMAP_DIRTY,
             free_blocks: data_blocks,
+            // Slot 0 is reserved; create_root_dir consumes slot 1 below.
             free_inodes: INODE_COUNT - 1,
             reserved: [0u8; 20],
         };
@@ -236,10 +250,7 @@ impl ZiqaFs {
         file::read_dir(&*fs.device, inode_id)
     }
 
-    pub fn root_lookup(
-        fs: &mut spin::MutexGuard<ZiqaFs>,
-        path: &str,
-    ) -> Result<u32, AbiError> {
+    pub fn root_lookup(fs: &mut spin::MutexGuard<ZiqaFs>, path: &str) -> Result<u32, AbiError> {
         file::root_lookup(&*fs.device, path)
     }
 
@@ -257,17 +268,11 @@ impl ZiqaFs {
         file::du(&*fs.device, inode_id)
     }
 
-    pub fn get_inode(
-        fs: &mut spin::MutexGuard<ZiqaFs>,
-        inode_id: u32,
-    ) -> Result<Inode, AbiError> {
+    pub fn get_inode(fs: &mut spin::MutexGuard<ZiqaFs>, inode_id: u32) -> Result<Inode, AbiError> {
         inode::read_inode(&*fs.device, inode_id)
     }
 
-    pub fn stat(
-        fs: &mut spin::MutexGuard<ZiqaFs>,
-        inode_id: u32,
-    ) -> Result<(u16, u32), AbiError> {
+    pub fn stat(fs: &mut spin::MutexGuard<ZiqaFs>, inode_id: u32) -> Result<(u16, u32), AbiError> {
         let i = inode::read_inode(&*fs.device, inode_id)?;
         Ok((i.mode, i.size))
     }

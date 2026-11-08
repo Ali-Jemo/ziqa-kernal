@@ -16,18 +16,31 @@ pub struct PerCpu {
     pub current_pid: AtomicU64,
     /// Top of kernel stack for this CPU
     pub kernel_stack_top: u64,
+    /// User RSP captured by `syscall_entry` (gs-relative scratch, see
+    /// SYSCALL_USER_RSP_OFF). Only live inside the stub: IF is masked from the
+    /// `syscall` instruction until the value is pushed onto the kernel stack,
+    /// so neither an interrupt nor a context switch can overwrite it in flight.
+    pub syscall_user_rsp: u64,
     /// Saved kernel stack pointer for context switching
     pub kernel_stack_ptr: u64,
     /// Physical frame of this CPU's page table (Cr3 value)
     pub cr3: u64,
     /// Number of timer ticks on this CPU
     pub ticks: AtomicU64,
-    pub tlb_shootdown_in_progress: bool,
+    pub tlb_shootdown_in_progress: core::sync::atomic::AtomicBool,
     _pad2: [u8; 7],
-    pub tlb_shootdown_addr: u64,
+    pub tlb_shootdown_addr: AtomicU64,
     /// Raw pointer to the currently running Process struct (for lockless VMA verification)
     pub current_process_raw: AtomicU64,
 }
+
+// gs-relative offsets baked into the `syscall_entry` stub
+// (src/arch/x86_64/switch.rs). The asm cannot use Rust constants, so these
+// assertions make the layout it depends on a build error if it ever drifts.
+pub const KERNEL_STACK_TOP_OFF: usize = 24;
+pub const SYSCALL_USER_RSP_OFF: usize = 32;
+const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_top) == KERNEL_STACK_TOP_OFF);
+const _: () = assert!(core::mem::offset_of!(PerCpu, syscall_user_rsp) == SYSCALL_USER_RSP_OFF);
 
 impl PerCpu {
     pub const fn empty() -> Self {
@@ -38,12 +51,13 @@ impl PerCpu {
             _pad: [0; 7],
             current_pid: AtomicU64::new(u64::MAX),
             kernel_stack_top: 0,
+            syscall_user_rsp: 0,
             kernel_stack_ptr: 0,
             cr3: 0,
             ticks: AtomicU64::new(0),
-            tlb_shootdown_in_progress: false,
+            tlb_shootdown_in_progress: core::sync::atomic::AtomicBool::new(false),
             _pad2: [0; 7],
-            tlb_shootdown_addr: 0,
+            tlb_shootdown_addr: AtomicU64::new(0),
             current_process_raw: AtomicU64::new(0),
         }
     }

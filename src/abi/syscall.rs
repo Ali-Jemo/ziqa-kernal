@@ -40,6 +40,8 @@ pub fn abi_error_to_errno(e: &crate::abi::AbiError) -> u64 {
                 errno::EACCES
             } else if s.contains("EBADF") {
                 errno::EBADF
+            } else if s.contains("EFAULT") {
+                errno::EFAULT
             } else if s.contains("EBUSY") {
                 errno::EBUSY
             } else if s.contains("EEXIST") {
@@ -180,6 +182,11 @@ pub mod nr {
     /// Get GPU IPC channel ID
     /// args: (none) → channel_id / 0 (no GPU)
     pub const ZIQA_DEV_GET_GPU_CHAN: u64 = 1040;
+    /// Force-compress one user page on demand (lifecycle compression probe).
+    /// args: [user_addr] → 0 / -errno. Compresses the containing page, marks
+    /// its PTE COMPRESSED_BIT with PRESENT cleared; the next access
+    /// transparently decompresses via the compressed-page fault handler.
+    pub const ZIQA_MEM_COMPRESS_PAGE: u64 = 1050;
 
     // ── ZiqaKernel native capability syscalls (userspace libposix ABI) ────────
     /// Request a capability for a resource (e.g., File, Network).
@@ -301,8 +308,22 @@ pub fn dispatch_syscall(
             return Ok(0);
         }
         203 => {
-            // io_uring_submit(entry_ptr)
+            // io_uring_submit(entry_ptr): read one user SQE if provided, submit+process.
             let mut uring = crate::io::uring::IoUring::new(ctx.process.pid, 16);
+            let entry_ptr = ctx.args[0];
+            if entry_ptr != 0 && entry_ptr < crate::memory::USER_ADDR_MAX {
+                let nbytes = core::mem::size_of::<crate::io::uring::SqEntry>();
+                let mut buf = [0u8; core::mem::size_of::<crate::io::uring::SqEntry>()];
+                if crate::abi::usercopy::UserSliceRo::ro(entry_ptr, nbytes)
+                    .and_then(|s| s.copy_to_slice(&mut buf))
+                    .is_ok()
+                {
+                    let sqe = unsafe {
+                        core::ptr::read_unaligned(buf.as_ptr() as *const crate::io::uring::SqEntry)
+                    };
+                    let _ = uring.submit(sqe);
+                }
+            }
             let n = uring.process_requests();
             klog_syscall("io_uring_submit", n as u64);
             return Ok(n as u64);
@@ -459,8 +480,9 @@ pub fn dispatch_syscall(
             let envp_refs: alloc::vec::Vec<&[u8]> = envp_vec.iter().map(|a| a.as_slice()).collect();
 
             let pid = ctx.process.pid;
-            return match crate::process::scheduler::exec_process(pid, &buf, &argv_refs, &envp_refs)
-            {
+            return match crate::process::scheduler::exec_process(
+                pid, path_str, &buf, &argv_refs, &envp_refs,
+            ) {
                 Ok(()) => Ok(0),
                 Err(_) => Ok(-(errno::ENOENT as i64) as u64),
             };
@@ -535,10 +557,14 @@ pub fn dispatch_syscall(
         nr::ZIQA_DEV_PCI_FIND => return ziqa_dev_pci_find(ctx),
         nr::ZIQA_DEV_PCI_BAR => return ziqa_dev_pci_bar(ctx),
         nr::ZIQA_DEV_PCI_IRQ => return ziqa_dev_pci_irq(ctx),
+        nr::ZIQA_MEM_COMPRESS_PAGE => return ziqa_mem_compress_page(ctx),
 
         // ── SHM / IPC handlers ──
         nr::ZIQA_SHM_CREATE => {
             let size = ctx.args[0] as usize;
+            if size == 0 || size > 16 * 1024 * 1024 {
+                return Ok(-(errno::EINVAL as i64) as u64);
+            }
             let pid = ctx.process.pid;
             match crate::ipc::shm::SHM.lock().create(pid, size) {
                 Ok(id) => return Ok(id as u64),
@@ -1068,6 +1094,77 @@ fn ziqa_dev_pci_irq(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
     Ok(dev.interrupt_line as u64)
 }
 
+/// ZIQA_MEM_COMPRESS_PAGE (1050) — force-compress one user page on demand.
+///
+/// Mirrors the compression daemon's per-page sequence (read content, classify,
+/// compress, store keyed by this address space, clear PRESENT + set
+/// COMPRESSED_BIT, TLB flush) but for a single page chosen by the caller, so
+/// the lifecycle compression probe is deterministic instead of waiting for the
+/// daemon's scan. The physical frame is deliberately not freed (the frame
+/// allocator is bump-only; the daemon leaks it the same way).
+fn ziqa_mem_compress_page(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> {
+    use crate::memory::compression::fault::COMPRESSED_BIT;
+    use crate::memory::compression::{COMPRESSION_ENGINE, PAGE_STORE, classifier};
+    use x86_64::VirtAddr;
+    use x86_64::structures::paging::PageTableFlags;
+
+    let page_addr = VirtAddr::new(ctx.args[0] & !((crate::memory::PAGE_SIZE as u64) - 1));
+    if !crate::memory::verify_user_region(page_addr.as_u64(), crate::memory::PAGE_SIZE) {
+        return Ok(-(errno::EINVAL as i64) as u64);
+    }
+
+    // The syscall runs with the calling process's CR3 active, so walking CR3
+    // resolves this process's page table (shared kernel half included).
+    let entry = match crate::memory::paging::get_leaf_entry_mut(page_addr) {
+        Some(e) => e,
+        None => return Ok(-(errno::EINVAL as i64) as u64),
+    };
+    let flags = entry.flags();
+    if !flags.contains(PageTableFlags::PRESENT) || flags.contains(COMPRESSED_BIT) {
+        return Ok(-(errno::EINVAL as i64) as u64);
+    }
+    // Never compress kernel mappings. The kernel heap sits below the nominal
+    // user limit (0x4444_...), so without this a process could mark a kernel
+    // PTE compressed and corrupt the kernel on the next access.
+    if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+        return Ok(-(errno::EINVAL as i64) as u64);
+    }
+
+    let phys_addr = entry.addr();
+    let virt = crate::memory::paging::phys_offset() + phys_addr.as_u64();
+    let page_data =
+        unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>(), crate::memory::PAGE_SIZE) };
+    let classification = classifier::classify(page_data);
+    if !classification.should_compress {
+        return Ok(-(errno::ENOSPC as i64) as u64); // incompressible content
+    }
+    let compressed = match COMPRESSION_ENGINE.compress(page_data) {
+        Some(c) => c,
+        None => return Ok(-(errno::ENOSPC as i64) as u64),
+    };
+    let space = ctx
+        .process
+        .page_table_frame
+        .map(|f| f.start_address().as_u64())
+        .unwrap_or_else(|| crate::memory::compression::store::current_space());
+    if !PAGE_STORE.store_in(
+        space,
+        page_addr,
+        &compressed,
+        classification.recommended_tier,
+    ) {
+        return Ok(-(errno::ENOMEM as i64) as u64);
+    }
+
+    let mut new_flags = flags;
+    new_flags.remove(PageTableFlags::PRESENT);
+    new_flags.insert(COMPRESSED_BIT);
+    entry.set_addr(phys_addr, new_flags);
+    crate::memory::paging::smp_tlb_flush(page_addr);
+    klog_syscall("ziqa_mem_compress_page", page_addr.as_u64());
+    Ok(0)
+}
+
 #[inline(always)]
 fn klog_syscall(name: &'static str, val: u64) {
     crate::klog!(crate::klog::Level::Debug, "syscall {} -> {}", name, val);
@@ -1079,6 +1176,9 @@ fn ziqa_cap_request(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
     let kind_val = ctx.args[0];
     let path_ptr = ctx.args[1] as *const u8;
     let path_len = ctx.args[2] as usize;
+    if path_len > 4096 {
+        return Ok(-(errno::EINVAL as i64) as u64);
+    }
     let _flags = ctx.args[3] as u32;
     let kind = match kind_val {
         1 => ResourceKind::File,
@@ -1191,7 +1291,8 @@ fn ziqa_cap_read(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
 
     match desc.target {
         crate::process::FdTarget::Stdin => {
-            let mut buf = alloc::vec![0u8; count];
+            let rcount = count.min(1024 * 1024);
+            let mut buf = alloc::vec![0u8; rcount];
             let n = crate::drivers::keyboard::read_stdin(&mut buf);
             let user = UserSliceWo::wo(buf_ptr as u64, n)
                 .map_err(|_| crate::abi::AbiError::Other("EFAULT: cap_read stdin"))?;
@@ -1205,7 +1306,8 @@ fn ziqa_cap_read(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
                 None => return Ok(-(errno::EBADF as i64) as u64),
             };
 
-            let mut buf = alloc::vec![0u8; count];
+            let rcount = count.min(1024 * 1024);
+            let mut buf = alloc::vec![0u8; rcount];
             match crate::fs::vfs::VFS
                 .read()
                 .read_handle(&handle, &mut buf, offset)
@@ -1253,18 +1355,18 @@ fn ziqa_cap_write(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError>
 
     match desc.target {
         crate::process::FdTarget::Stdout | crate::process::FdTarget::Stderr => {
-            // ponytail: use UserSliceRo to safely read userspace buffer
-            let user = UserSliceRo::ro(buf_ptr as u64, count)
+            let wcount = count.min(1024 * 1024);
+            let user = UserSliceRo::ro(buf_ptr as u64, wcount)
                 .map_err(|_| crate::abi::AbiError::Other("EFAULT: cap_write stdout"))?;
-            let mut buf = alloc::vec![0u8; count];
+            let mut buf = alloc::vec![0u8; wcount];
             user.copy_to_slice(&mut buf)
                 .map_err(|_| crate::abi::AbiError::Other("EFAULT: cap_write stdout"))?;
             if let Ok(s) = core::str::from_utf8(&buf) {
                 crate::print!("{}", s);
-                klog_syscall("ziqa_cap_write(stdout)", count as u64);
-                Ok(count as u64)
+                klog_syscall("ziqa_cap_write(stdout)", wcount as u64);
+                Ok(wcount as u64)
             } else {
-                Ok(count as u64)
+                Ok(wcount as u64)
             }
         }
         crate::process::FdTarget::File(_) | crate::process::FdTarget::Scheme(_, _) => {
@@ -1273,8 +1375,9 @@ fn ziqa_cap_write(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError>
                 None => return Ok(-(errno::EBADF as i64) as u64),
             };
 
-            let mut buf = alloc::vec![0u8; count];
-            let user = UserSliceRo::ro(buf_ptr as u64, count)
+            let wcount = count.min(1024 * 1024);
+            let mut buf = alloc::vec![0u8; wcount];
+            let user = UserSliceRo::ro(buf_ptr as u64, wcount)
                 .map_err(|_| crate::abi::AbiError::Other("EFAULT: cap_write file"))?;
             user.copy_to_slice(&mut buf)
                 .map_err(|_| crate::abi::AbiError::Other("EFAULT: cap_write file"))?;

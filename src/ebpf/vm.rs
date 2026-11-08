@@ -1,10 +1,10 @@
+use crate::abi::syscall::SyscallContext;
 /// eBPF Virtual Machine for ZiqaKernel
 ///
 /// Interprets verified BPF bytecode.
 /// High performance is achieved by keeping everything in registers
 /// and avoiding unnecessary memory copies.
-use crate::ebpf::{op, helpers, BpfError, BpfInstruction, BpfResult};
-use crate::abi::syscall::SyscallContext;
+use crate::ebpf::{BpfError, BpfInstruction, BpfResult, helpers, op};
 
 pub struct BpfVm {
     pub registers: [u64; 11], // R0-R10
@@ -35,9 +35,13 @@ impl BpfVm {
     fn is_stack_ptr(&self, addr: u64, size: u64) -> bool {
         let lo = self.stack_start();
         let hi = self.stack_base;
-        if addr < lo { return false; }
+        if addr < lo {
+            return false;
+        }
         let end = addr.saturating_add(size);
-        if end < addr { return false; } // overflow
+        if end < addr {
+            return false;
+        } // overflow
         end <= hi
     }
 
@@ -96,19 +100,22 @@ impl BpfVm {
                         self.registers[dst] = self.registers[dst].wrapping_add(insn.imm as u64);
                     }
                     op::ALU_ADD_X => {
-                        self.registers[dst] = self.registers[dst].wrapping_add(self.registers[insn.src_reg() as usize]);
+                        self.registers[dst] = self.registers[dst]
+                            .wrapping_add(self.registers[insn.src_reg() as usize]);
                     }
                     op::ALU_SUB => {
                         self.registers[dst] = self.registers[dst].wrapping_sub(insn.imm as u64);
                     }
                     op::ALU_SUB_X => {
-                        self.registers[dst] = self.registers[dst].wrapping_sub(self.registers[insn.src_reg() as usize]);
+                        self.registers[dst] = self.registers[dst]
+                            .wrapping_sub(self.registers[insn.src_reg() as usize]);
                     }
                     op::ALU_MUL => {
                         self.registers[dst] = self.registers[dst].wrapping_mul(insn.imm as u64);
                     }
                     op::ALU_MUL_X => {
-                        self.registers[dst] = self.registers[dst].wrapping_mul(self.registers[insn.src_reg() as usize]);
+                        self.registers[dst] = self.registers[dst]
+                            .wrapping_mul(self.registers[insn.src_reg() as usize]);
                     }
                     op::ALU_DIV => {
                         if insn.imm == 0 {
@@ -145,13 +152,15 @@ impl BpfVm {
                         self.registers[dst] = self.registers[dst].wrapping_shl(insn.imm as u32);
                     }
                     op::ALU_LSH_X => {
-                        self.registers[dst] = self.registers[dst].wrapping_shl(self.registers[insn.src_reg() as usize] as u32);
+                        self.registers[dst] = self.registers[dst]
+                            .wrapping_shl(self.registers[insn.src_reg() as usize] as u32);
                     }
                     op::ALU_RSH => {
                         self.registers[dst] = self.registers[dst].wrapping_shr(insn.imm as u32);
                     }
                     op::ALU_RSH_X => {
-                        self.registers[dst] = self.registers[dst].wrapping_shr(self.registers[insn.src_reg() as usize] as u32);
+                        self.registers[dst] = self.registers[dst]
+                            .wrapping_shr(self.registers[insn.src_reg() as usize] as u32);
                     }
                     op::JMP_JA => {
                         pc = (pc as i32 + insn.off as i32) as usize;
@@ -197,19 +206,23 @@ impl BpfVm {
                         }
                     }
                     op::LDX_W => {
-                        let addr = self.registers[insn.src_reg() as usize].wrapping_add(insn.off as u64);
+                        let addr =
+                            self.registers[insn.src_reg() as usize].wrapping_add(insn.off as u64);
                         self.validate_mem_access(addr, 4)?;
                         self.registers[dst] = unsafe { *(addr as *const u32) } as u64;
                     }
                     op::LDX_DW => {
-                        let addr = self.registers[insn.src_reg() as usize].wrapping_add(insn.off as u64);
+                        let addr =
+                            self.registers[insn.src_reg() as usize].wrapping_add(insn.off as u64);
                         self.validate_mem_access(addr, 8)?;
                         self.registers[dst] = unsafe { *(addr as *const u64) };
                     }
                     op::STX_W => {
                         let addr = self.registers[dst].wrapping_add(insn.off as u64);
                         self.validate_mem_access(addr, 4)?;
-                        unsafe { *(addr as *mut u32) = self.registers[insn.src_reg() as usize] as u32 };
+                        unsafe {
+                            *(addr as *mut u32) = self.registers[insn.src_reg() as usize] as u32
+                        };
                     }
                     op::STX_DW => {
                         let addr = self.registers[dst].wrapping_add(insn.off as u64);
@@ -228,12 +241,21 @@ impl BpfVm {
                     }
                     op::CALL => {
                         match self.call_helper(insn.imm) {
-                            Err(BpfError::TailCall(prog_ptr)) => {
+                            Err(BpfError::TailCall(prog_handle)) => {
                                 tail_call_cnt += 1;
                                 if tail_call_cnt > MAX_TAIL_CALLS {
                                     return Err(BpfError::ExecutionError);
                                 }
-                                let next_prog = unsafe { &*(prog_ptr as *const crate::ebpf::attach::BpfProgram) };
+                                // prog_handle is a BPF_PROGRAMS registry id
+                                // (assigned by sys_bpf_prog_load), never a raw
+                                // pointer — a forged ProgArray entry resolves
+                                // to None here instead of an arbitrary deref.
+                                let next_prog = match crate::ebpf::attach::BPF_PROGRAMS
+                                    .get_static(prog_handle)
+                                {
+                                    Some(p) => p,
+                                    None => return Err(BpfError::ExecutionError),
+                                };
                                 program = &next_prog.instructions;
                                 continue 'exec;
                             }
@@ -255,11 +277,11 @@ impl BpfVm {
     }
 
     /// Execute a verified program with initial register values for tracing.
-    /// 
+    ///
     /// # Arguments
     /// * `program` - The BPF bytecode to execute
     /// * `ctx` - Syscall context to initialize registers R1-R7
-    /// 
+    ///
     /// Returns the value in R0 after execution (or error)
     pub fn execute_with_syscall_context(
         &mut self,
@@ -293,6 +315,15 @@ impl BpfVm {
                 let map_id = self.registers[1] as usize;
                 let key_ptr = self.registers[2];
                 if let Some(map) = crate::ebpf::map::BPF_MAPS.get(map_id) {
+                    // map.lookup dereferences key_ptr: only accept pointers
+                    // inside this VM's stack window, never arbitrary kernel
+                    // addresses supplied by the eBPF program.
+                    if self
+                        .validate_mem_access(key_ptr, map.key_size as u64)
+                        .is_err()
+                    {
+                        return Ok(0); // NULL, like a missing key
+                    }
                     map.lookup(key_ptr)
                 } else {
                     Ok(0)
@@ -303,6 +334,15 @@ impl BpfVm {
                 let key_ptr = self.registers[2];
                 let value_ptr = self.registers[3];
                 if let Some(map) = crate::ebpf::map::BPF_MAPS.get(map_id) {
+                    if self
+                        .validate_mem_access(key_ptr, map.key_size as u64)
+                        .is_err()
+                        || self
+                            .validate_mem_access(value_ptr, map.value_size as u64)
+                            .is_err()
+                    {
+                        return Ok(1); // EINVAL-style failure
+                    }
                     map.update(key_ptr, value_ptr)
                 } else {
                     Ok(1)
@@ -312,14 +352,18 @@ impl BpfVm {
                 let map_id = self.registers[1] as usize;
                 let key_ptr = self.registers[2];
                 if let Some(map) = crate::ebpf::map::BPF_MAPS.get(map_id) {
+                    if self
+                        .validate_mem_access(key_ptr, map.key_size as u64)
+                        .is_err()
+                    {
+                        return Ok(1);
+                    }
                     map.delete(key_ptr)
                 } else {
                     Ok(1)
                 }
             }
-            helpers::KTIME_GET_NS => {
-                Ok(crate::timer::uptime_ms() * 1_000_000)
-            }
+            helpers::KTIME_GET_NS => Ok(crate::timer::uptime_ms() * 1_000_000),
             helpers::GET_CURRENT_PID_TGID => {
                 use crate::arch::x86_64::per_cpu;
                 Ok(per_cpu::current_cpu().current_pid().map_or(0, |p| p.0))
@@ -338,7 +382,11 @@ impl BpfVm {
                     unsafe {
                         core::ptr::copy_nonoverlapping(comm.as_ptr(), buf as *mut u8, len);
                         if len < size && len < 512 {
-                            core::ptr::write_bytes((buf as *mut u8).add(len), 0, (size - len).min(512 - len));
+                            core::ptr::write_bytes(
+                                (buf as *mut u8).add(len),
+                                0,
+                                (size - len).min(512 - len),
+                            );
                         }
                     }
                 }
@@ -357,7 +405,11 @@ impl BpfVm {
                     && self.validate_mem_access(src_ptr, safe_size as u64).is_ok()
                 {
                     unsafe {
-                        core::ptr::copy_nonoverlapping(src_ptr as *const u8, dst_ptr as *mut u8, safe_size);
+                        core::ptr::copy_nonoverlapping(
+                            src_ptr as *const u8,
+                            dst_ptr as *mut u8,
+                            safe_size,
+                        );
                     }
                 }
                 Ok(0)
@@ -365,7 +417,16 @@ impl BpfVm {
             helpers::TRACE_PRINTK => {
                 let fmt_ptr = self.registers[1] as *const u8;
                 let fmt_size = self.registers[2] as usize;
-                // Safety: validate pointer and size
+                // fmt_ptr is program-controlled: only read inside the VM stack
+                // window, otherwise a crafted program prints arbitrary kernel
+                // memory to the console.
+                if self
+                    .validate_mem_access(self.registers[1], fmt_size.min(64) as u64)
+                    .is_err()
+                {
+                    return Ok(0);
+                }
+                // Safety: pointer and size validated against the stack window.
                 let bytes = unsafe { core::slice::from_raw_parts(fmt_ptr, fmt_size.min(64)) };
                 if let Ok(s) = core::str::from_utf8(bytes) {
                     crate::println!("[eBPF TRACE] {}", s);

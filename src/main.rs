@@ -265,15 +265,10 @@ fn init_services() {
                     );
                     println!(" ~ ZiqaFS ............................. mounted at /disk");
                 } else if !fat32_mounted {
-                    let ziqafs = ZiqaFs::format(disk.clone()).expect("Failed to format ZiqaFS");
-                    ziqa_kernel::fs::ziqafs::mount_into_vfs(&ziqafs);
-                    ziqa_kernel::fs::vfs::register_mount(
-                        &alloc::format!("/dev/{}", entry.name),
-                        "/disk",
-                        "ziqafs",
-                    );
+                    // No filesystem found: never auto-format. A boot must not
+                    // destroy existing disk contents; use `make fat-disk`.
                     println!(
-                        " ~ ZiqaFS ............................. formatted and mounted at /disk"
+                        " ~ ZiqaFS ............................. not detected (auto-formatting disabled)"
                     );
                 } else {
                     println!(
@@ -341,83 +336,79 @@ fn compatible_orbital_on_disk() -> Option<alloc::vec::Vec<u8>> {
 fn run_ul_test() {
     use alloc::vec::Vec;
 
-    let cmd = match ziqa_kernel::fs::vfs::VFS
+    let from_fat = ziqa_kernel::fs::vfs::VFS
         .read()
         .read_raw_all("/fat/ul-test.cmd")
-    {
-        Ok(v) => v,
-        Err(_) => {
-            println!("[UL] no ul-test.cmd on /fat");
-            return;
-        }
-    };
-    let text = core::str::from_utf8(&cmd).unwrap_or("");
-    // Quote-aware split: `prog "arg with spaces" 'literal $x'`.
-    let mut words: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
-    let mut cur = alloc::string::String::new();
-    let mut quote: u8 = 0;
-    let mut have = false;
-    for c in text.bytes() {
-        if quote != 0 {
-            if c == quote {
-                quote = 0;
+        .or_else(|_| {
+            ziqa_kernel::fs::vfs::VFS
+                .read()
+                .read_raw_all("/fat/UL-TEST.CMD")
+        });
+    let (file, bin, argv, envp) = if let Ok(cmd) = from_fat {
+        let text = core::str::from_utf8(&cmd).unwrap_or("");
+        let mut words: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+        let mut cur = alloc::string::String::new();
+        let mut quote: u8 = 0;
+        let mut have = false;
+        for c in text.bytes() {
+            if quote != 0 {
+                if c == quote {
+                    quote = 0;
+                } else {
+                    cur.push(c as char);
+                    have = true;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+                have = true;
+            } else if c.is_ascii_whitespace() {
+                if have {
+                    words.push(core::mem::take(&mut cur));
+                    have = false;
+                }
             } else {
                 cur.push(c as char);
                 have = true;
             }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-            have = true;
-        } else if c.is_ascii_whitespace() {
-            if have {
-                words.push(core::mem::take(&mut cur));
-                have = false;
+        }
+        if have {
+            words.push(cur);
+        }
+        let mut words = words.into_iter();
+        let file = match words.next() {
+            Some(f) if !f.is_empty() => f,
+            _ => return,
+        };
+        let path = alloc::format!("/fat/{}", file);
+        let bin = match ziqa_kernel::fs::vfs::VFS.read().read_raw_all(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("[UL] FAIL read {} err={:?}", path, e);
+                return;
             }
-        } else {
-            cur.push(c as char);
-            have = true;
+        };
+        let mut argv: Vec<Vec<u8>> = alloc::vec![file.as_bytes().to_vec()];
+        for w in words {
+            argv.push(w.into_bytes());
         }
-    }
-    if have {
-        words.push(cur);
-    }
-    let mut words = words.into_iter();
-    let file = match words.next() {
-        Some(f) if !f.is_empty() => f,
-        _ => return,
-    };
-
-    let path = alloc::format!("/fat/{}", file);
-    let bin = match ziqa_kernel::fs::vfs::VFS.read().read_raw_all(&path) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("[UL] FAIL read {} err={:?}", path, e);
-            println!(
-                "[UL] size({})={:?}",
-                path,
-                ziqa_kernel::fs::vfs::VFS.read().file_size(&path)
-            );
-            return;
+        let envp: Vec<Vec<u8>> = alloc::vec![
+            b"PATH=/:/fat:/bin".to_vec(),
+            b"HOME=/".to_vec(),
+            b"TERM=serial".to_vec(),
+            b"LD_LIBRARY_PATH=/fat/lib:/fat/bin".to_vec(),
+        ];
+        for e in ziqa_kernel::fs::vfs::VFS.read().list_dir("/fat") {
+            println!("[UL] fat: {}", e);
         }
+        (file, bin, argv, envp)
+    } else {
+        println!("[UL] cmd not on /fat; using embedded static musl test");
+        let file = alloc::string::String::from("ulpass.elf");
+        let bin = include_bytes!("../assets/ulpass.elf").to_vec();
+        let argv = alloc::vec![b"ulpass.elf".to_vec()];
+        let envp = alloc::vec![b"PATH=/".to_vec(), b"TERM=serial".to_vec()];
+        (file, bin, argv, envp)
     };
-    let mut argv: Vec<Vec<u8>> = alloc::vec![file.as_bytes().to_vec()];
-    for w in words {
-        argv.push(w.into_bytes());
-    }
-    let envp: Vec<Vec<u8>> = alloc::vec![
-        b"PATH=/:/fat:/bin".to_vec(),
-        b"HOME=/".to_vec(),
-        b"TERM=serial".to_vec(),
-        b"LD_LIBRARY_PATH=/fat/lib:/fat/bin".to_vec(),
-    ];
-    for e in ziqa_kernel::fs::vfs::VFS.read().list_dir("/fat") {
-        println!("[UL] fat: {}", e);
-    }
-    println!(
-        "[UL] size({})={:?}",
-        path,
-        ziqa_kernel::fs::vfs::VFS.read().file_size(&path)
-    );
     println!(
         "[UL] LOAD {} ({} bytes) argv={}",
         file,

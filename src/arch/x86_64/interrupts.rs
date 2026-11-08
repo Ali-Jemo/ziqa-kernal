@@ -25,7 +25,7 @@ fn notify_irq(vector: u8) {
     crate::scheme::irq::irq_trigger(vector, &[]);
     let mut waiters = IRQ_WAITERS.lock();
     if let Some(pid) = waiters.remove(&vector) {
-        crate::process::scheduler::wake_sleeping(1 << pid.0);
+        crate::process::scheduler::wake_pid(pid);
     }
 }
 
@@ -76,7 +76,18 @@ lazy_static! {
         idt[InterruptIndex::IpITlbShootdown as usize].set_handler_fn(ipi_tlb_shootdown_handler);
 
         // ── int 0x80 syscall gate ──
-        idt[SYSCALL_VECTOR as usize].set_handler_fn(syscall_handler);
+        // DPL must be Ring3, otherwise every user-mode `int 0x80` raises #GP
+        // instead of entering the kernel.
+        // Route int 0x80 through the asm stub: the extern "x86-interrupt"
+        // handler's epilogue restores RAX, discarding the syscall result.
+        unsafe extern "C" {
+            fn int80_entry();
+        }
+        unsafe {
+            idt[SYSCALL_VECTOR as usize]
+                .set_handler_addr(x86_64::VirtAddr::new(int80_entry as u64))
+                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+        }
 
         // ── Generic/Unhandled interrupt handlers ──
         for vector in 32..255 {
@@ -361,9 +372,14 @@ extern "x86-interrupt" fn page_fault_handler(
         terminate_current_user_process(-11);
     }
 
+    let cr3 = x86_64::registers::control::Cr3::read()
+        .0
+        .start_address()
+        .as_u64();
+    let pid = crate::process::scheduler::SCHEDULER.current_pid();
     println!(
-        "EXCEPTION: PAGE FAULT (Unresolved)\n  addr={:?}  code={:?}\n{:#?}",
-        fault_addr, error_code, frame
+        "EXCEPTION: PAGE FAULT (Unresolved)\n  pid={:?} cr3={:#x} addr={:?} code={:?} rip={:?} rsp={:?}",
+        pid, cr3, fault_addr, error_code, frame.instruction_pointer, frame.stack_pointer
     );
 
     loop {
@@ -389,11 +405,40 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     // Send EOI *before* schedule() — schedule() may context-switch away
     // and never return to this handler, leaving the APIC starved of EOI.
     send_eoi(InterruptIndex::Timer as u8);
+    // Drive the network stack from the timer so DHCP/RX progress without
+    // depending on the interactive shell looping on keyboard input. A real OS
+    // polls its net stack in the background; here the shell only calls
+    // poll_network() once before blocking on input, so DHCP never completes.
+    // poll_network() uses try_lock and is non-blocking, safe from IRQ context.
+    // MUST run BEFORE preempt_current() below: preempt→schedule() may
+    // context-switch away and never return to this handler, making any code
+    // placed after it unreachable.
+    #[cfg(feature = "net")]
+    if crate::arch::x86_64::per_cpu::current_cpu().cpu_id == 0 {
+        static NET_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if NET_TICK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+            crate::net::stack::poll_network();
+        }
+    }
     // Only preempt once the kernel has finished boot/init.
     if crate::arch::x86_64::per_cpu::current_cpu().cpu_id == 0
         && crate::process::scheduler::preemption_enabled()
     {
-        crate::process::scheduler::preempt_current();
+        // ponytail: a userspace process that has not yet made its first syscall
+        // has not executed past its first iretq-to-userspace (spawn entry or
+        // fork-return). Preempting in that window strands it forever (observed:
+        // rip frozen across every timer tick, zero syscalls). Skip preemption
+        // until its first syscall sets userspace_entered. This covers fork
+        // children (resume at fork-return RIP, not entry_point) without the
+        // starvation a cpu_state.rip check causes. Upgrade path: fix the
+        // first-switch resume path in schedule()/switch_context.
+        let at_user_entry = crate::process::scheduler::try_current_task(|p| {
+            p.abi == crate::process::AbiKind::LinuxElf && !p.userspace_entered
+        })
+        .unwrap_or(false);
+        if !at_user_entry {
+            crate::process::scheduler::preempt_current();
+        }
     }
 }
 
@@ -512,7 +557,8 @@ extern "x86-interrupt" fn syscall_handler(_frame: InterruptStackFrame) {
     .flatten()
     {
         crate::process::scheduler::SCHEDULER.notify_exit(exited_pid);
-        crate::process::scheduler::preempt_current();
+        // preempt_current() bails on non-Running state; reschedule explicitly.
+        crate::process::scheduler::SCHEDULER.schedule();
         loop {
             x86_64::instructions::interrupts::enable_and_hlt();
         }

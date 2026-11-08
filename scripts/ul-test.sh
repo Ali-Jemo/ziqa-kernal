@@ -27,9 +27,10 @@ if ! command -v zig >/dev/null; then
 fi
 
 echo "[ul-test] building kernel (feature ul-test)"
+KFEAT="${UL_KERNEL_FEATURES:-skip-self-tests orbital embed-orbital ul-test}"
 CARGO_MANIFEST_DIR="$ROOT" "$CARGO" bootimage --release --target "$TARGET" \
   --bin ziqa-kernel --no-default-features \
-  --features "skip-self-tests orbital embed-orbital ul-test"
+  --features "$KFEAT"
 
 echo "[ul-test] creating FAT image"
 rm -f "$DISK"

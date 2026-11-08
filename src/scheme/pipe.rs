@@ -18,7 +18,7 @@ pub struct Pipe {
 }
 
 pub struct PipeScheme {
-    pipes: Mutex<BTreeMap<usize, Arc<Pipe>>>,
+    pipes: Mutex<BTreeMap<usize, (crate::process::Pid, Arc<Pipe>)>>,
 }
 
 impl PipeScheme {
@@ -28,29 +28,34 @@ impl PipeScheme {
         }
     }
 
-    /// Create a new pipe pair (read_id, write_id)
-    /// In this simplified version, we return one ID and use flags to distinguish.
+    /// Create a new pipe (owned by current process).
     pub fn create_pipe(&self) -> usize {
         let id = PIPE_NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let owner = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
         let pipe = Arc::new(Pipe {
             queue: Mutex::new(VecDeque::new()),
             read_condition: WaitCondition::new(),
             write_condition: WaitCondition::new(),
         });
-        self.pipes.lock().insert(id, pipe);
+        self.pipes.lock().insert(id, (owner, pipe));
         id
+    }
+    fn get_owned(&self, id: usize) -> crate::scheme::SchemeResult<Arc<Pipe>> {
+        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let g = self.pipes.lock();
+        let (owner, pipe) = g.get(&id).ok_or(crate::abi::AbiError::Other("Invalid pipe ID"))?;
+        if *owner != cur && cur.0 != 0 { return Err(crate::abi::AbiError::PermissionDenied); }
+        Ok(pipe.clone())
     }
 }
 
 impl Scheme for PipeScheme {
     fn open(&self, _path: &str, _flags: usize) -> SchemeResult<usize> {
-        // For simplicity, opening "pipe:" creates a new pipe
         Ok(self.create_pipe())
     }
 
     fn read(&self, id: usize, buf: &mut [u8]) -> SchemeResult<usize> {
-        let pipe = self.pipes.lock().get(&id).cloned().ok_or(crate::abi::AbiError::Other("Invalid pipe ID"))?;
-        
+        let pipe = self.get_owned(id)?;
         loop {
             let mut queue = pipe.queue.lock();
             if !queue.is_empty() {
@@ -68,8 +73,7 @@ impl Scheme for PipeScheme {
     }
 
     fn write(&self, id: usize, buf: &[u8]) -> SchemeResult<usize> {
-        let pipe = self.pipes.lock().get(&id).cloned().ok_or(crate::abi::AbiError::Other("Invalid pipe ID"))?;
-        
+        let pipe = self.get_owned(id)?;
         let mut queue = pipe.queue.lock();
         // Simplified: unbounded pipe for now
         for &b in buf {
@@ -80,7 +84,12 @@ impl Scheme for PipeScheme {
     }
 
     fn close(&self, id: usize) -> SchemeResult<()> {
-        self.pipes.lock().remove(&id);
+        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let mut g = self.pipes.lock();
+        if let Some((owner, _)) = g.get(&id) {
+            if *owner != cur && cur.0 != 0 { return Err(crate::abi::AbiError::PermissionDenied); }
+        }
+        g.remove(&id);
         Ok(())
     }
 }

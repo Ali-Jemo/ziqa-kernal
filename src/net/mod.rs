@@ -21,7 +21,14 @@ pub struct Packet {
 impl Packet {
     pub fn new(src: &[u8]) -> Self {
         let mut data = [0u8; MTU];
+        #[cfg(feature = "zig-hotpaths")]
         let len = crate::zig_kernel_ops::packet_copy(&mut data, src);
+        #[cfg(not(feature = "zig-hotpaths"))]
+        let len = {
+            let len = src.len().min(MTU);
+            data[..len].copy_from_slice(&src[..len]);
+            len
+        };
         Self { data, len }
     }
 }
@@ -218,9 +225,20 @@ pub mod stack;
 
 pub static NET: Mutex<NetStack> = Mutex::new(NetStack::new());
 
-/// Initialize the network stack (registers loopback device)
+/// Initialize the network stack (registers loopback device, plus eth0 if a
+/// virtio-net device was probed during driver init).
 pub fn init() {
     NET.lock().add_device(NetDevice::loopback());
+    // Driver init already ran (init::init -> device_manager::scan); if a
+    // virtio-net NIC probed, VIRTIO_NET holds its MAC.
+    let mac = crate::drivers::virtio_net::VIRTIO_NET
+        .lock()
+        .as_ref()
+        .map(|n| n.mac());
+    if let Some(mac) = mac {
+        NET.lock().add_device(NetDevice::physical("eth0", mac));
+        crate::println!("[NET] eth0 registered (virtio-net)");
+    }
     crate::println!("[NET] Network stack initialized (lo registered)");
     stack::init();
 }
@@ -234,5 +252,24 @@ pub fn init() {
 /// ```
 #[inline]
 pub fn inet_checksum(data: &[u8]) -> u16 {
-    crate::zig_kernel_ops::inet_checksum(data)
+    #[cfg(feature = "zig-hotpaths")]
+    {
+        crate::zig_kernel_ops::inet_checksum(data)
+    }
+    #[cfg(not(feature = "zig-hotpaths"))]
+    {
+        // RFC 1071 one's-complement checksum.
+        let mut sum: u32 = 0;
+        let mut chunks = data.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if let [last] = chunks.remainder() {
+            sum += (*last as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
 }

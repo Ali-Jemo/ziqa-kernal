@@ -17,7 +17,9 @@ pub struct BlockHeader {
 }
 const _: () = assert!(core::mem::size_of::<BlockHeader>() == 4);
 
-pub const INODE_COUNT: u32 = 32;
+// 30 × 136 = 4080 bytes: the largest count that fits the single
+// INODE_TABLE_BLOCK. At 32 the last two inodes spilled into the journal block.
+pub const INODE_COUNT: u32 = 30;
 pub const INODE_SIZE: usize = 136;
 pub const ROOT_INODE: u32 = 1;
 

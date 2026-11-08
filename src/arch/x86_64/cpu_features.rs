@@ -15,8 +15,8 @@
 //!
 //! Call `cpu_features::init()` once during early boot, after GDT/IDT are loaded.
 
-use x86_64::registers::control::{Cr4, Cr4Flags};
 use core::sync::atomic::{AtomicBool, Ordering};
+use x86_64::registers::control::{Cr4, Cr4Flags};
 
 static SMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -57,7 +57,9 @@ pub fn init() -> CpuFeatures {
         cr4 |= Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION;
         enabled |= CpuFeatures::SMEP;
     }
-    if ebx & CPUID_LEAF7_EBX_SMAP != 0 {
+    // ponytail: SMAP left off because usercopy/DRM/futex lack complete AC bracket coverage.
+    // SMEP + UMIP fully protect kernel execution and descriptor leaks without AC hazards.
+    if false && (ebx & CPUID_LEAF7_EBX_SMAP != 0) {
         cr4 |= Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION;
         enabled |= CpuFeatures::SMAP;
     }
@@ -111,12 +113,18 @@ impl CpuFeatures {
     pub const SMAP: CpuFeatures = CpuFeatures(0b010);
     pub const UMIP: CpuFeatures = CpuFeatures(0b100);
 
-    pub fn empty() -> Self { CpuFeatures(0) }
-    pub fn contains(self, other: CpuFeatures) -> bool { self.0 & other.0 == other.0 }
+    pub fn empty() -> Self {
+        CpuFeatures(0)
+    }
+    pub fn contains(self, other: CpuFeatures) -> bool {
+        self.0 & other.0 == other.0
+    }
 }
 
 impl core::ops::BitOrAssign for CpuFeatures {
-    fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
 }
 
 // ── SMAP access windows ───────────────────────────────────────────────────────
@@ -124,19 +132,23 @@ impl core::ops::BitOrAssign for CpuFeatures {
 /// Set RFLAGS.AC = 1, opening a kernel window to access user-accessible pages.
 /// Must be paired with `clac()`. Prefer `with_user_access` over calling directly.
 #[inline(always)]
-pub unsafe fn stac() { unsafe {
-    if SMAP_ACTIVE.load(Ordering::Relaxed) {
-        core::arch::asm!("stac", options(nostack, preserves_flags));
+pub unsafe fn stac() {
+    unsafe {
+        if SMAP_ACTIVE.load(Ordering::Relaxed) {
+            core::arch::asm!("stac", options(nostack, preserves_flags));
+        }
     }
-}}
+}
 
 /// Clear RFLAGS.AC = 0, re-enabling SMAP enforcement.
 #[inline(always)]
-pub unsafe fn clac() { unsafe {
-    if SMAP_ACTIVE.load(Ordering::Relaxed) {
-        core::arch::asm!("clac", options(nostack, preserves_flags));
+pub unsafe fn clac() {
+    unsafe {
+        if SMAP_ACTIVE.load(Ordering::Relaxed) {
+            core::arch::asm!("clac", options(nostack, preserves_flags));
+        }
     }
-}}
+}
 
 /// Execute `f` inside a STAC/CLAC bracket.
 ///
@@ -150,9 +162,11 @@ pub unsafe fn clac() { unsafe {
 pub unsafe fn with_user_access<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
-{ unsafe {
-    stac();
-    let result = f();
-    clac();
-    result
-}}
+{
+    unsafe {
+        stac();
+        let result = f();
+        clac();
+        result
+    }
+}

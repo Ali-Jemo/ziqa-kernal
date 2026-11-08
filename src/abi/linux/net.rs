@@ -51,8 +51,9 @@ fn sys_bind(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let addr_ptr = ctx.args[1] as *const u8;
     let _addrlen = ctx.args[2] as usize;
 
+    let pid = ctx.process.pid.0;
     let mut socks = SOCKETS.lock();
-    let entry = match socks.get_mut(fd) {
+    let entry = match socks.get_mut(pid, fd) {
         Some(e) => e,
         None => return Ok((-9_i64) as u64), // -EBADF
     };
@@ -69,22 +70,24 @@ fn sys_bind(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// sys_listen(sockfd, backlog) → 0
 fn sys_listen(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let pid = ctx.process.pid.0;
     let fd = ctx.args[0] as usize;
     let backlog = ctx.args[1] as i32;
     let mut socks = SOCKETS.lock();
 
-    let domain = socks.get(fd).map(|e| e.domain);
+    let domain = socks.get(pid, fd).map(|e| e.domain);
     match domain {
         Some(SockDomain::Inet) => {
-            if let Err(e) = socks.tcp_listen(fd, backlog) {
+            if let Err(e) = socks.tcp_listen(pid, fd, backlog) {
                 crate::println!("[net] sys_listen failed: {}", e);
                 return Ok((-22_i64) as u64); // -EINVAL
             }
             Ok(0)
         }
         Some(_) => {
-            let entry = socks.get_mut(fd).unwrap();
-            entry.state = SocketState::Listening;
+            if let Some(entry) = socks.get_mut(pid, fd) {
+                entry.state = SocketState::Listening;
+            }
             Ok(0)
         }
         None => Ok((-9_i64) as u64), // -EBADF
@@ -93,6 +96,7 @@ fn sys_listen(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// sys_connect(sockfd, addr, addrlen) → 0 / -ECONNREFUSED / -EINPROGRESS
 fn sys_connect(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let pid = ctx.process.pid.0;
     let fd = ctx.args[0] as usize;
     let addr_ptr = ctx.args[1] as *const u8;
     let _addrlen = ctx.args[2] as usize;
@@ -104,15 +108,15 @@ fn sys_connect(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
     let mut socks = SOCKETS.lock();
 
-    // Validate socket exists and is not closed
-    let (domain, socktype) = match socks.get(fd) {
+    let (domain, socktype) = match socks.get(pid, fd) {
         Some(e) if e.state == SocketState::Closed => return Ok((-9_i64) as u64),
         Some(e) => (e.domain, e.socktype),
         None => return Ok((-9_i64) as u64),
     };
 
-    // Store remote address
-    socks.get_mut(fd).unwrap().remote_addr = Some(raw);
+    if let Some(e) = socks.get_mut(pid, fd) {
+        e.remote_addr = Some(raw);
+    }
 
     let is_local = raw.family == 1
         || (raw.family == 2 && raw.addr == [127, 0, 0, 1])
@@ -126,92 +130,86 @@ fn sys_connect(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 None => return Ok((-111_i64) as u64),
             },
         };
-        socks.get_mut(listener).unwrap().pending.push(fd);
-        socks.get_mut(fd).unwrap().state = SocketState::Connected;
+        if let Some(le) = socks.get_mut(listener.0, listener.1) {
+            le.pending.push((pid, fd));
+        }
+        if let Some(e) = socks.get_mut(pid, fd) {
+            e.state = SocketState::Connected;
+        }
         return Ok(0);
     }
 
     if domain == SockDomain::Inet && socktype == SockType::Stream {
         let addr = raw.addr;
         let port = raw.port;
-        // Drop lock before blocking connect
         drop(socks);
-        match SOCKETS.lock().tcp_connect(fd, addr, port) {
+        match SOCKETS.lock().tcp_connect(pid, fd, addr, port) {
             Ok(_) => Ok(0),
             Err(e) => {
                 crate::println!("[net] sys_connect failed: {}", e);
-                Ok((-111_i64) as u64) // -ECONNREFUSED
+                Ok((-111_i64) as u64)
             }
         }
     } else {
-        socks.get_mut(fd).unwrap().state = SocketState::Connected;
+        if let Some(e) = socks.get_mut(pid, fd) {
+            e.state = SocketState::Connected;
+        }
         Ok(0)
     }
 }
 
 /// sys_accept(sockfd, addr, addrlen) → new_fd / -EAGAIN
 fn sys_accept(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let pid = ctx.process.pid.0;
     let fd = ctx.args[0] as usize;
     let addr_ptr = ctx.args[1] as *mut u8;
     let addrlen_ptr = ctx.args[2] as *mut u32;
 
     let mut socks = SOCKETS.lock();
-    let entry = match socks.get_mut(fd) {
-        Some(e) => e,
+    let (is_listening, domain, socktype) = match socks.get(pid, fd) {
+        Some(e) => (e.state == SocketState::Listening, e.domain, e.socktype),
         None => return Ok((-9_i64) as u64), // -EBADF
     };
-    if entry.state != SocketState::Listening {
+    if !is_listening {
         return Ok((-22_i64) as u64); // -EINVAL
     }
 
-    // 1. Check for local pending connections (loopback/unix)
-    if let Some(client_fd) = entry.pending.pop() {
-        // Allocate a new fd in the calling process for the accepted socket
+    // 1. Local pending connections (loopback/unix)
+    let pending_client = socks.get_mut(pid, fd).and_then(|e| e.pending.pop());
+    if let Some(client_key) = pending_client {
         let accept_fd = match ctx.process.fds.alloc_file(b"socket:", 1) {
             Some(f) => f,
             None => return Ok((-24_i64) as u64), // -EMFILE
         };
-
-        // Register the new socket
-        socks.create(accept_fd, 2, 1, 0);
-
-        // Copy address info (avoid borrow conflicts with separate extraction)
-        let server_local = socks.get(fd).and_then(|s| s.local_addr);
-        let client_local = socks.get(client_fd).and_then(|s| s.local_addr);
-
-        // Set up the bidirectional pair
-        let acc_entry = socks.get_mut(accept_fd).unwrap();
-        acc_entry.state = SocketState::Connected;
-        acc_entry.paired = Some(client_fd);
-        acc_entry.local_addr = server_local;
-        acc_entry.remote_addr = client_local;
-
-        socks.get_mut(client_fd).unwrap().paired = Some(accept_fd);
-
+        socks.create(pid, accept_fd, 2, 1, 0);
+        let server_local = socks.get(pid, fd).and_then(|s| s.local_addr);
+        let client_local = socks.get(client_key.0, client_key.1).and_then(|s| s.local_addr);
+        let accept_key = (pid, accept_fd);
+        if let Some(acc) = socks.get_mut(pid, accept_fd) {
+            acc.state = SocketState::Connected;
+            acc.paired = Some(client_key);
+            acc.local_addr = server_local;
+            acc.remote_addr = client_local;
+        }
+        if let Some(c) = socks.get_mut(client_key.0, client_key.1) {
+            c.paired = Some(accept_key);
+        }
         return Ok(accept_fd as u64);
     }
 
-    // 2. Check for smoltcp connections (real network)
-    if entry.domain == SockDomain::Inet && entry.socktype == SockType::Stream {
-        // Drop lock before FD allocation to avoid potential deadlocks
+    // 2. smoltcp connections
+    if domain == SockDomain::Inet && socktype == SockType::Stream {
         drop(socks);
         let accept_fd = match ctx.process.fds.alloc_file(b"socket:", 1) {
             Some(f) => f,
-            None => return Ok((-24_i64) as u64), // -EMFILE
+            None => return Ok((-24_i64) as u64),
         };
-
         let mut socks = SOCKETS.lock();
-        socks.create(accept_fd, 2, 1, 0); // AF_INET, SOCK_STREAM
-
-        match socks.tcp_accept(fd, accept_fd) {
+        socks.create(pid, accept_fd, 2, 1, 0);
+        match socks.tcp_accept(pid, fd, accept_fd) {
             Ok((addr, port)) => {
                 if !addr_ptr.is_null() {
-                    let sa = SockAddrInet {
-                        family: 2,
-                        port,
-                        addr,
-                        zero: [0; 8],
-                    };
+                    let sa = SockAddrInet { family: 2, port, addr, zero: [0; 8] };
                     write_sockaddr(addr_ptr, sa)?;
                 }
                 if !addrlen_ptr.is_null() {
@@ -220,17 +218,12 @@ fn sys_accept(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 Ok(accept_fd as u64)
             }
             Err(e) => {
-                // If it's just EAGAIN, clean up the pre-allocated FD and return error
-                socks.remove(accept_fd);
-                if e == "EAGAIN" {
-                    Ok((-11_i64) as u64) // -EAGAIN
-                } else {
-                    Ok((-22_i64) as u64) // -EINVAL
-                }
+                socks.remove(pid, accept_fd);
+                if e == "EAGAIN" { Ok((-11_i64) as u64) } else { Ok((-22_i64) as u64) }
             }
         }
     } else {
-        Ok((-11_i64) as u64) // -EAGAIN
+        Ok((-11_i64) as u64)
     }
 }
 

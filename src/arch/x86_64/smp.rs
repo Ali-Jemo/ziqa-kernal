@@ -2,12 +2,12 @@ use crate::arch::x86_64::apic;
 use crate::arch::x86_64::per_cpu;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use x86_64::PhysAddr;
+use x86_64::VirtAddr;
 use x86_64::instructions::interrupts;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::mapper::MapToError;
-use x86_64::structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB};
-use x86_64::PhysAddr;
-use x86_64::VirtAddr;
+use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB};
 
 pub const TRAMPOLINE_PHYS: u64 = 0x7000;
 pub const TRAMPOLINE_PAGE: u64 = 0x7000;
@@ -110,7 +110,10 @@ static _AP_BOOT_ERROR: AtomicBool = AtomicBool::new(false);
 
 pub fn boot_aps(acpi_info: &crate::drivers::acpi::AcpiInfo) {
     if acpi_info.processor_count <= 1 {
-        crate::klog!(crate::klog::Level::Info, "SMP: only 1 processor, skipping AP boot");
+        crate::klog!(
+            crate::klog::Level::Info,
+            "SMP: only 1 processor, skipping AP boot"
+        );
         return;
     }
 
@@ -142,6 +145,19 @@ pub fn boot_aps(acpi_info: &crate::drivers::acpi::AcpiInfo) {
         fill_boot_info(cr3_val, per_cpu_ptr as *const _ as u64, stack, cpu_id);
 
         start_ap(apic_id, (TRAMPOLINE_PAGE >> 12) as u8, cpu_id);
+
+        // The next AP must not overwrite the shared trampoline's boot info
+        // until this AP has consumed it and completed initialization.
+        for _ in 0..10_000_000 {
+            if APS_READY.load(Ordering::Acquire) >= cpu_id {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if APS_READY.load(Ordering::Acquire) < cpu_id {
+            crate::println!("[SMP] AP {} startup timed out", cpu_id);
+            return;
+        }
     }
 
     let total_aps = apic_ids.len() as u32;
@@ -282,7 +298,9 @@ fn identity_map_page(phys: u64) -> Result<(), &'static str> {
     let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
 
     let mut mapper_guard = crate::memory::paging::KERNEL_MAPPER.lock();
-    let mapper = mapper_guard.as_mut().ok_or("KERNEL_MAPPER not initialized")?;
+    let mapper = mapper_guard
+        .as_mut()
+        .ok_or("KERNEL_MAPPER not initialized")?;
     let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
     let fa = fa_guard.as_mut().ok_or("FRAME_ALLOCATOR not initialized")?;
 
@@ -293,7 +311,11 @@ fn identity_map_page(phys: u64) -> Result<(), &'static str> {
         }
         Err(MapToError::PageAlreadyMapped(_)) => Ok(()),
         Err(e) => {
-            crate::klog!(crate::klog::Level::Warn, "SMP: identity map failed: {:?}", e);
+            crate::klog!(
+                crate::klog::Level::Warn,
+                "SMP: identity map failed: {:?}",
+                e
+            );
             Err("identity map failed")
         }
     }
@@ -318,23 +340,25 @@ fn start_ap(apic_id: u32, vector: u8, cpu_idx: u32) {
     crate::klog!(
         crate::klog::Level::Info,
         "SMP: INIT-SIPI-SIPI sent to APIC {} (vector {:#x}), cpu_idx {}",
-        apic_id, vector, cpu_idx,
+        apic_id,
+        vector,
+        cpu_idx,
     );
 }
 
 fn allocate_ap_stack() -> u64 {
     const STACK_SIZE: usize = 16384;
-    let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
-    let fa = fa_guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
-    let frame = fa.allocate_frame().expect("out of memory for AP stack");
-    drop(fa_guard);
+    const STACK_PAGES: usize = STACK_SIZE / 4096;
+    // A single 4KiB frame cannot hold a 16KiB stack: the zeroing below wrote
+    // over three unrelated frames. Allocate (and zero) one contiguous run.
+    let phys = crate::memory::frame_allocator::allocate_contiguous_frames(STACK_PAGES)
+        .expect("out of memory for AP stack");
 
-    let phys = frame.start_address().as_u64();
     let po = get_phys_offset();
     unsafe {
-        core::ptr::write_bytes((po + phys) as *mut u8, 0, STACK_SIZE);
+        core::ptr::write_bytes((po + phys.as_u64()) as *mut u8, 0, STACK_SIZE);
     }
-    phys + STACK_SIZE as u64
+    po + phys.as_u64() + STACK_SIZE as u64
 }
 
 fn get_phys_offset() -> u64 {
@@ -350,10 +374,21 @@ fn get_phys_offset() -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ap_entry() -> ! {
     let cpu = per_cpu::current_cpu();
-
-    interrupts::enable();
-
     let cpu_id = cpu.cpu_id;
+
+    // Per-CPU descriptor/exception tables before any interrupt/exception.
+    crate::arch::x86_64::gdt::init_ap();
+    crate::arch::x86_64::interrupts::init_idt();
+    // EFER.SCE / STAR / LSTAR / SFMASK are per-core MSRs: without them the
+    // first `syscall` from a user task on this AP takes #UD.
+    crate::arch::x86_64::switch::init_syscalls();
+    unsafe {
+        use x86_64::registers::control::{Cr4, Cr4Flags};
+        let mut cr4 = Cr4::read();
+        cr4 |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE;
+        Cr4::write(cr4);
+    }
+
     crate::klog!(
         crate::klog::Level::Info,
         "SMP: AP {} (APIC ID {}) online",
@@ -361,13 +396,12 @@ pub extern "C" fn ap_entry() -> ! {
         cpu.apic_id,
     );
 
-    crate::arch::x86_64::gdt::init_ap();
-
     apic::enable();
     let _ = apic::calibrate_timer(10);
     apic::start_periodic_timer(apic::read_lapic(apic::LAPIC_TIMER_CURCNT));
 
     APS_READY.fetch_add(1, Ordering::Release);
+    interrupts::enable();
 
     ap_idle_loop()
 }
@@ -408,9 +442,10 @@ pub fn tlb_shootdown_all(addr: u64) {
 
     for id in 0..cpu_count {
         if id != this_id {
-            if let Some(cpu) = per_cpu::per_cpu_by_id_mut(id) {
-                cpu.tlb_shootdown_in_progress = true;
-                cpu.tlb_shootdown_addr = addr;
+            if let Some(cpu) = per_cpu::per_cpu_by_id(id) {
+                cpu.tlb_shootdown_addr.store(addr, Ordering::Release);
+                cpu.tlb_shootdown_in_progress.store(true, Ordering::Release);
+                core::sync::atomic::fence(Ordering::SeqCst);
                 apic::send_ipi_fixed(cpu.apic_id, apic::IPI_TLB_SHOOTDOWN_VECTOR);
             }
         }
@@ -419,7 +454,7 @@ pub fn tlb_shootdown_all(addr: u64) {
     for id in 0..cpu_count {
         if id != this_id {
             if let Some(cpu) = per_cpu::per_cpu_by_id(id) {
-                while cpu.tlb_shootdown_in_progress {
+                while cpu.tlb_shootdown_in_progress.load(Ordering::Acquire) {
                     core::hint::spin_loop();
                 }
             }
@@ -432,13 +467,17 @@ pub fn tlb_shootdown_page(addr: u64) {
 }
 
 pub fn handle_tlb_shootdown() {
-    let addr = per_cpu::current_cpu().tlb_shootdown_addr;
+    let addr = per_cpu::current_cpu()
+        .tlb_shootdown_addr
+        .load(Ordering::Acquire);
     if addr == 0 {
         x86_64::instructions::tlb::flush_all();
     } else {
         x86_64::instructions::tlb::flush(VirtAddr::new(addr));
     }
-    per_cpu::current_cpu_mut().tlb_shootdown_in_progress = false;
+    per_cpu::current_cpu()
+        .tlb_shootdown_in_progress
+        .store(false, Ordering::Release);
 }
 
 pub fn handle_reschedule_ipi() {

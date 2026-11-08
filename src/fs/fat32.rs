@@ -441,10 +441,25 @@ impl File for Fat32File {
 
         let mut copied = 0;
         let mut intra = skip;
-        for chunk in chain.chunks(64) {
-            let sector = self.bpb.cluster_to_sector(chunk[0]);
-            let nsectors = chunk.len() * (self.bpb.sectors_per_cluster as usize);
-            let nbytes = chunk.len() * bpc;
+        let mut i = 0;
+        // Batch at most 64 clusters (32 KiB at 512 B/cluster) per transfer:
+        // correctness comes from the contiguity check, but an uncapped run
+        // would allocate the whole remaining file on the kernel heap.
+        const MAX_READ_BATCH_CLUSTERS: usize = 64;
+        while i < chain.len() && copied < to_read {
+            let run_start = i;
+            while i + 1 < chain.len()
+                && chain[i + 1] == chain[i] + 1
+                && (i + 1 - run_start) < MAX_READ_BATCH_CLUSTERS
+            {
+                i += 1;
+            }
+            let run_len = i + 1 - run_start;
+            i += 1;
+
+            let sector = self.bpb.cluster_to_sector(chain[run_start]);
+            let nsectors = run_len * (self.bpb.sectors_per_cluster as usize);
+            let nbytes = run_len * bpc;
             let mut batch = vec![0u8; nbytes];
             if !read_sectors_retry(&*self.disk, sector, nsectors as u32, &mut batch) {
                 return Err(AbiError::Other("FAT32 read I/O error"));
@@ -471,6 +486,8 @@ impl File for Fat32File {
             self.bpb.bytes_per_sector,
             self.bpb.sectors_per_cluster
         );
+        // Serialize FAT/directory/cluster mutations with other FAT32 operations.
+        let _fat32_guard = FAT32.lock();
         let new_size = self.file_size.max((offset + buf.len()) as u32);
         let bytes_per_cluster =
             (self.bpb.sectors_per_cluster as usize) * (self.bpb.bytes_per_sector as usize);
@@ -1198,6 +1215,16 @@ pub fn rmdir_on_disk(path: &str) -> Result<(), &'static str> {
         .read_sectors(sector, fs.bpb.sectors_per_cluster as u32, &mut cluster_buf)
         .map_err(|_| "Failed to read directory sector")?;
 
+    // Mark preceding LFN entries (same cluster) and the short entry deleted.
+    let mut off = entry_offset;
+    while off >= 32 {
+        off -= 32;
+        if cluster_buf[off + 11] == ATTR_LFN && cluster_buf[off] != 0xE5 {
+            cluster_buf[off] = 0xE5;
+        } else {
+            break;
+        }
+    }
     cluster_buf[entry_offset] = 0xE5;
 
     fs.disk
@@ -1316,6 +1343,16 @@ pub fn unlink_on_disk(path: &str) -> Result<(), &'static str> {
         .read_sectors(sector, fs.bpb.sectors_per_cluster as u32, &mut cluster_buf)
         .map_err(|_| "Failed to read directory sector")?;
 
+    // Mark preceding LFN entries (same cluster) and the short entry deleted.
+    let mut off = entry_offset;
+    while off >= 32 {
+        off -= 32;
+        if cluster_buf[off + 11] == ATTR_LFN && cluster_buf[off] != 0xE5 {
+            cluster_buf[off] = 0xE5;
+        } else {
+            break;
+        }
+    }
     cluster_buf[entry_offset] = 0xE5;
 
     fs.disk

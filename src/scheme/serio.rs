@@ -22,6 +22,7 @@ enum HandleKind {
 
 #[derive(Clone, Copy)]
 struct Handle {
+    owner: crate::process::Pid,
     kind: HandleKind,
 }
 
@@ -66,19 +67,24 @@ impl Scheme for SerioScheme {
             return Err(AbiError::Other("InvalidPath"));
         };
 
+        let owner = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
         let mut handles = HANDLES.lock();
         let mut next_handle = NEXT_HANDLE.lock();
         let handle = *next_handle;
         *next_handle += 1;
-        handles.insert(handle, Handle { kind });
+        handles.insert(handle, Handle { owner, kind });
         Ok(handle)
     }
 
     fn read(&self, id: usize, buf: &mut [u8]) -> SchemeResult<usize> {
+        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
         let handle = {
             let handles = HANDLES.lock();
-            handles.get(&id).copied().ok_or(AbiError::Other("BadFileDescriptor"))?
+            *handles.get(&id).ok_or(AbiError::Other("BadFileDescriptor"))?
         };
+        if handle.owner != cur && cur.0 != 0 {
+            return Err(AbiError::PermissionDenied);
+        }
 
         let HandleKind::Device(index) = handle.kind else {
             return Err(AbiError::Other("InvalidPath"));
@@ -110,10 +116,14 @@ impl Scheme for SerioScheme {
     }
 
     fn write(&self, id: usize, buf: &[u8]) -> SchemeResult<usize> {
+        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
         let handle = {
             let handles = HANDLES.lock();
-            handles.get(&id).copied().ok_or(AbiError::Other("BadFileDescriptor"))?
+            *handles.get(&id).ok_or(AbiError::Other("BadFileDescriptor"))?
         };
+        if handle.owner != cur && cur.0 != 0 {
+            return Err(AbiError::PermissionDenied);
+        }
 
         match handle.kind {
             HandleKind::Device(index) => {
@@ -135,7 +145,11 @@ impl Scheme for SerioScheme {
     }
 
     fn close(&self, id: usize) -> SchemeResult<()> {
+        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
         let mut handles = HANDLES.lock();
+        if let Some(h) = handles.get(&id) {
+            if h.owner != cur && cur.0 != 0 { return Err(AbiError::PermissionDenied); }
+        }
         handles.remove(&id);
         Ok(())
     }

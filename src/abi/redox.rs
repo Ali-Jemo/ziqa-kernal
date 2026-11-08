@@ -13,10 +13,10 @@
 //! same numbers as Linux x86_64 and are delegated to the Linux ABI
 //! handler modules for shared implementation.
 
-use crate::abi::{AbiError, AbiPlugin};
-use crate::process::{AbiKind, Process};
 use crate::abi::syscall::SyscallContext;
+use crate::abi::{AbiError, AbiPlugin};
 use crate::println;
+use crate::process::{AbiKind, Process};
 
 /// Redox syscall numbers (from Redox kernel syscall crate)
 mod nr {
@@ -74,7 +74,7 @@ impl AbiPlugin for RedoxAbiPlugin {
             let fd = ctx.args[0] as usize;
             let buf_addr = ctx.args[1];
             let buf_len = ctx.args[2] as usize;
-            
+
             let path = ctx.process.fds.path_of(fd);
             match path {
                 Some(p) => {
@@ -291,12 +291,19 @@ fn parse_orbital_window_geometry(path: &str) -> Option<(usize, usize, usize, usi
     Some((x, y, w, h))
 }
 
-
 fn redox_map_flags_to_region_flags(flags: usize) -> crate::memory::paging::MemoryRegionFlags {
     let has_prot = flags & (REDOX_MAP_PROT_EXEC | REDOX_MAP_PROT_WRITE | REDOX_MAP_PROT_READ) != 0;
     crate::memory::paging::MemoryRegionFlags {
-        readable: if has_prot { flags & REDOX_MAP_PROT_READ != 0 } else { true },
-        writable: if has_prot { flags & REDOX_MAP_PROT_WRITE != 0 } else { true },
+        readable: if has_prot {
+            flags & REDOX_MAP_PROT_READ != 0
+        } else {
+            true
+        },
+        writable: if has_prot {
+            flags & REDOX_MAP_PROT_WRITE != 0
+        } else {
+            true
+        },
         executable: flags & REDOX_MAP_PROT_EXEC != 0,
         user_accessible: true,
         copy_on_write: false,
@@ -382,7 +389,12 @@ fn handle_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         },
         F_GETFD => Ok(0),
         F_SETFD => Ok(0),
-        F_GETFL => Ok(ctx.process.fds.get(fd).map(|desc| desc.flags as u64).unwrap_or(0)),
+        F_GETFL => Ok(ctx
+            .process
+            .fds
+            .get(fd)
+            .map(|desc| desc.flags as u64)
+            .unwrap_or(0)),
         F_SETFL => {
             if let Some(desc) = ctx.process.fds.get_mut(fd) {
                 desc.flags = arg as u32;
@@ -394,11 +406,11 @@ fn handle_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 }
 
 fn map_redox_anonymous(ctx: &mut SyscallContext, map: RedoxMap) -> Result<u64, AbiError> {
-    if !ctx
-        .process
-        .capabilities
-        .has_permission(crate::capability::ResourceKind::Memory, true, false)
-    {
+    if !ctx.process.capabilities.has_permission(
+        crate::capability::ResourceKind::Memory,
+        true,
+        false,
+    ) {
         return Err(AbiError::PermissionDenied);
     }
 
@@ -413,6 +425,15 @@ fn map_redox_anonymous(ctx: &mut SyscallContext, map: RedoxMap) -> Result<u64, A
         crate::memory::VirtAddr::new(ctx.process.mmap_bump)
     };
     let base = if fixed && map.address != 0 {
+        // Never allow fixed mappings into kernel/higher-half space.
+        let end = start_hint
+            .as_u64()
+            .checked_add(size as u64)
+            .unwrap_or(u64::MAX);
+        if start_hint.as_u64() >= crate::memory::USER_ADDR_MAX || end > crate::memory::USER_ADDR_MAX
+        {
+            return Ok(neg_errno(ERR_EINVAL));
+        }
         if !crate::process::vma::is_range_free(&ctx.process.vmas, start_hint, size) {
             return Ok(neg_errno(ERR_EEXIST));
         }
@@ -463,7 +484,10 @@ fn handle_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
 
     let path_ptr = ctx.args[1];
-    let path_len = (ctx.args[2] as usize).min(4096);
+    let path_len = ctx.args[2] as usize;
+    if path_len > 4096 {
+        return Err(AbiError::Other("EINVAL"));
+    }
     let flags = ctx.args[3] as usize;
     let mut path_buf = alloc::vec![0u8; path_len];
     crate::abi::usercopy::UserSliceRo::ro(path_ptr, path_len)?.copy_to_slice(&mut path_buf)?;
@@ -487,7 +511,10 @@ fn handle_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         alloc::string::String::from(path_str)
     };
 
-    if let Some(result) = crate::fs::vfs::VFS.read().handle_scheme(&translated_path, flags) {
+    if let Some(result) = crate::fs::vfs::VFS
+        .read()
+        .handle_scheme(&translated_path, flags)
+    {
         return match result {
             Ok(id) => {
                 let fd = ctx
@@ -541,7 +568,10 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         if let crate::process::FdTarget::Scheme(_, handle_id) = desc.target {
             if let Some(path_bytes) = ctx.process.fds.path_of(fd) {
                 if let Ok(path) = core::str::from_utf8(path_bytes) {
-                    if path.starts_with("orbital:") || path.starts_with("display:") || path.starts_with("display_v2:") {
+                    if path.starts_with("orbital:")
+                        || path.starts_with("display:")
+                        || path.starts_with("display_v2:")
+                    {
                         let windows = crate::scheme::orbital_bridge::WINDOWS.lock();
                         if let Some(w) = windows.get(&handle_id) {
                             shm_id_opt = Some(w.lock().shm_id);
@@ -557,7 +587,11 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             let res = crate::ipc::shm::SHM.lock().attach(shm_id, ctx.process.pid);
             match res {
                 Ok(vaddr) => {
-                    let size = crate::ipc::shm::SHM.lock().get_region(shm_id).map(|r| r.size).unwrap_or(0);
+                    let size = crate::ipc::shm::SHM
+                        .lock()
+                        .get_region(shm_id)
+                        .map(|r| r.size)
+                        .unwrap_or(0);
                     ctx.process.add_region(crate::process::vma::Vma {
                         start: crate::memory::VirtAddr::new(vaddr),
                         end: crate::memory::VirtAddr::new(vaddr + size as u64),
@@ -574,17 +608,26 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                         file_size: 0,
                         bco_hook: None,
                     });
-                    println!("[SYS_FMAP] SUCCESS: attached window shm_id={} at user address {:#x}", shm_id, vaddr);
+                    println!(
+                        "[SYS_FMAP] SUCCESS: attached window shm_id={} at user address {:#x}",
+                        shm_id, vaddr
+                    );
                     return Ok(vaddr);
                 }
                 Err(crate::abi::AbiError::Other("SHM slot already mapped")) => {
                     // Statically, the virtual address slot for a shm_id is 0x8000_0000 + (id * 16MB)
                     let vaddr = 0x8000_0000 + (shm_id as u64 * 0x100_0000);
-                    println!("[SYS_FMAP] SUCCESS: window shm_id={} already attached; returning existing address {:#x}", shm_id, vaddr);
+                    println!(
+                        "[SYS_FMAP] SUCCESS: window shm_id={} already attached; returning existing address {:#x}",
+                        shm_id, vaddr
+                    );
                     return Ok(vaddr);
                 }
                 Err(e) => {
-                    println!("[SYS_FMAP] ERROR: failed to attach window shm_id={}: {:?}", shm_id, e);
+                    println!(
+                        "[SYS_FMAP] ERROR: failed to attach window shm_id={}: {:?}",
+                        shm_id, e
+                    );
                     return Ok(neg_errno(ERR_ENOMEM));
                 }
             }
@@ -598,7 +641,10 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         .or_else(|| crate::drivers::framebuffer::get_bga_fb_info())
     {
         Some(info) => {
-            println!("[SYS_FMAP] fb_info: virt={:#x} {}x{} {}bpp", info.0, info.1, info.2, info.3);
+            println!(
+                "[SYS_FMAP] fb_info: virt={:#x} {}x{} {}bpp",
+                info.0, info.1, info.2, info.3
+            );
             info
         }
         None => {
@@ -626,7 +672,10 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
     }
 
-    println!("[SYS_FMAP] phys={:#x} size={} ({} pages)", fb_phys, map_size, page_count);
+    println!(
+        "[SYS_FMAP] phys={:#x} size={} ({} pages)",
+        fb_phys, map_size, page_count
+    );
 
     let fb_user_virt = if map.address != 0 {
         map.address as u64
@@ -642,7 +691,10 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let offset = crate::memory::paging::phys_offset();
     let mut mapper = match ctx.process.page_table_frame {
         Some(pt_frame) => {
-            println!("[SYS_FMAP] page_table_frame: {:#x}", pt_frame.start_address().as_u64());
+            println!(
+                "[SYS_FMAP] page_table_frame: {:#x}",
+                pt_frame.start_address().as_u64()
+            );
             let l4_virt = offset + pt_frame.start_address().as_u64();
             let l4 = unsafe { &mut *(l4_virt.as_mut_ptr()) };
             unsafe { OffsetPageTable::new(l4, offset) }
@@ -655,9 +707,8 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // ponytail: Write-Combining (WC) for framebuffer. Bit 7 = PAT in leaf PTEs.
     // PAT index 1 (bit7=1,PCD=0,PWT=0) = WC. UC would trap every pixel write to QEMU.
     // We map without HUGE_PAGE first (set_frame asserts it), then add PAT bit via update_flags.
-    let base_flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::USER_ACCESSIBLE;
+    let base_flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
 
     let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
     let fa = match fa_guard.as_mut() {
@@ -670,7 +721,8 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
     for i in 0..page_count {
         let page = Page::<Size4KiB>::containing_address(user_start + (i * 4096) as u64);
-        let frame = PhysFrame::containing_address(x86_64::PhysAddr::new(fb_phys + (i * 4096) as u64));
+        let frame =
+            PhysFrame::containing_address(x86_64::PhysAddr::new(fb_phys + (i * 4096) as u64));
         let result = unsafe { mapper.map_to(page, frame, base_flags, fa) };
         match result {
             Ok(mapping) => mapping.flush(),
@@ -687,7 +739,10 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     for i in 0..page_count {
         let page = Page::<Size4KiB>::containing_address(user_start + (i * 4096) as u64);
         if let Err(e) = unsafe { mapper.update_flags(page, wc_flags) } {
-            println!("[SYS_FMAP] WARNING: WC flag update failed for page {}: {:?}", i, e);
+            println!(
+                "[SYS_FMAP] WARNING: WC flag update failed for page {}: {:?}",
+                i, e
+            );
         }
     }
 

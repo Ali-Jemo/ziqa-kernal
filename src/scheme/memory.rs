@@ -13,6 +13,7 @@ pub enum MemoryType {
 }
 
 pub struct HandleState {
+    pub owner: crate::process::Pid,
     pub mem_type: MemoryType,
     pub offset: u64,
 }
@@ -20,6 +21,18 @@ pub struct HandleState {
 pub struct MemoryScheme {
     next_id: core::sync::atomic::AtomicUsize,
     handles: Mutex<BTreeMap<usize, HandleState>>,
+}
+
+impl MemoryScheme {
+    fn owner_ok(&self, id: usize) -> SchemeResult<MemoryType> {
+        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let h = self.handles.lock();
+        let st = h.get(&id).ok_or(AbiError::Other("Invalid descriptor"))?;
+        if st.owner != cur && cur.0 != 0 {
+            return Err(AbiError::PermissionDenied);
+        }
+        Ok(st.mem_type)
+    }
 }
 
 impl MemoryScheme {
@@ -46,65 +59,60 @@ impl Scheme for MemoryScheme {
             _ => return Err(AbiError::Other("Invalid memory type")),
         };
 
+        let owner = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
         let id = self.next_id.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.handles.lock().insert(id, HandleState { mem_type, offset: 0 });
+        self.handles.lock().insert(id, HandleState { owner, mem_type, offset: 0 });
         Ok(id)
     }
 
     fn read(&self, id: usize, buf: &mut [u8]) -> SchemeResult<usize> {
+        self.owner_ok(id)?;
         let mut handles = self.handles.lock();
         let state = handles.get_mut(&id).ok_or(AbiError::Other("Invalid descriptor"))?;
         let offset_u64 = state.offset;
-
         let phys_addr = match state.mem_type {
             MemoryType::Allocated(_) => return Err(AbiError::Other("Not supported")),
             MemoryType::Physical => offset_u64,
         };
-
-        let max_read = buf.len(); // Can read up to requested size
-        let to_read = min(buf.len(), max_read);
-        if to_read == 0 {
-            return Ok(0);
-        }
-
+        let to_read = min(buf.len(), buf.len());
+        if to_read == 0 { return Ok(0); }
+        // SAFETY: gated by Memory capability on open + owner check; physical mapping.
         unsafe {
             let virt_addr = crate::memory::VirtAddr::new(crate::memory::paging::phys_offset().as_u64() + phys_addr);
             let src = core::slice::from_raw_parts(virt_addr.as_ptr::<u8>(), to_read);
             buf[..to_read].copy_from_slice(src);
         }
-
-        state.offset += to_read as u64;
+        state.offset = state.offset.saturating_add(to_read as u64);
         Ok(to_read)
     }
 
     fn write(&self, id: usize, buf: &[u8]) -> SchemeResult<usize> {
+        self.owner_ok(id)?;
         let mut handles = self.handles.lock();
         let state = handles.get_mut(&id).ok_or(AbiError::Other("Invalid descriptor"))?;
         let offset_u64 = state.offset;
-
         let phys_addr = match state.mem_type {
             MemoryType::Allocated(_) => return Err(AbiError::Other("Not supported")),
             MemoryType::Physical => offset_u64,
         };
-
-        let max_write = buf.len();
-        let to_write = min(buf.len(), max_write);
-        if to_write == 0 {
-            return Ok(0);
-        }
-
+        let to_write = min(buf.len(), buf.len());
+        if to_write == 0 { return Ok(0); }
         unsafe {
             let virt_addr = crate::memory::VirtAddr::new(crate::memory::paging::phys_offset().as_u64() + phys_addr);
             let dst = core::slice::from_raw_parts_mut(virt_addr.as_mut_ptr::<u8>(), to_write);
             dst.copy_from_slice(&buf[..to_write]);
         }
-
-        state.offset += to_write as u64;
+        state.offset = state.offset.saturating_add(to_write as u64);
         Ok(to_write)
     }
 
     fn close(&self, id: usize) -> SchemeResult<()> {
-        self.handles.lock().remove(&id).ok_or(AbiError::Other("Invalid descriptor"))?;
+        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let mut h = self.handles.lock();
+        if let Some(st) = h.get(&id) {
+            if st.owner != cur && cur.0 != 0 { return Err(AbiError::PermissionDenied); }
+        }
+        h.remove(&id);
         Ok(())
     }
 }

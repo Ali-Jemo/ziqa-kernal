@@ -47,7 +47,11 @@ run-vnc: kill-qemu boot-gui disk.img
 
 # Build the FAT32 disk image with orbital.elf.lz4 and development files.
 # Uses mtools with offset syntax; no sudo needed.
-disk.img: fat-disk
+# Only create the image when absent: an existing disk.img must never be
+# destroyed by `make run`. Rebuild explicitly with `make fat-disk`.
+disk.img:
+	[ -f disk.img ] || $(MAKE) fat-disk
+
 fat-disk:
 	rm -f disk.img
 	truncate -s 64M disk.img
@@ -65,30 +69,25 @@ fat-disk:
 clean:
 	rm -rf target
 
-# Test
-test:
-	cargo test --target x86_64-unknown-none
+# Kernel self-tests: boot headlessly, capture serial, assert the summary.
+# `cargo test` cannot link a no_std kernel, so run the in-kernel harness.
+test: release
+	cargo bootimage --release --target $(TARGET)
+	cp -f disk.img /tmp/ziqa-test-disk.img
+	timeout -k 2 240 qemu-system-x86_64 \
+		-drive format=raw,file=$(BOOT_IMAGE_RELEASE) \
+		-drive file=/tmp/ziqa-test-disk.img,if=none,format=raw,id=hdr0 \
+		-device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -no-reboot \
+		> /tmp/ziqa-test.log 2>&1 || true
+	@grep -q "\[TEST\] Results:" /tmp/ziqa-test.log || (echo "NO TEST SUMMARY (see /tmp/ziqa-test.log)"; exit 1)
+	@if grep -q "FAIL:" /tmp/ziqa-test.log; then grep "FAIL:" /tmp/ziqa-test.log; exit 1; fi
+	@grep "\[TEST\] Results:" /tmp/ziqa-test.log
+	@echo "kernel self-tests passed"
 
 # Headless userland acceptance test: boots QEMU, runs a static-musl binary
 # from a FAT image and asserts its marker on the serial console.
 ul-test:
 	./scripts/ul-test.sh
-
-# Profile build (with sccache if available)
-profile:
-	rustc --version && cargo build --release
-
-# Incremental rebuild (fast after changes)
-inc:
-	cargo build --bin ziqa-kernel --incremental
-
-# Boot image
-boot-gui:
-	cargo build --release --target x86_64-unknown-none --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
-	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage --release --target x86_64-unknown-none --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
-
-boot: build
-	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage --target x86_64-unknown-none
 
 # Profile build (with sccache if available)
 profile:
@@ -98,6 +97,14 @@ profile:
 inc:
 	cargo build --bin ziqa-kernel --incremental --target x86_64-unknown-none
 
+# Boot image
+boot-gui:
+	cargo build --release --target x86_64-unknown-none --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
+	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage --release --target x86_64-unknown-none --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
+
+boot: build
+	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage --target x86_64-unknown-none
+
 # Install sccache for faster rebuilds
 install-sccache:
 	cargo install sccache
@@ -105,11 +112,6 @@ install-sccache:
 # Fast parallel build
 fast:
 	cargo build --bin ziqa-kernel -j $$(nproc) --target x86_64-unknown-none
-	export PATH="$$HOME/.cargo/bin:$$PATH"
-
-# Parallel build with max jobs
-fast: 
-	cargo build --bin ziqa-kernel -j $$(nproc)
 
 # Update dependencies
 update:

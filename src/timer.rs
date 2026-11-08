@@ -12,6 +12,70 @@ pub const MS_PER_TICK: u64 = 1000 / TICKS_PER_SEC;
 
 pub static TSC_PER_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
+/// Maximum vruntime charge per scheduling slice in microseconds (20 ms).
+/// Clamps unreasonable elapsed charges if TSC calibration drifts or wraps.
+pub const MAX_VRUNTIME_CHARGE_US: u64 = 20_000;
+
+/// Calibrate TSC against a known millisecond duration using the PIT (Channel 2 one-shot) or fallback.
+pub fn calibrate_tsc(duration_ms: u64) -> u64 {
+    use x86_64::instructions::port::Port;
+
+    let duration_ms = duration_ms.max(1);
+    // PIT operates at 1.193182 MHz (1193182 Hz)
+    let pit_freq = 1193182u64;
+    let pit_ticks = (pit_freq * duration_ms) / 1000;
+    let pit_ticks = pit_ticks.min(0xFFFF) as u16;
+
+    let measured_tsc_per_us = unsafe {
+        // Configure PIT Channel 2: one-shot mode (mode 0), binary, access lo/hi
+        // Port 0x43 (mode/command): 10110000b = 0xB0 (channel 2, lobyte/hibyte, mode 0, 16-bit binary)
+        let mut port_cmd = Port::<u8>::new(0x43);
+        let mut port_ch2 = Port::<u8>::new(0x42);
+        let mut port_gate = Port::<u8>::new(0x61);
+
+        // Disable speaker/gate on port 0x61 (bits 0 and 1)
+        let gate_val = port_gate.read();
+        port_gate.write(gate_val & !0x03);
+
+        port_cmd.write(0xB0);
+        port_ch2.write((pit_ticks & 0xFF) as u8);
+        port_ch2.write((pit_ticks >> 8) as u8);
+
+        // Start counting by setting bit 0 (gate high)
+        let t0 = core::arch::x86_64::_rdtsc();
+        port_gate.write((gate_val & !0x02) | 0x01);
+
+        // Wait until OUT2 (bit 5 on port 0x61) goes high
+        let mut timeout = 10_000_000usize;
+        while (port_gate.read() & 0x20) == 0 && timeout > 0 {
+            core::hint::spin_loop();
+            timeout -= 1;
+        }
+        let t1 = core::arch::x86_64::_rdtsc();
+
+        // Restore gate port
+        port_gate.write(gate_val);
+
+        if timeout > 0 && t1 > t0 {
+            let cycles = t1 - t0;
+            let us = (pit_ticks as u64 * 1_000_000) / pit_freq;
+            if us > 0 { cycles / us } else { 0 }
+        } else {
+            0
+        }
+    };
+
+    let final_rate = if measured_tsc_per_us > 10 {
+        measured_tsc_per_us
+    } else {
+        // Fallback: estimate ~2.0 GHz (2000 cycles/us) or default 1000 cycles/us
+        1000
+    };
+
+    TSC_PER_US.store(final_rate, core::sync::atomic::Ordering::SeqCst);
+    final_rate
+}
+
 const MAX_SLEEPERS: usize = 256;
 
 #[derive(Clone, Copy)]

@@ -57,12 +57,19 @@ pub fn write_entry_raw(
             return Err(AbiError::Other("Directory block full"));
         }
         let existing = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-        if existing == 0 {
+        let es = u16::from_le_bytes([buf[off + 6], buf[off + 7]]) as usize;
+        if es == 0 && existing == 0 {
             break;
         }
-        let es = u16::from_le_bytes([buf[off + 6], buf[off + 7]]) as usize;
-        if es < 8 {
-            break;
+        if es < 8 || es > 260 || off + es > BLOCK_SIZE {
+            return Err(AbiError::Other("Invalid directory entry"));
+        }
+        if existing == 0 && es >= entry_size {
+            // Keep the original slot length so following entries remain visible.
+            buf[off..off + 4].copy_from_slice(&target_inode.to_le_bytes());
+            buf[off + 4..off + 6].copy_from_slice(&(name_len as u16).to_le_bytes());
+            buf[off + 8..off + 8 + name_len].copy_from_slice(name_bytes);
+            return Ok(());
         }
         off += es;
     }
@@ -84,6 +91,28 @@ pub fn remove_entry_raw(buf: &mut [u8; BLOCK_SIZE], size: u32, target_inode: u32
             break;
         }
         if inode == target_inode {
+            buf[off..off + 4].fill(0);
+            return true;
+        }
+        off += entry_size;
+    }
+    false
+}
+
+// Unlike inode-based removal, this preserves other hard links to the same inode.
+pub(super) fn remove_entry_by_name(buf: &mut [u8; BLOCK_SIZE], name: &str) -> bool {
+    let mut off = 0;
+    while off + 8 <= BLOCK_SIZE {
+        let inode = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let name_len = u16::from_le_bytes([buf[off + 4], buf[off + 5]]) as usize;
+        let entry_size = u16::from_le_bytes([buf[off + 6], buf[off + 7]]) as usize;
+        if entry_size < 8 || entry_size > 260 || off + entry_size > BLOCK_SIZE {
+            break;
+        }
+        if inode != 0
+            && name_len <= entry_size - 8
+            && &buf[off + 8..off + 8 + name_len] == name.as_bytes()
+        {
             buf[off..off + 4].fill(0);
             return true;
         }

@@ -17,39 +17,58 @@ use spin::Mutex;
 
 // ── Layer 1: Binary Event ─────────────────────────────────────────────────────
 
+struct EventState {
+    signaled: bool,
+    waiters: Vec<Pid>,
+}
+
 /// Event that processes can block on until signaled.
 pub struct Event {
-    waiters: Mutex<Vec<Pid>>,
+    state: Mutex<EventState>,
     pub id: u64,
-    pub signaled: Mutex<bool>,
 }
 
 impl Event {
     pub fn new(id: u64) -> Self {
         Self {
-            waiters: Mutex::new(Vec::new()),
+            state: Mutex::new(EventState {
+                signaled: false,
+                waiters: Vec::new(),
+            }),
             id,
-            signaled: Mutex::new(false),
         }
     }
 
     /// Block the current process until this event is signaled.
     pub fn wait(&self) {
-        if *self.signaled.lock() {
-            return; // Already signaled
-        }
         let pid = scheduler::SCHEDULER
             .current_pid()
             .expect("No current process");
-        self.waiters.lock().push(pid);
+        let should_block = {
+            let mut st = self.state.lock();
+            if st.signaled {
+                false
+            } else {
+                st.waiters.push(pid);
+                true
+            }
+        };
+        if !should_block {
+            return;
+        }
         scheduler::SCHEDULER.block_current_task();
+        // Spurious/cleanup: remove self if still queued.
+        self.state.lock().waiters.retain(|&x| x != pid);
     }
 
     /// Signal all processes waiting on this event to wake up.
     pub fn signal(&self) {
-        *self.signaled.lock() = true;
-        let mut waiters = self.waiters.lock();
-        for pid in waiters.drain(..) {
+        let waiters = {
+            let mut st = self.state.lock();
+            st.signaled = true;
+            core::mem::take(&mut st.waiters)
+        };
+        for pid in waiters {
             if let Some(proc_arc) = scheduler::SCHEDULER.get_process(pid) {
                 let mut proc = proc_arc.lock();
                 proc.set_state_ready();
@@ -62,7 +81,9 @@ impl Event {
     }
 
     pub fn reset(&self) {
-        *self.signaled.lock() = false;
+        let mut st = self.state.lock();
+        st.signaled = false;
+        st.waiters.clear();
     }
 }
 
@@ -86,16 +107,19 @@ pub struct IoEvent {
 /// A queue that accumulates [`IoEvent`]s for a consumer to drain.
 pub struct EventQueue {
     pub id: u64,
+    owner: Pid,
     queue: WaitQueue<IoEvent>,
 }
 
 impl EventQueue {
-    pub fn new(id: u64) -> Self {
+    pub fn new(id: u64, owner: Pid) -> Self {
         Self {
             id,
+            owner,
             queue: WaitQueue::new(),
         }
     }
+    pub fn owner(&self) -> Pid { self.owner }
 
     /// Push an event into the queue, waking any blocked reader.
     pub fn trigger(&self, event: IoEvent) {

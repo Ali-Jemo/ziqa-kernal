@@ -20,6 +20,7 @@ pub fn init(boot_info: &'static bootloader::BootInfo) {
     // Hardware init.
     arch::x86_64::gdt::init();
     arch::x86_64::interrupts::init_idt();
+    arch::x86_64::cpu_features::init();
     arch::x86_64::interrupts::init_pics();
     arch::x86_64::switch::init_syscalls();
 
@@ -56,6 +57,8 @@ pub fn init(boot_info: &'static bootloader::BootInfo) {
             crate::drivers::virtio_block_new::VirtioBlockDriverNew,
         ));
     drivers::virtio_block::register();
+    #[cfg(feature = "net")]
+    drivers::virtio_net::register();
     drivers::ata::register();
     drivers::device_manager::DEVICE_MANAGER
         .lock()
@@ -108,12 +111,14 @@ pub fn init(boot_info: &'static bootloader::BootInfo) {
         );
         let timer_count = arch::x86_64::apic::calibrate_timer(10);
         arch::x86_64::apic::start_periodic_timer(timer_count);
+        crate::timer::calibrate_tsc(10);
         arch::x86_64::smp::boot_aps(acpi_info);
     } else {
         crate::klog!(
             crate::klog::Level::Warn,
             "APIC: ACPI info not available, using legacy PIC"
         );
+        crate::timer::calibrate_tsc(10);
     }
     crate::println!(" ~ GDT, IDT, APIC, Heap, PCI, Sched ..... loaded");
     crate::println!(" ~ Memory mapper ...................... initialized");

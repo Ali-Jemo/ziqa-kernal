@@ -1,14 +1,14 @@
 #![allow(dead_code)]
 use crate::abi::AbiError;
 use crate::drivers::block::BlockDevice;
-use crate::drivers::pci::{pci_config_read, pci_config_write, PciDevice};
 use crate::drivers::device_manager::Driver;
+use crate::drivers::pci::{PciDevice, pci_config_read, pci_config_write};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::VirtAddr;
 use x86_64::instructions::port::Port;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 // ── MMIO register offsets ─────────────────────────────────────────────────────
 const VIRTIO_MMIO_MAGIC: usize = 0x000;
@@ -28,14 +28,14 @@ const VIRTIO_MMIO_STATUS: usize = 0x070;
 const VIRTIO_MMIO_CONFIG: usize = 0x100;
 
 // ── PCI legacy offsets ────────────────────────────────────────────────────────
-const PCI_HOST_FEATURES:  u16 = 0x00;
+const PCI_HOST_FEATURES: u16 = 0x00;
 const PCI_GUEST_FEATURES: u16 = 0x04;
-const PCI_QUEUE_ADDRESS:  u16 = 0x08;
-const PCI_QUEUE_SIZE:     u16 = 0x0C;
-const PCI_QUEUE_SEL:      u16 = 0x0E;
-const PCI_QUEUE_NOTIFY:   u16 = 0x10;
-const PCI_DEVICE_STATUS:  u16 = 0x12;
-const PCI_ISR:            u16 = 0x13;
+const PCI_QUEUE_ADDRESS: u16 = 0x08;
+const PCI_QUEUE_SIZE: u16 = 0x0C;
+const PCI_QUEUE_SEL: u16 = 0x0E;
+const PCI_QUEUE_NOTIFY: u16 = 0x10;
+const PCI_DEVICE_STATUS: u16 = 0x12;
+const PCI_ISR: u16 = 0x13;
 
 // ── Device status bits ────────────────────────────────────────────────────────
 const STATUS_RESET: u32 = 0;
@@ -100,9 +100,12 @@ const QUEUE_BYTES: usize = QUEUE_PAGES * PAGE_SIZE;
 
 struct VirtqueueState {
     ptr: *mut u8,
-    layout: core::alloc::Layout,
+    phys: x86_64::PhysAddr,
+    frames: usize,
     qsize: usize,
     used_off: usize,
+    req_header_off: usize,
+    status_off: usize,
     next_desc: usize,
     last_used: u16,
 }
@@ -110,7 +113,7 @@ struct VirtqueueState {
 impl Drop for VirtqueueState {
     fn drop(&mut self) {
         unsafe {
-            alloc::alloc::dealloc(self.ptr, self.layout);
+            crate::memory::frame_allocator::free_contiguous_frames(self.phys, self.frames);
         }
     }
 }
@@ -126,10 +129,10 @@ impl VirtqueueState {
         unsafe { self.ptr.add(self.used_off) as *const VirtqUsed }
     }
     fn req_header_ptr(&self) -> *mut BlkReqHeader {
-        unsafe { self.ptr.add(2368) as *mut BlkReqHeader }
+        unsafe { self.ptr.add(self.req_header_off) as *mut BlkReqHeader }
     }
     fn status_ptr(&self) -> *mut u8 {
-        unsafe { self.ptr.add(2496) as *mut u8 }
+        unsafe { self.ptr.add(self.status_off) as *mut u8 }
     }
 }
 
@@ -152,13 +155,17 @@ unsafe impl Sync for VirtioBlock {}
 fn virt_to_phys(virt: u64) -> u64 {
     let mapper = crate::memory::paging::KERNEL_MAPPER.lock();
     let res = match mapper.as_ref() {
-        Some(m) => m.translate_addr(VirtAddr::new(virt))
-                    .map(|p| p.as_u64())
-                    .unwrap_or(0),
+        Some(m) => m
+            .translate_addr(VirtAddr::new(virt))
+            .map(|p| p.as_u64())
+            .unwrap_or(0),
         None => 0,
     };
     if res == 0 {
-        crate::println!("[VirtIO-blk] WARNING: virt_to_phys(0x{:X}) returned 0!", virt);
+        crate::println!(
+            "[VirtIO-blk] WARNING: virt_to_phys(0x{:X}) returned 0!",
+            virt
+        );
     }
     res
 }
@@ -189,13 +196,13 @@ impl VirtioBlock {
         self.mmio_write(VIRTIO_MMIO_STATUS, STATUS_RESET);
         // Acknowledge + Driver
         self.mmio_write(VIRTIO_MMIO_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-        
+
         // Feature negotiation
         let features = self.mmio_read(VIRTIO_MMIO_HOST_FEATURES);
         let supported = 0u32;
         let guest_features = features & supported;
         self.mmio_write(VIRTIO_MMIO_GUEST_FEATURES, guest_features);
-        
+
         // Legacy MMIO: set guest page size
         if let VirtioTransport::Mmio { .. } = self.transport {
             self.mmio_write(VIRTIO_MMIO_GUEST_PAGE_SIZE, PAGE_SIZE as u32);
@@ -217,17 +224,29 @@ impl VirtioBlock {
         let avail_end = 16 * qsize + 2 + 2 * qsize + 2;
         let used_off = (avail_end + 4095) & !4095;
         let used_end = used_off + 6 + 8 * qsize + 8;
-        let queue_bytes = (used_end + 4095) & !4095;
+        // Allocate request header and status byte right after used ring within queue buffer
+        let req_header_off = used_end;
+        let status_off = req_header_off + core::mem::size_of::<BlkReqHeader>();
+        let total_bytes = status_off + 1;
+        let queue_bytes = (total_bytes + 4095) & !4095;
 
-        // Allocate virtqueue memory (zero-initialised and page-aligned)
-        let layout = core::alloc::Layout::from_size_align(queue_bytes, PAGE_SIZE).unwrap();
-        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return Err(AbiError::Other("Failed to allocate virtqueue memory"));
-        }
-        let pfn = virt_to_phys(ptr as u64) / PAGE_SIZE as u64;
-        crate::println!("[VirtIO-blk] Virtqueue qsize={} allocated at virt=0x{:X}, phys=0x{:X}, PFN=0x{:X}, size={} bytes",
-            qsize, ptr as u64, pfn * PAGE_SIZE as u64, pfn, queue_bytes);
+        // Legacy VirtIO PFN programming requires the whole queue to be
+        // physically contiguous, so take frames straight from the buddy
+        // allocator instead of the (non-contiguous) kernel heap.
+        let frames = queue_bytes / PAGE_SIZE;
+        let phys = crate::memory::frame_allocator::allocate_contiguous_frames(frames)
+            .ok_or(AbiError::Other("Failed to allocate virtqueue memory"))?;
+        let ptr = (crate::memory::paging::phys_offset().as_u64() + phys.as_u64()) as *mut u8;
+        unsafe { core::ptr::write_bytes(ptr, 0, queue_bytes) };
+        let pfn = phys.as_u64() / PAGE_SIZE as u64;
+        crate::println!(
+            "[VirtIO-blk] Virtqueue qsize={} allocated at virt=0x{:X}, phys=0x{:X}, PFN=0x{:X}, size={} bytes",
+            qsize,
+            ptr as u64,
+            pfn * PAGE_SIZE as u64,
+            pfn,
+            queue_bytes
+        );
         self.mmio_write(VIRTIO_MMIO_QUEUE_PFN, pfn as u32);
 
         // Driver OK
@@ -237,9 +256,14 @@ impl VirtioBlock {
         );
 
         // Read capacity from config space (offset 0x100 for MMIO, dynamic for PCI)
-        if let VirtioTransport::Pci { io_base, config_off } = self.transport {
+        if let VirtioTransport::Pci {
+            io_base,
+            config_off,
+        } = self.transport
+        {
             unsafe {
-                crate::println!("[VirtIO-blk] PCI Config space dump: config_off=0x{:X}, 0x14={:08X}, 0x18={:08X}, 0x1C={:08X}",
+                crate::println!(
+                    "[VirtIO-blk] PCI Config space dump: config_off=0x{:X}, 0x14={:08X}, 0x18={:08X}, 0x1C={:08X}",
                     config_off,
                     Port::<u32>::new(io_base + 0x14).read(),
                     Port::<u32>::new(io_base + 0x18).read(),
@@ -252,15 +276,21 @@ impl VirtioBlock {
         let device_capacity = cap_lo | (cap_hi << 32);
         if device_capacity > 0 {
             self.total_sectors.store(device_capacity, Ordering::SeqCst);
-            crate::println!("[VirtIO-blk] Device reports {} sectors ({} MB)",
-                device_capacity, device_capacity * 512 / 1024 / 1024);
+            crate::println!(
+                "[VirtIO-blk] Device reports {} sectors ({} MB)",
+                device_capacity,
+                device_capacity * 512 / 1024 / 1024
+            );
         }
 
         *self.queue.lock() = Some(VirtqueueState {
             ptr,
-            layout,
+            phys,
+            frames,
             qsize,
             used_off,
+            req_header_off,
+            status_off,
             next_desc: 0,
             last_used: 0,
         });
@@ -272,17 +302,28 @@ impl VirtioBlock {
             VirtioTransport::Mmio { base_addr } => unsafe {
                 core::ptr::read_volatile((base_addr + offset as u64) as *const u32)
             },
-            VirtioTransport::Pci { io_base, config_off } => {
-                match offset {
-                    VIRTIO_MMIO_HOST_FEATURES => unsafe { Port::<u32>::new(io_base + PCI_HOST_FEATURES).read() },
-                    VIRTIO_MMIO_QUEUE_NUM_MAX => unsafe { Port::<u16>::new(io_base + PCI_QUEUE_SIZE).read() as u32 },
-                    VIRTIO_MMIO_STATUS => unsafe { Port::<u8>::new(io_base + PCI_DEVICE_STATUS).read() as u32 },
-                    VIRTIO_MMIO_INTERRUPT_STATUS => unsafe { Port::<u8>::new(io_base + PCI_ISR).read() as u32 },
-                    VIRTIO_MMIO_CONFIG => unsafe { Port::<u32>::new(io_base + config_off).read() },
-                    off if off == VIRTIO_MMIO_CONFIG + 4 => unsafe { Port::<u32>::new(io_base + config_off + 4).read() },
-                    _ => 0,
-                }
-            }
+            VirtioTransport::Pci {
+                io_base,
+                config_off,
+            } => match offset {
+                VIRTIO_MMIO_HOST_FEATURES => unsafe {
+                    Port::<u32>::new(io_base + PCI_HOST_FEATURES).read()
+                },
+                VIRTIO_MMIO_QUEUE_NUM_MAX => unsafe {
+                    Port::<u16>::new(io_base + PCI_QUEUE_SIZE).read() as u32
+                },
+                VIRTIO_MMIO_STATUS => unsafe {
+                    Port::<u8>::new(io_base + PCI_DEVICE_STATUS).read() as u32
+                },
+                VIRTIO_MMIO_INTERRUPT_STATUS => unsafe {
+                    Port::<u8>::new(io_base + PCI_ISR).read() as u32
+                },
+                VIRTIO_MMIO_CONFIG => unsafe { Port::<u32>::new(io_base + config_off).read() },
+                off if off == VIRTIO_MMIO_CONFIG + 4 => unsafe {
+                    Port::<u32>::new(io_base + config_off + 4).read()
+                },
+                _ => 0,
+            },
         }
     }
 
@@ -291,20 +332,30 @@ impl VirtioBlock {
             VirtioTransport::Mmio { base_addr } => unsafe {
                 core::ptr::write_volatile((base_addr + offset as u64) as *mut u32, val)
             },
-            VirtioTransport::Pci { io_base, .. } => {
-                match offset {
-                    VIRTIO_MMIO_GUEST_FEATURES => unsafe { Port::<u32>::new(io_base + PCI_GUEST_FEATURES).write(val) },
-                    VIRTIO_MMIO_QUEUE_SEL => unsafe { Port::<u16>::new(io_base + PCI_QUEUE_SEL).write(val as u16) },
-                    VIRTIO_MMIO_QUEUE_NUM => unsafe { Port::<u16>::new(io_base + PCI_QUEUE_SIZE).write(val as u16) },
-                    VIRTIO_MMIO_QUEUE_PFN => unsafe { Port::<u32>::new(io_base + PCI_QUEUE_ADDRESS).write(val) },
-                    VIRTIO_MMIO_QUEUE_NOTIFY => unsafe { Port::<u16>::new(io_base + PCI_QUEUE_NOTIFY).write(val as u16) },
-                    VIRTIO_MMIO_STATUS => unsafe { Port::<u8>::new(io_base + PCI_DEVICE_STATUS).write(val as u8) },
-                    VIRTIO_MMIO_INTERRUPT_ACK => {
-                        unsafe { Port::<u8>::new(io_base + PCI_ISR).read(); }
-                    }
-                    _ => {}
-                }
-            }
+            VirtioTransport::Pci { io_base, .. } => match offset {
+                VIRTIO_MMIO_GUEST_FEATURES => unsafe {
+                    Port::<u32>::new(io_base + PCI_GUEST_FEATURES).write(val)
+                },
+                VIRTIO_MMIO_QUEUE_SEL => unsafe {
+                    Port::<u16>::new(io_base + PCI_QUEUE_SEL).write(val as u16)
+                },
+                VIRTIO_MMIO_QUEUE_NUM => unsafe {
+                    Port::<u16>::new(io_base + PCI_QUEUE_SIZE).write(val as u16)
+                },
+                VIRTIO_MMIO_QUEUE_PFN => unsafe {
+                    Port::<u32>::new(io_base + PCI_QUEUE_ADDRESS).write(val)
+                },
+                VIRTIO_MMIO_QUEUE_NOTIFY => unsafe {
+                    Port::<u16>::new(io_base + PCI_QUEUE_NOTIFY).write(val as u16)
+                },
+                VIRTIO_MMIO_STATUS => unsafe {
+                    Port::<u8>::new(io_base + PCI_DEVICE_STATUS).write(val as u8)
+                },
+                VIRTIO_MMIO_INTERRUPT_ACK => unsafe {
+                    Port::<u8>::new(io_base + PCI_ISR).read();
+                },
+                _ => {}
+            },
         }
     }
 
@@ -395,6 +446,27 @@ impl VirtioBlock {
             return Err(AbiError::Other("VirtIO request failed"));
         }
         Ok(())
+    }
+
+    /// Allocate a physically contiguous DMA bounce buffer for up to `want_sectors`.
+    /// Returns (phys, virt_ptr, frame_count, sectors).
+    fn alloc_dma_bounce(&self, want_sectors: u32) -> Option<(x86_64::PhysAddr, *mut u8, usize, u32)> {
+        let mut sectors = want_sectors.min(128); // 64 KiB max chunk
+        while sectors > 0 {
+            let bytes = (sectors as usize) * 512;
+            let frames = (bytes + 4095) / 4096;
+            if let Some(phys) = crate::memory::frame_allocator::allocate_contiguous_frames(frames) {
+                let virt = (crate::memory::paging::phys_offset().as_u64() + phys.as_u64()) as *mut u8;
+                unsafe { core::ptr::write_bytes(virt, 0, frames * 4096) };
+                return Some((phys, virt, frames, sectors));
+            }
+            sectors = sectors / 2;
+        }
+        // fallback: 1 sector
+        let phys = crate::memory::frame_allocator::allocate_contiguous_frames(1)?;
+        let virt = (crate::memory::paging::phys_offset().as_u64() + phys.as_u64()) as *mut u8;
+        unsafe { core::ptr::write_bytes(virt, 0, 4096) };
+        Some((phys, virt, 1, 1))
     }
 
     fn do_request_phys(
@@ -493,32 +565,80 @@ impl VirtioBlock {
 
 impl BlockDevice for VirtioBlock {
     fn read_sectors(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), AbiError> {
-        if sector + count as u64 > self.total_sectors.load(Ordering::SeqCst) {
+        let total = self.total_sectors.load(Ordering::SeqCst);
+        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > total {
             return Err(AbiError::OutOfBounds);
         }
-        let phys = virt_to_phys(buf.as_mut_ptr() as u64);
-        self.do_request_phys(
-            VIRTIO_BLK_T_IN,
-            sector,
-            phys,
-            (count as u32) * 512,
-            false,
-        )?;
+        let byte_len = (count as usize)
+            .checked_mul(512)
+            .ok_or(AbiError::OutOfBounds)?;
+        if buf.len() < byte_len {
+            return Err(AbiError::OutOfBounds);
+        }
+        let mut done_sectors = 0u32;
+        while done_sectors < count {
+            let remain = count - done_sectors;
+            let (phys, virt_ptr, frames, chunk_sectors) =
+                self.alloc_dma_bounce(remain).ok_or(AbiError::Other("VirtIO DMA OOM"))?;
+            let chunk_bytes = (chunk_sectors as usize) * 512;
+            let res = self.do_request_phys(
+                VIRTIO_BLK_T_IN,
+                sector + done_sectors as u64,
+                phys.as_u64(),
+                chunk_bytes as u32,
+                false,
+            );
+            if res.is_ok() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        virt_ptr,
+                        buf.as_mut_ptr().add((done_sectors as usize) * 512),
+                        chunk_bytes,
+                    );
+                }
+            }
+            unsafe { crate::memory::frame_allocator::free_contiguous_frames(phys, frames) };
+            res?;
+            done_sectors += chunk_sectors;
+        }
         Ok(())
     }
 
     fn write_sectors(&self, sector: u64, count: u32, buf: &[u8]) -> Result<(), AbiError> {
-        if sector + count as u64 > self.total_sectors.load(Ordering::SeqCst) {
+        let total = self.total_sectors.load(Ordering::SeqCst);
+        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > total {
             return Err(AbiError::OutOfBounds);
         }
-        let phys = virt_to_phys(buf.as_ptr() as u64);
-        self.do_request_phys(
-            VIRTIO_BLK_T_OUT,
-            sector,
-            phys,
-            (count as u32) * 512,
-            true,
-        )?;
+        let byte_len = (count as usize)
+            .checked_mul(512)
+            .ok_or(AbiError::OutOfBounds)?;
+        if buf.len() < byte_len {
+            return Err(AbiError::OutOfBounds);
+        }
+        let mut done_sectors = 0u32;
+        while done_sectors < count {
+            let remain = count - done_sectors;
+            let (phys, virt_ptr, frames, chunk_sectors) =
+                self.alloc_dma_bounce(remain).ok_or(AbiError::Other("VirtIO DMA OOM"))?;
+            let chunk_bytes = (chunk_sectors as usize) * 512;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    buf.as_ptr().add((done_sectors as usize) * 512),
+                    virt_ptr,
+                    chunk_bytes,
+                );
+            }
+            let res = self.do_request_phys(
+                VIRTIO_BLK_T_OUT,
+                sector + done_sectors as u64,
+                phys.as_u64(),
+                chunk_bytes as u32,
+                true,
+            );
+            unsafe { crate::memory::frame_allocator::free_contiguous_frames(phys, frames) };
+            res?;
+            done_sectors += chunk_sectors;
+        }
         Ok(())
     }
 
@@ -530,12 +650,19 @@ impl BlockDevice for VirtioBlock {
 pub struct VirtioBlockDriver;
 
 impl Driver for VirtioBlockDriver {
-    fn name(&self) -> &str { "VirtIO Block (PCI Legacy)" }
+    fn name(&self) -> &str {
+        "VirtIO Block (PCI Legacy)"
+    }
     fn pci_match(&self, device: &PciDevice) -> bool {
         device.vendor_id == 0x1AF4 && (device.device_id == 0x1001 || device.device_id == 0x1042)
     }
     fn init(&self, device: &PciDevice) -> Result<(), ()> {
-        crate::println!("[VirtIO-blk] Probing PCI device at {:02X}:{:02X}.{}", device.bus, device.dev, device.func);
+        crate::println!(
+            "[VirtIO-blk] Probing PCI device at {:02X}:{:02X}.{}",
+            device.bus,
+            device.dev,
+            device.func
+        );
         let bar0 = pci_config_read(device.bus, device.dev, device.func, 0x10);
         if bar0 & 0x1 == 0 {
             crate::println!("[VirtIO-blk] BAR0 is not an I/O BAR — skipping");
@@ -558,10 +685,17 @@ impl Driver for VirtioBlockDriver {
         } else {
             0x14
         };
-        crate::println!("[VirtIO-blk] MSI-X detect: 0x14={:04X}, 0x16={:04X} -> config_off=0x{:X}",
-            msix_detect_1, msix_detect_2, config_off);
+        crate::println!(
+            "[VirtIO-blk] MSI-X detect: 0x14={:04X}, 0x16={:04X} -> config_off=0x{:X}",
+            msix_detect_1,
+            msix_detect_2,
+            config_off
+        );
 
-        let transport = VirtioTransport::Pci { io_base, config_off };
+        let transport = VirtioTransport::Pci {
+            io_base,
+            config_off,
+        };
         let blk = VirtioBlock::new(transport, 0);
         if let Err(e) = blk.init() {
             crate::println!("[VirtIO-blk] Init failed: {:?}", e);
@@ -575,5 +709,7 @@ impl Driver for VirtioBlockDriver {
 }
 
 pub fn register() {
-    crate::drivers::device_manager::DEVICE_MANAGER.lock().register_driver(Box::new(VirtioBlockDriver));
+    crate::drivers::device_manager::DEVICE_MANAGER
+        .lock()
+        .register_driver(Box::new(VirtioBlockDriver));
 }

@@ -23,6 +23,10 @@ pub mod sig {
     pub const SIGCHLD: u8 = 17;
     pub const SIGCONT: u8 = 18;
     pub const SIGSTOP: u8 = 19;
+    pub const SIGTSTP: u8 = 20;
+    pub const SIGTTIN: u8 = 21;
+    pub const SIGTTOU: u8 = 22;
+    pub const SIGWINCH: u8 = 28;
     pub const MAX: u8 = 32;
 }
 
@@ -114,8 +118,8 @@ impl SignalState {
 /// Determine the default action for a signal (for kernel-side delivery)
 pub fn default_action(signum: u8) -> DefaultDisposition {
     match signum {
-        sig::SIGCHLD | sig::SIGCONT => DefaultDisposition::Ignore,
-        sig::SIGSTOP => DefaultDisposition::Stop,
+        sig::SIGCHLD | sig::SIGCONT | sig::SIGWINCH => DefaultDisposition::Ignore,
+        sig::SIGSTOP | sig::SIGTSTP | sig::SIGTTIN | sig::SIGTTOU => DefaultDisposition::Stop,
         sig::SIGKILL
         | sig::SIGTERM
         | sig::SIGHUP
@@ -139,6 +143,50 @@ pub enum DefaultDisposition {
     CoreDump,
     Ignore,
     Stop,
+}
+
+/// What the kernel should do with a signal that has just been queued.
+///
+/// This is the kernel-side half of signal handling: it is applied as soon as the
+/// signal is sent, so `kill(2)` and terminal-generated signals (Ctrl-C) have an
+/// immediate, observable effect. User-space handlers are still queued for
+/// delivery rather than run, because frame delivery is not implemented yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalDisposition {
+    /// Signal is blocked: keep it pending until the mask is changed.
+    Defer,
+    /// Discard it (SIG_IGN, or a default that ignores).
+    Ignore,
+    /// Terminate the process; the payload is the exit status to record.
+    Terminate(i64),
+    /// Stop the process (modeled as Blocked; there is no Stopped state yet).
+    Stop,
+    /// A user handler is installed: keep it pending for frame delivery.
+    Handler(u64),
+}
+
+/// Decide what `signum` should do for `state`, without mutating anything.
+///
+/// The exit status for a terminating signal follows the shell convention of
+/// `128 + signo`, so a parent sees a non-zero status for a signal death.
+pub fn disposition_for(state: &SignalState, signum: u8) -> SignalDisposition {
+    if signum == 0 || signum > sig::MAX {
+        return SignalDisposition::Ignore;
+    }
+    if state.blocked & (1 << (signum - 1)) != 0 {
+        return SignalDisposition::Defer;
+    }
+    match state.get_action(signum) {
+        SignalAction::Ignore => SignalDisposition::Ignore,
+        SignalAction::Handler(addr) => SignalDisposition::Handler(addr),
+        SignalAction::Default => match default_action(signum) {
+            DefaultDisposition::Ignore => SignalDisposition::Ignore,
+            DefaultDisposition::Stop => SignalDisposition::Stop,
+            DefaultDisposition::Terminate | DefaultDisposition::CoreDump => {
+                SignalDisposition::Terminate(128 + signum as i64)
+            }
+        },
+    }
 }
 
 /// x86_64 Signal frame layout (Linux-compatible)

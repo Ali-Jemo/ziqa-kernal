@@ -28,7 +28,15 @@ impl<'a> core::fmt::Write for SerialWrapper<'a> {
 }
 
 lazy_static! {
-    pub static ref CONSOLE_OUT: Mutex<alloc::vec::Vec<u8>> = Mutex::new(alloc::vec::Vec::new());
+    /// Scrollback buffer for the console UI.
+    ///
+    /// Capacity is reserved up front: the first `println!` happens *before*
+    /// `init_heap` re-initialises the global allocator over the real heap, so a
+    /// buffer that later grows would `free` an early-heap pointer and corrupt
+    /// the allocator (boot died right after device registration). With ≥16 KiB
+    /// reserved it never reallocates; the drain below keeps it under 8 KiB.
+    pub static ref CONSOLE_OUT: Mutex<alloc::vec::Vec<u8>> =
+        Mutex::new(alloc::vec::Vec::with_capacity(16 * 1024));
 }
 
 pub fn append_console_out(data: &[u8]) {
@@ -103,4 +111,12 @@ macro_rules! println {
     () => ($crate::print!("\n"));
     ($fmt:expr) => ($crate::print!(concat!($fmt, "\n")));
     ($fmt:expr, $($arg:tt)*) => ($crate::print!(concat!($fmt, "\n"), $($arg)*));
+}
+
+// ponytail: temporary serial-debug macro used by scheduler instrumentation.
+// The concurrent session is mid-refactor converting println! -> sdbg!; define
+// it as println! so the tree builds until they land their gated version.
+#[macro_export]
+macro_rules! sdbg {
+    ($($arg:tt)*) => { $crate::println!($($arg)*) };
 }

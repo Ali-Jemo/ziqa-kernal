@@ -76,8 +76,8 @@ pub struct SocketEntry {
     pub state: SocketState,
     pub local_addr: Option<SockAddrInet>,
     pub remote_addr: Option<SockAddrInet>,
-    pub pending: Vec<usize>,
-    pub paired: Option<usize>,
+    pub pending: Vec<SocketKey>,
+    pub paired: Option<SocketKey>,
     pub tx_buf: Vec<u8>,
     pub rx_buf: Vec<u8>,
     pub rx_pos: usize,
@@ -106,8 +106,10 @@ impl SocketEntry {
     }
 }
 
+pub type SocketKey = (u64, usize); // (pid, fd)
+
 pub struct SocketManager {
-    sockets: BTreeMap<usize, SocketEntry>,
+    sockets: BTreeMap<SocketKey, SocketEntry>,
 }
 
 impl SocketManager {
@@ -117,43 +119,44 @@ impl SocketManager {
         }
     }
 
-    pub fn create(&mut self, fd: usize, domain: u32, socktype: u32, protocol: u32) {
+    pub fn create(&mut self, pid: u64, fd: usize, domain: u32, socktype: u32, protocol: u32) {
         self.sockets
-            .insert(fd, SocketEntry::new(fd, domain, socktype, protocol));
+            .insert((pid, fd), SocketEntry::new(fd, domain, socktype, protocol));
     }
 
-    pub fn remove(&mut self, fd: usize) {
-        if let Some(entry) = self.sockets.get(&fd) {
-            if let Some(paired) = entry.paired {
-                if let Some(p) = self.sockets.get_mut(&paired) {
+    pub fn remove(&mut self, pid: u64, fd: usize) {
+        let key = (pid, fd);
+        if let Some(entry) = self.sockets.get(&key) {
+            if let Some(paired_key) = entry.paired {
+                if let Some(p) = self.sockets.get_mut(&paired_key) {
                     p.state = SocketState::Closed;
                     p.paired = None;
                 }
             }
         }
-        self.sockets.remove(&fd);
+        self.sockets.remove(&key);
     }
 
-    pub fn get(&self, fd: usize) -> Option<&SocketEntry> {
-        self.sockets.get(&fd)
+    pub fn get(&self, pid: u64, fd: usize) -> Option<&SocketEntry> {
+        self.sockets.get(&(pid, fd))
     }
 
-    pub fn get_mut(&mut self, fd: usize) -> Option<&mut SocketEntry> {
-        self.sockets.get_mut(&fd)
+    pub fn get_mut(&mut self, pid: u64, fd: usize) -> Option<&mut SocketEntry> {
+        self.sockets.get_mut(&(pid, fd))
     }
 
-    pub fn exists(&self, fd: usize) -> bool {
-        self.sockets.contains_key(&fd)
+    pub fn exists(&self, pid: u64, fd: usize) -> bool {
+        self.sockets.contains_key(&(pid, fd))
     }
 
     /// Find a listening socket matching the target address/port.
-    pub fn find_listener(&self, port: u16, addr: [u8; 4]) -> Option<usize> {
+    pub fn find_listener(&self, port: u16, addr: [u8; 4]) -> Option<SocketKey> {
         let wildcard = [0u8; 4];
-        for (&fd, entry) in &self.sockets {
+        for (key, entry) in &self.sockets {
             if entry.state == SocketState::Listening {
                 if let Some(local) = &entry.local_addr {
                     if local.port == port && (local.addr == wildcard || local.addr == addr) {
-                        return Some(fd);
+                        return Some(*key);
                     }
                 }
             }
@@ -162,10 +165,10 @@ impl SocketManager {
     }
 
     /// Find any listening socket (fallback when no port match).
-    pub fn find_any_listener(&self) -> Option<usize> {
-        for (&fd, entry) in &self.sockets {
+    pub fn find_any_listener(&self) -> Option<SocketKey> {
+        for (key, entry) in &self.sockets {
             if entry.state == SocketState::Listening {
-                return Some(fd);
+                return Some(*key);
             }
         }
         None
@@ -176,8 +179,8 @@ impl SocketManager {
     // -----------------------------------------------------------------------
 
     /// Put an AF_INET TCP socket into the listening state.
-    pub fn tcp_listen(&mut self, fd: usize, _backlog: i32) -> Result<(), &'static str> {
-        let entry = self.sockets.get_mut(&fd).ok_or("socket: bad fd")?;
+    pub fn tcp_listen(&mut self, pid: u64, fd: usize, _backlog: i32) -> Result<(), &'static str> {
+        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -207,7 +210,7 @@ impl SocketManager {
 
         drop(stack_guard);
 
-        let entry = self.sockets.get_mut(&fd).ok_or("socket: bad fd")?;
+        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
         entry.smoltcp_handle = Some(handle);
         entry.state = SocketState::Listening;
 
@@ -221,11 +224,12 @@ impl SocketManager {
     /// the new FD and creates a fresh listening socket for the original FD.
     pub fn tcp_accept(
         &mut self,
+        pid: u64,
         listen_fd: usize,
         new_fd: usize,
     ) -> Result<([u8; 4], u16), &'static str> {
         let (handle, port, local_addr) = {
-            let entry = self.sockets.get(&listen_fd).ok_or("socket: bad fd")?;
+            let entry = self.sockets.get(&(pid, listen_fd)).ok_or("socket: bad fd")?;
             if entry.state != SocketState::Listening {
                 return Err("EAGAIN");
             }
@@ -267,7 +271,7 @@ impl SocketManager {
         // 2. Update SocketEntries
         // Note: The new_fd was already created by the ABI layer calling create().
         // We just need to update it with the established handle and remote info.
-        let new_entry = self.sockets.get_mut(&new_fd).ok_or("socket: bad new_fd")?;
+        let new_entry = self.sockets.get_mut(&(pid, new_fd)).ok_or("socket: bad new_fd")?;
         new_entry.smoltcp_handle = Some(handle);
         new_entry.state = SocketState::Connected;
         new_entry.local_addr = Some(local_addr);
@@ -279,7 +283,7 @@ impl SocketManager {
         });
 
         // Replace handle in listen_fd so it can accept the next connection
-        let entry = self.sockets.get_mut(&listen_fd).unwrap();
+        let entry = self.sockets.get_mut(&(pid, listen_fd)).unwrap();
         entry.smoltcp_handle = Some(new_listen_handle);
 
         crate::println!(
@@ -303,11 +307,12 @@ impl SocketManager {
     /// is established or the timeout elapses.
     pub fn tcp_connect(
         &mut self,
+        pid: u64,
         fd: usize,
         addr: [u8; 4],
         port: u16,
     ) -> Result<(), &'static str> {
-        let entry = self.sockets.get_mut(&fd).ok_or("socket: bad fd")?;
+        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -361,7 +366,7 @@ impl SocketManager {
         // hold two locks simultaneously (stack_guard is dropped here).
         drop(stack_guard);
 
-        let entry = self.sockets.get_mut(&fd).ok_or("socket: bad fd")?;
+        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
         entry.smoltcp_handle = Some(handle);
         entry.state = SocketState::Connected;
         entry.remote_addr = Some(SockAddrInet {
@@ -384,17 +389,14 @@ impl SocketManager {
     }
 
     /// Bind an AF_INET socket to a local address/port.
-    ///
-    /// For TCP sockets this records the bind address and transitions the
-    /// socket to `Bound` state.  For UDP sockets it also creates a smoltcp
-    /// UDP socket and binds it to the given port.
     pub fn tcp_bind(
         &mut self,
+        pid: u64,
         fd: usize,
         addr: [u8; 4],
         port: u16,
     ) -> Result<(), &'static str> {
-        let entry = self.sockets.get_mut(&fd).ok_or("socket: bad fd")?;
+        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -429,7 +431,7 @@ impl SocketManager {
 
             drop(stack_guard);
 
-            let entry = self.sockets.get_mut(&fd).ok_or("socket: bad fd")?;
+            let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
             entry.smoltcp_handle = Some(handle);
         }
 
@@ -448,8 +450,8 @@ impl SocketManager {
     /// Send data through a connected AF_INET TCP socket.
     ///
     /// Returns the number of bytes accepted by the smoltcp send buffer.
-    pub fn tcp_send(&mut self, fd: usize, data: &[u8]) -> Result<usize, &'static str> {
-        let entry = self.sockets.get(&fd).ok_or("socket: bad fd")?;
+    pub fn tcp_send(&mut self, pid: u64, fd: usize, data: &[u8]) -> Result<usize, &'static str> {
+        let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
 
         if entry.state != SocketState::Connected {
             return Err("socket: not connected");
@@ -481,10 +483,11 @@ impl SocketManager {
     /// remote end has closed the connection gracefully.
     pub fn tcp_recv(
         &mut self,
+        pid: u64,
         fd: usize,
         buf: &mut [u8],
     ) -> Result<usize, &'static str> {
-        let entry = self.sockets.get(&fd).ok_or("socket: bad fd")?;
+        let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
 
         if entry.state != SocketState::Connected {
             return Err("socket: not connected");
@@ -531,12 +534,13 @@ impl SocketManager {
     /// automatically.
     pub fn udp_send(
         &mut self,
+        pid: u64,
         fd: usize,
         addr: [u8; 4],
         port: u16,
         data: &[u8],
     ) -> Result<usize, &'static str> {
-        let entry = self.sockets.get(&fd).ok_or("socket: bad fd")?;
+        let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -570,7 +574,7 @@ impl SocketManager {
             // borrowing `self` via `entry` already.  Drop the immutable
             // borrow and re-borrow mutably after we finish with the stack.
             drop(stack_guard);
-            let entry_mut = self.sockets.get_mut(&fd).ok_or("socket: bad fd")?;
+            let entry_mut = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
             entry_mut.smoltcp_handle = Some(h);
             entry_mut.state = SocketState::Bound;
 
@@ -602,10 +606,11 @@ impl SocketManager {
     /// no datagram is available.
     pub fn udp_recv(
         &mut self,
+        pid: u64,
         fd: usize,
         buf: &mut [u8],
     ) -> Result<(usize, [u8; 4], u16), &'static str> {
-        let entry = self.sockets.get(&fd).ok_or("socket: bad fd")?;
+        let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -651,8 +656,8 @@ impl SocketManager {
     /// one is present, and cleaning up paired loopback sockets.
     ///
     /// After this call the fd is no longer valid.
-    pub fn close(&mut self, fd: usize) -> Result<(), &'static str> {
-        let entry = self.sockets.get_mut(&fd).ok_or("socket: bad fd")?;
+    pub fn close(&mut self, pid: u64, fd: usize) -> Result<(), &'static str> {
+        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
 
         // If there is a smoltcp socket backing this entry, clean it up.
         if let Some(handle) = entry.smoltcp_handle.take() {
@@ -686,7 +691,7 @@ impl SocketManager {
             }
         }
 
-        self.sockets.remove(&fd);
+        self.sockets.remove(&(pid, fd));
         Ok(())
     }
 }

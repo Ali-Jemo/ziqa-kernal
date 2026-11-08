@@ -85,10 +85,11 @@ impl WorkerPool {
             match scheduler::spawn_kthread(worker_loop_rust, arg) {
                 Some(pid) => workers.push(pid),
                 None => {
-                    // No more process slots. Push a sentinel for every
-                    // worker we *did* spawn and join them so we don't leak
-                    // kthreads, then return the partial pool.
+                    // No more process slots. Stop existing workers, enqueue
+                    // sentinels, join. live_workers must reach 0 or workers
+                    // loop forever (see worker loop condition).
                     let spawned = workers.len();
+                    inner.live_workers.store(0, Ordering::Release);
                     for _ in 0..spawned {
                         let mut q = inner.queue.lock();
                         q.push_back(Box::new(worker_sentinel));
@@ -96,9 +97,6 @@ impl WorkerPool {
                     for &pid in &workers {
                         let _ = scheduler::join_kthread(pid);
                     }
-                    // Decrement the live count for the workers we just
-                    // joined so the count stays consistent.
-                    inner.live_workers.fetch_sub(spawned, Ordering::AcqRel);
                     break;
                 }
             }

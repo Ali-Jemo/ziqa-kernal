@@ -137,7 +137,7 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
                 random_dst.add(idx).write((idx + 7) as u8);
             }
 
-            // 2. Write argv and envp strings below the random bytes
+            // 2. Write argv, envp, and exec filename strings below the random bytes
             let mut sp = random_data_sp;
             let mut argv_ptrs = alloc::vec::Vec::with_capacity(proc.argv.len());
             let mut envp_ptrs = alloc::vec::Vec::with_capacity(proc.envp.len());
@@ -154,6 +154,23 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
                 }
             }
 
+            let execfn_bytes = if !proc.exe_path.is_empty() {
+                proc.exe_path.as_bytes()
+            } else if let Some(a0) = proc.argv.first() {
+                a0.as_slice()
+            } else {
+                b""
+            };
+            let execfn_ptr = if !execfn_bytes.is_empty() {
+                sp = sp.saturating_sub((execfn_bytes.len() + 1) as u64);
+                let dst = (po + stack_frame_phys + (sp - page_addr)).as_mut_ptr::<u8>();
+                core::ptr::copy_nonoverlapping(execfn_bytes.as_ptr(), dst, execfn_bytes.len());
+                dst.add(execfn_bytes.len()).write(0);
+                sp
+            } else {
+                0u64
+            };
+
             // Align stack pointer to 16 bytes
             sp &= !0xFu64;
 
@@ -163,87 +180,137 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             // - argv pointers (argv_ptrs.len() + 1 u64)
             // - envp pointers (envp_ptrs.len() + 1 u64)
             // - auxv entries:
-            //   - AT_PHDR, AT_PHENT, AT_PHNUM (required by relibc static TLS init)
-            //   - AT_RANDOM, AT_PAGESZ
+            //   - AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ
             //   - AT_BASE, AT_ENTRY (dynamic loader)
+            //   - AT_UID/EUID/GID/EGID, AT_SECURE, AT_HWCAP, AT_CLKTCK
+            //   - AT_RANDOM, AT_EXECFN, AT_MINSIGSTKSZ
             //   - Redox proc/thread/namespace FDs
             //   - AT_NULL
-            let ptrs_count = 1 + argv_ptrs.len() + 1 + envp_ptrs.len() + 1 + (11 * 2);
+            let ptrs_count = 1 + argv_ptrs.len() + 1 + envp_ptrs.len() + 1 + (20 * 2);
             user_rsp = sp.saturating_sub((ptrs_count * 8) as u64) & !0xFu64;
 
-            let mut ptr = (po + stack_frame_phys + (user_rsp - page_addr)).as_mut_ptr::<u64>();
-
-            // argc
-            ptr.write(argv_ptrs.len() as u64);
-            ptr = ptr.add(1);
-
-            // argv
-            for p in argv_ptrs {
-                ptr.write(p);
+            // Only the top 4KB stack page is mapped here; guard against underflow/corruption.
+            if user_rsp < page_addr || sp < page_addr {
+                crate::println!(
+                    "[ELF] init_process_stack: argv/envp/auxv too large for 4KB stack page"
+                );
+                user_rsp = (stack_top - 16) & !0xFu64;
+                let mut ptr = (po + stack_frame_phys + (user_rsp - page_addr)).as_mut_ptr::<u64>();
+                ptr.write(0); // argc
                 ptr = ptr.add(1);
-            }
-            ptr.write(0);
-            ptr = ptr.add(1);
-
-            // envp
-            for p in envp_ptrs {
-                ptr.write(p);
+                ptr.write(0); // argv NULL
                 ptr = ptr.add(1);
-            }
-            ptr.write(0);
-            ptr = ptr.add(1);
-
-            // AT_PHDR (3), AT_PHENT (4), AT_PHNUM (5)
-            ptr.write(3);
-            ptr.add(1).write(proc.elf_phdr);
-            ptr = ptr.add(2);
-            ptr.write(4);
-            ptr.add(1).write(proc.elf_phent);
-            ptr = ptr.add(2);
-            ptr.write(5);
-            ptr.add(1).write(proc.elf_phnum);
-            ptr = ptr.add(2);
-
-            // auxv
-            // AT_RANDOM (25)
-            ptr.write(25);
-            ptr.add(1).write(random_data_sp);
-            ptr = ptr.add(2);
-
-            // AT_PAGESZ (6)
-            ptr.write(6);
-            ptr.add(1).write(4096);
-            ptr = ptr.add(2);
-
-            // AT_BASE (7): interpreter load base, 0 when statically linked.
-            ptr.write(7);
-            ptr.add(1).write(proc.interp_base.unwrap_or(0));
-            ptr = ptr.add(2);
-
-            // AT_ENTRY (9): entry point of the main executable.
-            ptr.write(9);
-            ptr.add(1).write(if proc.elf_entry != 0 {
-                proc.elf_entry
+                ptr.write(0); // envp NULL
+                ptr = ptr.add(1);
+                ptr.write(0); // AT_NULL
+                ptr.add(1).write(0);
             } else {
-                proc.entry_point.as_u64()
-            });
-            ptr = ptr.add(2);
+                let mut ptr = (po + stack_frame_phys + (user_rsp - page_addr)).as_mut_ptr::<u64>();
 
-            // Redox runtime FDs: AT_REDOX_PROC_FD=41, THR_FD=42, NS_FD=43.
-            // ponytail: one pseudo FD is enough for early Orbital runtime calls.
-            ptr.write(41);
-            ptr.add(1).write(0x7a69);
-            ptr = ptr.add(2);
-            ptr.write(42);
-            ptr.add(1).write(0x7a69);
-            ptr = ptr.add(2);
-            ptr.write(43);
-            ptr.add(1).write(usize::MAX as u64);
-            ptr = ptr.add(2);
+                // argc
+                ptr.write(argv_ptrs.len() as u64);
+                ptr = ptr.add(1);
 
-            // AT_NULL (0)
-            ptr.write(0);
-            ptr.add(1).write(0);
+                // argv
+                for p in argv_ptrs {
+                    ptr.write(p);
+                    ptr = ptr.add(1);
+                }
+                ptr.write(0);
+                ptr = ptr.add(1);
+
+                // envp
+                for p in envp_ptrs {
+                    ptr.write(p);
+                    ptr = ptr.add(1);
+                }
+                ptr.write(0);
+                ptr = ptr.add(1);
+
+                // AT_PHDR (3), AT_PHENT (4), AT_PHNUM (5)
+                ptr.write(3);
+                ptr.add(1).write(proc.elf_phdr);
+                ptr = ptr.add(2);
+                ptr.write(4);
+                ptr.add(1).write(proc.elf_phent);
+                ptr = ptr.add(2);
+                ptr.write(5);
+                ptr.add(1).write(proc.elf_phnum);
+                ptr = ptr.add(2);
+
+                // auxv
+                // AT_RANDOM (25)
+                ptr.write(25);
+                ptr.add(1).write(random_data_sp);
+                ptr = ptr.add(2);
+
+                // AT_PAGESZ (6)
+                ptr.write(6);
+                ptr.add(1).write(4096);
+                ptr = ptr.add(2);
+
+                // AT_BASE (7): interpreter load base, 0 when statically linked.
+                ptr.write(7);
+                ptr.add(1).write(proc.interp_base.unwrap_or(0));
+                ptr = ptr.add(2);
+
+                // AT_ENTRY (9): entry point of the main executable.
+                ptr.write(9);
+                ptr.add(1).write(if proc.elf_entry != 0 {
+                    proc.elf_entry
+                } else {
+                    proc.entry_point.as_u64()
+                });
+                ptr = ptr.add(2);
+
+                // AT_UID (11), AT_EUID (12), AT_GID (13), AT_EGID (14)
+                for &(t, v) in &[(11u64, 0u64), (12, 0), (13, 0), (14, 0)] {
+                    ptr.write(t);
+                    ptr.add(1).write(v);
+                    ptr = ptr.add(2);
+                }
+
+                // AT_HWCAP (16)
+                ptr.write(16);
+                ptr.add(1).write(0);
+                ptr = ptr.add(2);
+
+                // AT_CLKTCK (17)
+                ptr.write(17);
+                ptr.add(1).write(100);
+                ptr = ptr.add(2);
+
+                // AT_SECURE (23)
+                ptr.write(23);
+                ptr.add(1).write(0);
+                ptr = ptr.add(2);
+
+                // AT_EXECFN (31)
+                ptr.write(31);
+                ptr.add(1).write(execfn_ptr);
+                ptr = ptr.add(2);
+
+                // AT_MINSIGSTKSZ (51)
+                ptr.write(51);
+                ptr.add(1).write(2048);
+                ptr = ptr.add(2);
+
+                // Redox runtime FDs: AT_REDOX_PROC_FD=41, THR_FD=42, NS_FD=43.
+                // ponytail: one pseudo FD is enough for early Orbital runtime calls.
+                ptr.write(41);
+                ptr.add(1).write(0x7a69);
+                ptr = ptr.add(2);
+                ptr.write(42);
+                ptr.add(1).write(0x7a69);
+                ptr = ptr.add(2);
+                ptr.write(43);
+                ptr.add(1).write(usize::MAX as u64);
+                ptr = ptr.add(2);
+
+                // AT_NULL (0)
+                ptr.write(0);
+                ptr.add(1).write(0);
+            }
         }
     }
 
@@ -401,9 +468,9 @@ pub unsafe extern "C" fn kthread_trampoline_wrapper() -> ! {
     unsafe { kthread_trampoline() }
 }
 
-/// Atomically update the stacks used for Ring 3 -> Ring 0 transitions.
-/// This includes both the TSS.RSP0 (for interrupts) and the KERNEL_STACK
-/// global (for syscalls).
+/// Update the stacks used for Ring 3 -> Ring 0 transitions on the current CPU.
+/// Both are per-CPU: this CPU's TSS.RSP0 (interrupts) and its PerCpu
+/// kernel_stack_top (syscall entry).
 pub fn update_trap_stacks(stack_top: u64) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         gdt::set_tss_stack(x86_64::VirtAddr::new(stack_top));

@@ -158,6 +158,7 @@ global_asm!(
 
         # Call Rust handler (RDI = &mut CpuState)
         mov rdi, rsp
+        sti
         call rust_syscall_handler
 
         # Restore registers (reverse push order: rax first, r15 last)
@@ -207,16 +208,26 @@ global_asm!(
 
     .global syscall_entry
     syscall_entry:
-        # 1. Save user RSP, load kernel stack (KERNEL_STACK is preserved)
-        mov [rip + KERNEL_STACK_SAVE], rsp
-        mov rsp, [rip + KERNEL_STACK]
+        # 1. Per-CPU stack switch.
+        #    GS.base is the current CPU's PerCpu area in *both* rings: no entry
+        #    path executes swapgs, and user ARCH_SET_GS only writes
+        #    IA32_KERNEL_GS_BASE, which is never exchanged into GS.base. So
+        #    user GS is unsupported until swapgs is added to every entry path.
+        #    Offsets asserted in per_cpu.rs (24 = kernel_stack_top,
+        #    32 = syscall_user_rsp).
+        #    SFMASK cleared IF on the `syscall` instruction, so no interrupt or
+        #    context switch can see the half-built frame or overwrite the
+        #    scratch slot before it is pushed below.
+        #    No GPR may be clobbered here: step 3 pushes the user's values.
+        mov qword ptr gs:[32], rsp      # save user RSP (this CPU only)
+        mov rsp, qword ptr gs:[24]      # switch to this CPU's kernel stack
 
         # 2. Push fake interrupt frame
-        push 0x1B                   # ss (User DS)
-        push [rip + KERNEL_STACK_SAVE]  # rsp (User RSP)
-        push r11                    # rflags (User RFLAGS)
-        push 0x23                   # cs (User CS)
-        push rcx                    # rip (User RIP)
+        push 0x1B                       # ss (User DS)
+        push qword ptr gs:[32]          # rsp (User RSP, saved in step 1)
+        push r11                        # rflags (User RFLAGS)
+        push 0x23                       # cs (User CS)
+        push rcx                        # rip (User RIP)
 
         # 3. Push general purpose registers in CpuState order (r15 lowest addr)
         push r15
@@ -235,8 +246,9 @@ global_asm!(
         push rcx
         push rax
 
-        # 4. Call Rust handler (RDI = &mut CpuState matching struct layout)
+        # 4. Call Rust handler (RDI = &mut CpuState matching struct layout).
         mov rdi, rsp
+        sti
         call rust_syscall_handler
 
         # 5. Restore registers (reverse of push: rax first, r15 last)
@@ -290,8 +302,8 @@ global_asm!(
         pxor xmm14, xmm14
         pxor xmm15, xmm15
 
-        # KERNEL_STACK still holds the kernel stack top (preserved through
-        # step 1 — never overwritten). Return to Ring 3 via sysretq.
+        # Return to Ring 3 via sysretq. gs: still points at the kernel PerCpu
+        # area (no swapgs in this kernel), so the next entry finds it intact.
         sysretq
     "#
 );
@@ -319,12 +331,6 @@ pub struct TrapFrame {
     pub ss: u64,
 }
 
-#[unsafe(no_mangle)]
-pub static mut KERNEL_STACK: u64 = 0;
-
-#[unsafe(no_mangle)]
-pub static mut KERNEL_STACK_SAVE: u64 = 0;
-
 /// Bounded debug-log budget for PID 2 (the embedded Orbital compositor).
 /// Orbital issues a high volume of syscalls in its ~16 ms render loop; logging
 /// all of them floods the serial console. After this many non-essential lines,
@@ -350,10 +356,12 @@ fn should_log_syscall(pid: u64, number: u64) -> bool {
     prev < PID2_DEBUG_CAP
 }
 
+/// Set the kernel stack top used by Ring 3 -> Ring 0 syscall entry on the
+/// *current* CPU. Called on every context switch, so this CPU's slot always
+/// names the process running here — a shared global would be clobbered by the
+/// other CPUs (or by a preempting task on this one).
 pub fn set_kernel_stack(stack: u64) {
-    unsafe {
-        KERNEL_STACK = stack;
-    }
+    crate::arch::x86_64::per_cpu::current_cpu_mut().kernel_stack_top = stack;
 }
 
 pub fn init_syscalls() {
@@ -429,9 +437,21 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
         let (cpu_state, is_exited) = {
             let proc = &mut *proc_ptr;
             let pid_val = proc.pid.0;
+            // First syscall means the process ran past its entry-window resume
+            // point; re-enable normal preemption for it.
+            proc.userspace_entered = true;
             let mut ctx = crate::abi::syscall::SyscallContext::new(num, args, proc);
             let log_syscall = should_log_syscall(pid_val, num);
-            if log_syscall {
+            if pid_val == 3 || pid_val == 4 {
+                crate::println!(
+                    "[Syscall Debug] PID {}: number={} args={:x?} rip={:#x} rsp={:#x}",
+                    pid_val,
+                    num,
+                    args,
+                    frame.rip,
+                    frame.rsp
+                );
+            } else if log_syscall {
                 crate::println!(
                     "[Syscall Debug] PID {}: number={} args={:x?}",
                     pid_val,
@@ -459,7 +479,8 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
                     let errno_val = match e {
                         crate::abi::AbiError::UnsupportedSyscall(_) => 38, // ENOSYS
                         crate::abi::AbiError::PermissionDenied => 13,      // EACCES
-                        _ => 1,                                            // EPERM or default error
+                        crate::abi::AbiError::Other(s) if s.contains("EFAULT") => 14,
+                        _ => 1, // EPERM or default error
                     };
                     proc.cpu_state.rax = -(errno_val as i64) as u64;
                 }
@@ -474,6 +495,16 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
                 matches!(proc.state, crate::process::ProcessState::Exited(_)),
             )
         };
+
+        if pid.0 == 3 || pid.0 == 4 {
+            crate::println!(
+                "[Syscall Debug] PID {}: exit num={} ret_rip={:#x} ret_rax={:#x}",
+                pid.0,
+                num,
+                cpu_state.rip,
+                cpu_state.rax
+            );
+        }
 
         *frame = cpu_state;
 

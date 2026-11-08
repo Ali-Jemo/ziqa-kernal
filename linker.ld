@@ -29,6 +29,18 @@ SECTIONS
 
     . = ALIGN(0x1000);
 
+    .tdata ALIGN(0x1000) :
+    {
+        *(.tdata .tdata.*)
+    }
+
+    .tbss ALIGN(0x1000) (NOLOAD) :
+    {
+        *(.tbss .tbss.*)
+    }
+
+    . = ALIGN(0x1000);
+
     .bss ALIGN(0x1000) (NOLOAD) :
     {
         *(.bss .bss.*)

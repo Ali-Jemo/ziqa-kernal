@@ -1,21 +1,23 @@
 use crate::abi::AbiError;
+use crate::capability::ResourceKind;
+use crate::memory::FRAME_ALLOCATOR;
+use crate::memory::paging::current_mapper;
 /// Shared Memory IPC for ZiqaKernel
 ///
 /// Provides the fastest possible communication by allowing processes
 /// to share the same physical memory frames. Zero-copy.
 use crate::process::Pid;
-use crate::memory::paging::{current_mapper};
-use crate::memory::FRAME_ALLOCATOR;
 use alloc::collections::BTreeMap;
 use spin::Mutex;
-use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame, Mapper, FrameAllocator};
 use x86_64::VirtAddr;
+use x86_64::structures::paging::mapper::Translate;
+use x86_64::structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame};
 
 /// A shared memory segment
 pub struct ShmRegion {
     pub id: u32,
     pub owner: Pid,
-    pub phys_frames: alloc::vec::Vec<PhysFrame>, 
+    pub phys_frames: alloc::vec::Vec<PhysFrame>,
     pub size: usize,
 }
 
@@ -39,19 +41,54 @@ impl ShmManager {
 
     /// Create a new shared memory region
     pub fn create(&mut self, owner: Pid, size: usize) -> Result<u32, AbiError> {
-        let mut frames = alloc::vec::Vec::new();
+        const MAX_SHM_BYTES: usize = 16 * 1024 * 1024;
+        if size == 0 || size > MAX_SHM_BYTES {
+            return Err(AbiError::OutOfBounds);
+        }
         let num_pages = (size + 4095) / 4096;
+        let mut frames = alloc::vec::Vec::with_capacity(num_pages);
 
         let mut fa_guard = FRAME_ALLOCATOR.lock();
-        if let Some(fa) = fa_guard.as_mut() {
-            for _ in 0..num_pages {
-                let frame = fa.allocate_frame().ok_or(AbiError::Other("OOM in SHM"))?;
-                frames.push(frame);
+        let fa = fa_guard.as_mut().ok_or(AbiError::Other("FA missing"))?;
+        for _ in 0..num_pages {
+            let frame = match fa.allocate_frame() {
+                Some(f) => f,
+                None => {
+                    drop(fa_guard);
+                    for f in frames {
+                        unsafe { crate::memory::frame_allocator::deallocate_frame(f) };
+                    }
+                    return Err(AbiError::Other("OOM in SHM"));
+                }
+            };
+            // Zero SHM contents to avoid leaking prior data.
+            let virt = crate::memory::paging::phys_offset() + frame.start_address().as_u64();
+            unsafe { core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 4096) };
+            frames.push(frame);
+        }
+        drop(fa_guard);
+
+        // Find an unused id (bounded scan).
+        let mut id = self.next_id;
+        for _ in 0..=u32::MAX {
+            if id == 0 {
+                id = 1;
+            }
+            if !self.regions.contains_key(&id) {
+                break;
+            }
+            id = id.wrapping_add(1);
+            if id == self.next_id {
+                for f in frames {
+                    unsafe { crate::memory::frame_allocator::deallocate_frame(f) };
+                }
+                return Err(AbiError::Other("SHM id exhausted"));
             }
         }
-
-        let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
 
         let region = ShmRegion {
             id,
@@ -59,44 +96,109 @@ impl ShmManager {
             phys_frames: frames,
             size,
         };
-
         self.regions.insert(id, region);
         Ok(id)
     }
 
-    /// Attach a region to a process address space
+    /// Attach a region to the current process address space.
+    /// Uses deterministic slot `SHM_BASE + id * SHM_SLOT_SIZE` so `translate`/io_uring
+    /// vaddr resolution remain correct.
     pub fn attach(&self, id: u32, pid: Pid) -> Result<u64, AbiError> {
-        if let Some(region) = self.regions.get(&id) {
-            let mut mapper = unsafe { current_mapper() };
-            let mut fa_guard = FRAME_ALLOCATOR.lock();
-            let fa = fa_guard.as_mut().ok_or(AbiError::Other("FA missing"))?;
+        let (current_pid, has_cap) = crate::process::scheduler::with_current_task(|proc| {
+            let cap = proc
+                .capabilities
+                .has_permission(ResourceKind::Memory, true, false)
+                || proc
+                    .capabilities
+                    .has_permission(ResourceKind::IpcChannel, true, false);
+            (proc.pid, cap)
+        })
+        .ok_or(AbiError::PermissionDenied)?;
 
-            // Pick a virtual address (simplified: static range for SHM)
-            let virt_base = 0x8000_0000 + (id as u64 * 0x100_0000); // Each SHM gets 16MB virtual slot
-            
-            for (i, &frame) in region.phys_frames.iter().enumerate() {
-                let page: Page<x86_64::structures::paging::Size4KiB> = Page::containing_address(VirtAddr::new(virt_base + (i as u64 * 4096)));
-                let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
-                
-                unsafe {
-                    match mapper.map_to(page, frame, flags, fa) {
-                        Ok(flusher) => flusher.flush(),
-                        Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
-                            // ponytail: don't silently swallow — a second attach of the same SHM slot
-                            // at virt_base means the slot is already occupied. Return an error so the
-                            // caller doesn't assume a fresh mapping.
-                            return Err(AbiError::Other("SHM slot already mapped"));
+        if current_pid.0 != 0 && pid != current_pid && !has_cap {
+            return Err(AbiError::PermissionDenied);
+        }
+
+        let region = self
+            .regions
+            .get(&id)
+            .ok_or(AbiError::Other("SHM region not found"))?;
+        if current_pid.0 != 0 && region.owner != current_pid && !has_cap {
+            return Err(AbiError::PermissionDenied);
+        }
+
+        const SHM_BASE: u64 = 0x8000_0000;
+        const SHM_LIMIT: u64 = 0xA000_0000;
+        const SHM_SLOT_SIZE: u64 = 0x100_0000; // 16MB per slot
+        let virt_base = SHM_BASE
+            .checked_add(
+                (id as u64)
+                    .checked_mul(SHM_SLOT_SIZE)
+                    .ok_or(AbiError::OutOfBounds)?,
+            )
+            .ok_or(AbiError::OutOfBounds)?;
+        let region_bytes = ((region.phys_frames.len() as u64).saturating_mul(4096)).max(4096);
+        if virt_base
+            .checked_add(region_bytes)
+            .ok_or(AbiError::OutOfBounds)?
+            > SHM_LIMIT
+        {
+            return Err(AbiError::OutOfBounds);
+        }
+
+        let mut mapper = unsafe { current_mapper() };
+        // Reject if slot appears occupied (conservative: check first+last page).
+        let first = Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+            VirtAddr::new(virt_base),
+        );
+        let last_addr = virt_base + (region.phys_frames.len().saturating_sub(1) as u64) * 4096;
+        let last = Page::<x86_64::structures::paging::Size4KiB>::containing_address(VirtAddr::new(
+            last_addr,
+        ));
+        if mapper.translate_addr(first.start_address()).is_some()
+            || mapper.translate_addr(last.start_address()).is_some()
+        {
+            return Err(AbiError::Other("SHM slot already mapped"));
+        }
+
+        let mut fa_guard = FRAME_ALLOCATOR.lock();
+        let fa = fa_guard.as_mut().ok_or(AbiError::Other("FA missing"))?;
+        let flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+        let mut mapped = 0usize;
+        for (i, &frame) in region.phys_frames.iter().enumerate() {
+            let page: Page<x86_64::structures::paging::Size4KiB> =
+                Page::containing_address(VirtAddr::new(virt_base + (i as u64 * 4096)));
+            // SAFETY: SHM frame is owned by region; mapping shares it into caller AS.
+            let res = unsafe { mapper.map_to(page, frame, flags, fa) };
+            match res {
+                Ok(flusher) => {
+                    flusher.flush();
+                    mapped += 1;
+                }
+                Err(_) => {
+                    // Roll back partial mapping.
+                    for j in 0..mapped {
+                        let p: Page<x86_64::structures::paging::Size4KiB> =
+                            Page::containing_address(VirtAddr::new(virt_base + (j as u64 * 4096)));
+                        if let Ok((_f, fl)) = mapper.unmap(p) {
+                            fl.flush();
                         }
-                        Err(_) => return Err(AbiError::Other("SHM mapping failed")),
                     }
+                    return Err(AbiError::Other("SHM mapping failed"));
                 }
             }
-
-            crate::klog!(crate::klog::Level::Info, "SHM: Attached region {} to PID {} at 0x{:x}", id, pid.0, virt_base);
-            Ok(virt_base) // Return virtual address where it's attached
-        } else {
-            Err(AbiError::Other("SHM region not found"))
         }
+
+        crate::klog!(
+            crate::klog::Level::Info,
+            "SHM: Attached region {} to PID {} at 0x{:x}",
+            id,
+            pid.0,
+            virt_base
+        );
+        Ok(virt_base)
     }
 
     /// Find which SHM region contains this virtual address for a given process (Simplified)

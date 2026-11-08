@@ -5,7 +5,7 @@ use virtio_drivers::device::gpu::VirtIOGpu;
 use virtio_drivers::transport::mmio::{MmioTransport, VirtIOHeader};
 
 use crate::drivers::device_manager::Driver;
-use crate::drivers::pci::{bar_address, PciDevice};
+use crate::drivers::pci::{PciDevice, bar_address};
 use crate::drivers::virtio_hal::VirtioHal;
 
 pub struct VirtioGpuDevice {
@@ -37,7 +37,9 @@ impl Driver for VirtioGpuDriver {
     fn init(&self, device: &PciDevice) -> Result<(), ()> {
         crate::println!(
             "[VirtIO-GPU] Initializing device at {:02X}:{:02X}.{}",
-            device.bus, device.dev, device.func
+            device.bus,
+            device.dev,
+            device.func
         );
 
         let mut mmio_addr = None;
@@ -64,13 +66,17 @@ impl Driver for VirtioGpuDriver {
                                 Ok((w, h)) => {
                                     crate::println!(
                                         "[VirtIO-GPU] Device initialized successfully. Native resolution: {}x{}",
-                                        w, h
+                                        w,
+                                        h
                                     );
-                                    
+
                                     // Register IPC channel for GPU service
                                     let chan_id = crate::ipc::create_channel().ok_or(())?;
                                     *GPU_IPC_CHANNEL.lock() = Some(chan_id);
-                                    crate::println!("[VirtIO-GPU] GPU IPC channel registered: {}", chan_id);
+                                    crate::println!(
+                                        "[VirtIO-GPU] GPU IPC channel registered: {}",
+                                        chan_id
+                                    );
 
                                     // We don't allocate the framebuffer here. That's done in init_display.
                                     let wrapped = Arc::new(VirtioGpuDevice {
@@ -83,13 +89,19 @@ impl Driver for VirtioGpuDriver {
                                     Ok(())
                                 }
                                 Err(e) => {
-                                    crate::println!("[VirtIO-GPU] Failed to get resolution: {:?}", e);
+                                    crate::println!(
+                                        "[VirtIO-GPU] Failed to get resolution: {:?}",
+                                        e
+                                    );
                                     Err(())
                                 }
                             }
                         }
                         Err(e) => {
-                            crate::println!("[VirtIO-GPU] Failed to initialize VirtIO GPU driver: {:?}", e);
+                            crate::println!(
+                                "[VirtIO-GPU] Failed to initialize VirtIO GPU driver: {:?}",
+                                e
+                            );
                             Err(())
                         }
                     }
@@ -154,13 +166,13 @@ pub fn init_display() -> bool {
         let mut gpu_lock = VIRTIO_GPU.lock();
         if let Some(gpu) = gpu_lock.as_mut() {
             let mut inner = gpu.inner.lock();
-            
+
             match inner.setup_framebuffer() {
                 Ok(fb) => {
                     let ptr = fb.as_mut_ptr();
                     let gpu_mut = unsafe { &mut *(Arc::as_ptr(gpu) as *mut VirtioGpuDevice) };
                     gpu_mut.fb_ptr = ptr;
-                    
+
                     ptr_opt = Some(ptr);
                     w = gpu.width;
                     h = gpu.height;
@@ -173,7 +185,12 @@ pub fn init_display() -> bool {
     }
 
     if let Some(ptr) = ptr_opt {
-        crate::println!("[VirtIO-GPU] Framebuffer allocated at {:p} ({}x{})", ptr, w, h);
+        crate::println!(
+            "[VirtIO-GPU] Framebuffer allocated at {:p} ({}x{})",
+            ptr,
+            w,
+            h
+        );
         crate::drivers::fb_console::init(ptr, w as usize, h as usize, (w * 4) as usize);
         true
     } else {
@@ -199,38 +216,44 @@ pub fn draw_test_pattern() {
         if gpu.fb_ptr.is_null() {
             return;
         }
-        
+
         let w = gpu.width as usize;
         let h = gpu.height as usize;
-        
+
         // Simple color bars
         for y in 0..h {
             for x in 0..w {
                 let color = match (x / (w / 8)) % 8 {
-                    0 => 0xFFFFFF, // White
-                    1 => 0xFFFF00, // Yellow
-                    2 => 0x00FFFF, // Cyan
-                    3 => 0x00FF00, // Green
+                    0 => 0xFFFFFF,   // White
+                    1 => 0xFFFF00,   // Yellow
+                    2 => 0x00FFFF,   // Cyan
+                    3 => 0x00FF00,   // Green
                     4 => 0xFFFF00FF, // Magenta
-                    5 => 0xFF0000, // Red
-                    6 => 0x0000FF, // Blue
-                    7 => 0x000000, // Black
+                    5 => 0xFF0000,   // Red
+                    6 => 0x0000FF,   // Blue
+                    7 => 0x000000,   // Black
                     _ => 0,
                 };
-                
+
                 unsafe {
                     let ptr = gpu.fb_ptr.add(y * w * 4 + x * 4) as *mut u32;
                     core::ptr::write_volatile(ptr, color);
                 }
             }
         }
-        
+
         flush();
     }
 }
 
 pub static GPU_IPC_CHANNEL: Mutex<Option<u32>> = Mutex::new(None);
 pub fn gpu_ipc_listener(_arg: *const ()) {
+    crate::println!(
+        "[GPU-LSN] listener start pid={:?}",
+        crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .map(|p| p.0)
+    );
     let chan_id = match *GPU_IPC_CHANNEL.lock() {
         Some(id) => id,
         None => {
@@ -241,16 +264,31 @@ pub fn gpu_ipc_listener(_arg: *const ()) {
             return;
         }
     };
+    crate::println!("[GPU-LSN] chan={} entering loop", chan_id);
+    let mut iter: u64 = 0;
     loop {
+        iter += 1;
+        if iter == 1 || iter % 100000 == 0 {
+            crate::println!("[GPU-LSN] iter={} before recv", iter);
+        }
         if let Ok(msg) = crate::ipc::recv(chan_id) {
+            if iter == 1 || iter % 100000 == 0 {
+                crate::println!("[GPU-LSN] iter={} got msg", iter);
+            }
             if msg.len > 0 {
                 match msg.data[0] {
-                    1 => flush(),          // Flush
+                    1 => flush(),             // Flush
                     2 => draw_test_pattern(), // Draw test pattern
                     _ => {}
                 }
             }
         }
+        if iter == 1 || iter % 100000 == 0 {
+            crate::println!("[GPU-LSN] iter={} before yield", iter);
+        }
         crate::process::scheduler::yield_now();
+        if iter == 1 || iter % 100000 == 0 {
+            crate::println!("[GPU-LSN] iter={} after yield", iter);
+        }
     }
 }

@@ -8,10 +8,10 @@
 //! Single producer (kernel), single consumer (compositor). All atomics
 //! are acquire/release — no SeqCst needed for the SPSC pattern.
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use crate::abi::AbiError;
 use crate::ipc::shm::SHM;
 use crate::memory::paging::phys_offset;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 /// Maximum event payload in bytes (slot is 64 B total: kind(4)+flags(4)+seq(8)+data=48).
@@ -91,19 +91,27 @@ pub fn register(compositor_pid: u32) -> Result<u64, AbiError> {
     }
 
     let size = core::mem::size_of::<EventRing>();
-    let shm_id = SHM.lock().create(crate::process::Pid(compositor_pid as u64), size)?;
+    let shm_id = SHM
+        .lock()
+        .create(crate::process::Pid(compositor_pid as u64), size)?;
 
     // Single page — frame 0 covers the whole ring via phys_offset
-    let kernel_addr = SHM.lock().get_region(shm_id)
+    let kernel_addr = SHM
+        .lock()
+        .get_region(shm_id)
         .and_then(|r| r.phys_frames.first())
         .map(|frame| (phys_offset() + frame.start_address().as_u64()).as_u64())
         .ok_or(AbiError::Other("COMPOSITOR_RING: no frames"))?;
 
-    let compositor_addr = SHM.lock().attach(shm_id, crate::process::Pid(compositor_pid as u64))?;
+    let compositor_addr = SHM
+        .lock()
+        .attach(shm_id, crate::process::Pid(compositor_pid as u64))?;
 
     // Zero-initialize ring
     let ring_ptr = kernel_addr as *mut EventRing;
-    unsafe { ring_ptr.write(EventRing::new()); }
+    unsafe {
+        ring_ptr.write(EventRing::new());
+    }
 
     *guard = Some(RingHandle {
         kernel_addr,
@@ -114,7 +122,10 @@ pub fn register(compositor_pid: u32) -> Result<u64, AbiError> {
     crate::klog!(
         crate::klog::Level::Info,
         "[COMPOSITOR_RING] registered kernel=0x{:x} compositor=0x{:x} shm_id={} pid={}",
-        kernel_addr, compositor_addr, shm_id, compositor_pid
+        kernel_addr,
+        compositor_addr,
+        shm_id,
+        compositor_pid
     );
 
     Ok(compositor_addr)
@@ -133,7 +144,14 @@ pub fn push_event(kind: EventKind, data: &[u8]) -> Result<(), ()> {
 
     let ring = unsafe { &mut *(h.kernel_addr as *mut EventRing) };
     let head = ring.head.load(Ordering::Relaxed);
-    let tail = ring.tail.load(Ordering::Acquire);
+    let mut tail = ring.tail.load(Ordering::Acquire);
+    // The consumer owns tail and can corrupt it (tail > head). Without this
+    // resync, head - tail underflows and the ring reports full forever,
+    // silently dropping all input events.
+    if tail > head {
+        ring.tail.store(head, Ordering::Release);
+        tail = head;
+    }
 
     if head - tail >= RING_CAP as u64 {
         return Err(()); // ring full
@@ -157,7 +175,9 @@ pub fn push_event(kind: EventKind, data: &[u8]) -> Result<(), ()> {
     if h.compositor_pid != 0 {
         crate::process::scheduler::with_process_mut(
             crate::process::Pid(h.compositor_pid as u64),
-            |proc| { proc.unblock(); },
+            |proc| {
+                proc.unblock();
+            },
         );
     }
     Ok(())
@@ -172,7 +192,10 @@ pub fn push_event(kind: EventKind, data: &[u8]) -> Result<(), ()> {
 pub fn wait_for_events(observed_seq: u64) -> Result<u64, AbiError> {
     let kvaddr = {
         let guard = COMPOSITOR_RING.lock();
-        guard.as_ref().ok_or(AbiError::Other("ring not registered"))?.kernel_addr
+        guard
+            .as_ref()
+            .ok_or(AbiError::Other("ring not registered"))?
+            .kernel_addr
     };
 
     loop {

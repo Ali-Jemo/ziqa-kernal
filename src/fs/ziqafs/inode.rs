@@ -9,9 +9,8 @@ use crate::zig_kernel_ops;
 fn calculate_inode_checksum(inode: &Inode) -> u32 {
     let mut temp = *inode;
     temp.checksum = 0;
-    let bytes = unsafe {
-        core::slice::from_raw_parts(&temp as *const Inode as *const u8, INODE_SIZE)
-    };
+    let bytes =
+        unsafe { core::slice::from_raw_parts(&temp as *const Inode as *const u8, INODE_SIZE) };
     zig_kernel_ops::crc32(bytes)
 }
 pub fn read_inode(device: &dyn BlockDevice, inode_id: u32) -> Result<Inode, AbiError> {
@@ -29,11 +28,39 @@ pub fn read_inode(device: &dyn BlockDevice, inode_id: u32) -> Result<Inode, AbiE
     }
     Ok(inode)
 }
-pub fn patch_inode_raw(device: &dyn BlockDevice, inode_id: u32, offset: usize, data: &[u8]) -> Result<(), AbiError> {
+pub fn patch_inode_raw(
+    device: &dyn BlockDevice,
+    inode_id: u32,
+    offset: usize,
+    data: &[u8],
+) -> Result<(), AbiError> {
+    if inode_id >= INODE_COUNT {
+        return Err(AbiError::OutOfBounds);
+    }
+    let base = inode_id as usize * INODE_SIZE;
+    let o = base.checked_add(offset).ok_or(AbiError::OutOfBounds)?;
+    let end = o.checked_add(data.len()).ok_or(AbiError::OutOfBounds)?;
+    if end > base + INODE_SIZE || end > BLOCK_SIZE {
+        return Err(AbiError::OutOfBounds);
+    }
     let mut buf = [0u8; BLOCK_SIZE];
     read_block(device, INODE_TABLE_BLOCK, &mut buf)?;
-    let o = inode_id as usize * INODE_SIZE + offset;
-    buf[o..o+data.len()].copy_from_slice(data);
+    buf[o..end].copy_from_slice(data);
+    // Recompute checksum for the patched inode (keeps on-disk inode valid).
+    let mut inode: Inode =
+        unsafe { core::ptr::read_unaligned(buf[base..].as_ptr() as *const Inode) };
+    inode.checksum = 0;
+    let bytes = unsafe {
+        core::slice::from_raw_parts(&inode as *const Inode as *const u8, INODE_SIZE)
+    };
+    inode.checksum = zig_kernel_ops::crc32(bytes);
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            &inode as *const Inode as *const u8,
+            buf[base..].as_mut_ptr(),
+            INODE_SIZE,
+        );
+    }
     write_block(device, INODE_TABLE_BLOCK, &buf)
 }
 
@@ -64,10 +91,14 @@ pub fn alloc_inode(
     mode: u16,
 ) -> Result<u32, AbiError> {
     let mut buf = [0u8; BLOCK_SIZE];
-    // ARCH: [inode→block] CS-03 alloc_inode scans INODE_TABLE_BLOCK for a free slot (mode==0).
-    //       Read-modify-write pattern; Zig helper bitmap_find_clear operates on the loaded buffer.
+    // The first four bytes are the checksum, not the allocation marker.
+    // Only a zero mode marks an inode slot free.
     read_block(device, INODE_TABLE_BLOCK, &mut buf)?;
-    let i = zig_kernel_ops::inode_find_free(&buf, INODE_COUNT, INODE_SIZE as u32, 1)
+    let i = (1..INODE_COUNT)
+        .find(|&i| {
+            let offset = i as usize * INODE_SIZE + 4;
+            buf[offset] == 0 && buf[offset + 1] == 0
+        })
         .ok_or(AbiError::Other("No free inodes"))?;
     let offset = i as usize * INODE_SIZE;
     let now = crate::timer::TIMER.lock().uptime_secs() as u32;
@@ -127,7 +158,10 @@ pub fn inode_get_block(
     logical: u32,
 ) -> Result<(u32, u32), AbiError> {
     if logical < 10 {
-        return Ok((inode.blocks[logical as usize], inode.block_checksums[logical as usize]));
+        return Ok((
+            inode.blocks[logical as usize],
+            inode.block_checksums[logical as usize],
+        ));
     }
     let idx = (logical - 10) as usize;
     if idx < BLOCK_SIZE / 8 {
@@ -139,8 +173,9 @@ pub fn inode_get_block(
         if inode.indirect_checksum != 0 && zig_kernel_ops::crc32(&buf) != inode.indirect_checksum {
             return Err(AbiError::Other("Indirect block checksum mismatch"));
         }
-        let ptrs: &[(u32, u32)] =
-            unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8) };
+        let ptrs: &[(u32, u32)] = unsafe {
+            core::slice::from_raw_parts(buf.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8)
+        };
         return Ok(ptrs[idx]);
     }
     let idx2 = idx - BLOCK_SIZE / 8;
@@ -150,11 +185,14 @@ pub fn inode_get_block(
         }
         let mut buf = [0u8; BLOCK_SIZE];
         read_block(device, inode.double_indirect, &mut buf)?;
-        if inode.double_indirect_checksum != 0 && zig_kernel_ops::crc32(&buf) != inode.double_indirect_checksum {
+        if inode.double_indirect_checksum != 0
+            && zig_kernel_ops::crc32(&buf) != inode.double_indirect_checksum
+        {
             return Err(AbiError::Other("Double indirect block checksum mismatch"));
         }
-        let l1: &[(u32, u32)] =
-            unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8) };
+        let l1: &[(u32, u32)] = unsafe {
+            core::slice::from_raw_parts(buf.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8)
+        };
         let l1_idx = idx2 / (BLOCK_SIZE / 8);
         let l2_idx = idx2 % (BLOCK_SIZE / 8);
         if l1[l1_idx].0 == 0 {
@@ -166,8 +204,9 @@ pub fn inode_get_block(
         if l1_checksum != 0 && zig_kernel_ops::crc32(&buf2) != l1_checksum {
             return Err(AbiError::Other("L2 pointer block checksum mismatch"));
         }
-        let l2: &[(u32, u32)] =
-            unsafe { core::slice::from_raw_parts(buf2.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8) };
+        let l2: &[(u32, u32)] = unsafe {
+            core::slice::from_raw_parts(buf2.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8)
+        };
         return Ok(l2[l2_idx]);
     }
     Err(AbiError::Other("File too large"))
@@ -179,6 +218,11 @@ pub fn inode_alloc_block(
     inode: &mut Inode,
     logical: u32,
 ) -> Result<u32, AbiError> {
+    // Pointer blocks hold (block, checksum) pairs, exactly like inode_get_block
+    // and inode_set_block. Reading them as plain u32 arrays made every indirect
+    // slot past the first one address a checksum instead of a block.
+    const PTRS: usize = BLOCK_SIZE / 8;
+
     if logical < 10 {
         if inode.blocks[logical as usize] == 0 {
             inode.blocks[logical as usize] = alloc_data_block(device, sb)?;
@@ -186,7 +230,7 @@ pub fn inode_alloc_block(
         return Ok(inode.blocks[logical as usize]);
     }
     let idx = (logical - 10) as usize;
-    if idx < BLOCK_SIZE / 4 {
+    if idx < PTRS {
         if inode.indirect == 0 {
             inode.indirect = alloc_data_block(device, sb)?;
         }
@@ -194,17 +238,18 @@ pub fn inode_alloc_block(
         // ARCH: [inode→block] CS-08 inode_alloc_block reads the indirect pointer block to find
         //       or allocate a slot. Read-modify-write; writes back only if a new slot was added.
         read_block(device, inode.indirect, &mut buf)?;
-        let ptrs: &mut [u32] = unsafe {
-            core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u32, BLOCK_SIZE / 4)
-        };
-        if ptrs[idx] == 0 {
-            ptrs[idx] = alloc_data_block(device, sb)?;
+        let ptrs: &mut [(u32, u32)] =
+            unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut (u32, u32), PTRS) };
+        if ptrs[idx].0 == 0 {
+            // Checksum is filled in by inode_set_block once the data is written.
+            ptrs[idx].0 = alloc_data_block(device, sb)?;
             write_block(device, inode.indirect, &buf)?;
+            inode.indirect_checksum = zig_kernel_ops::crc32(&buf);
         }
-        return Ok(ptrs[idx]);
+        return Ok(ptrs[idx].0);
     }
-    let idx2 = idx - BLOCK_SIZE / 4;
-    if idx2 < (BLOCK_SIZE / 4) * (BLOCK_SIZE / 4) {
+    let idx2 = idx - PTRS;
+    if idx2 < PTRS * PTRS {
         if inode.double_indirect == 0 {
             inode.double_indirect = alloc_data_block(device, sb)?;
         }
@@ -212,28 +257,32 @@ pub fn inode_alloc_block(
         // ARCH: [inode→block] CS-09 inode_alloc_block reads the double-indirect L1 block to
         //       locate or allocate the L2 pointer block for the target logical index.
         read_block(device, inode.double_indirect, &mut buf)?;
-        let l1: &mut [u32] = unsafe {
-            core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u32, BLOCK_SIZE / 4)
-        };
-        let l1_idx = idx2 / (BLOCK_SIZE / 4);
-        let l2_idx = idx2 % (BLOCK_SIZE / 4);
-        if l1[l1_idx] == 0 {
-            l1[l1_idx] = alloc_data_block(device, sb)?;
+        let l1: &mut [(u32, u32)] =
+            unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut (u32, u32), PTRS) };
+        let l1_idx = idx2 / PTRS;
+        let l2_idx = idx2 % PTRS;
+        if l1[l1_idx].0 == 0 {
+            l1[l1_idx].0 = alloc_data_block(device, sb)?;
             write_block(device, inode.double_indirect, &buf)?;
+            inode.double_indirect_checksum = zig_kernel_ops::crc32(&buf);
         }
-        let l1_phys = l1[l1_idx];
+        let l1_phys = l1[l1_idx].0;
         let mut buf2 = [0u8; BLOCK_SIZE];
         // ARCH: [inode→block] CS-10 inode_alloc_block reads the double-indirect L2 block to
         //       allocate the final data block if the slot is empty.
         read_block(device, l1_phys, &mut buf2)?;
-        let l2: &mut [u32] = unsafe {
-            core::slice::from_raw_parts_mut(buf2.as_mut_ptr() as *mut u32, BLOCK_SIZE / 4)
-        };
-        if l2[l2_idx] == 0 {
-            l2[l2_idx] = alloc_data_block(device, sb)?;
+        let l2: &mut [(u32, u32)] =
+            unsafe { core::slice::from_raw_parts_mut(buf2.as_mut_ptr() as *mut (u32, u32), PTRS) };
+        if l2[l2_idx].0 == 0 {
+            l2[l2_idx].0 = alloc_data_block(device, sb)?;
             write_block(device, l1_phys, &buf2)?;
+            // The L2 block changed: keep its checksum (stored in the L1 slot)
+            // in sync, or inode_get_block rejects the next read.
+            l1[l1_idx].1 = zig_kernel_ops::crc32(&buf2);
+            write_block(device, inode.double_indirect, &buf)?;
+            inode.double_indirect_checksum = zig_kernel_ops::crc32(&buf);
         }
-        return Ok(l2[l2_idx]);
+        return Ok(l2[l2_idx].0);
     }
     Err(AbiError::Other("File too large"))
 }
@@ -249,10 +298,6 @@ pub fn inode_set_block(
     if logical < 10 {
         inode.blocks[logical as usize] = new_phys;
         inode.block_checksums[logical as usize] = new_checksum;
-        return Ok(());
-    }
-    if logical < 10 {
-        inode.blocks[logical as usize] = new_phys;
         return Ok(());
     }
     let idx = (logical - 10) as usize;
@@ -313,11 +358,14 @@ pub fn free_inode_blocks(
     if inode.indirect != 0 {
         let mut buf = [0u8; BLOCK_SIZE];
         read_block(device, inode.indirect, &mut buf)?;
-        let ptrs: &[u32] =
-            unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u32, BLOCK_SIZE / 4) };
-        for &p in ptrs {
-            if p != 0 {
-                free_data_block(device, sb, p)?;
+        // (block, checksum) pairs — reading this as u32 freed checksums as if
+        // they were block numbers, corrupting the bitmap.
+        let ptrs: &[(u32, u32)] = unsafe {
+            core::slice::from_raw_parts(buf.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8)
+        };
+        for p in ptrs {
+            if p.0 != 0 {
+                free_data_block(device, sb, p.0)?;
             }
         }
         free_data_block(device, sb, inode.indirect)?;
@@ -325,21 +373,22 @@ pub fn free_inode_blocks(
     if inode.double_indirect != 0 {
         let mut buf = [0u8; BLOCK_SIZE];
         read_block(device, inode.double_indirect, &mut buf)?;
-        let l1: &[u32] =
-            unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u32, BLOCK_SIZE / 4) };
-        for &l1p in l1 {
-            if l1p != 0 {
+        let l1: &[(u32, u32)] = unsafe {
+            core::slice::from_raw_parts(buf.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8)
+        };
+        for l1p in l1 {
+            if l1p.0 != 0 {
                 let mut buf2 = [0u8; BLOCK_SIZE];
-                read_block(device, l1p, &mut buf2)?;
-                let l2: &[u32] = unsafe {
-                    core::slice::from_raw_parts(buf2.as_ptr() as *const u32, BLOCK_SIZE / 4)
+                read_block(device, l1p.0, &mut buf2)?;
+                let l2: &[(u32, u32)] = unsafe {
+                    core::slice::from_raw_parts(buf2.as_ptr() as *const (u32, u32), BLOCK_SIZE / 8)
                 };
-                for &p in l2 {
-                    if p != 0 {
-                        free_data_block(device, sb, p)?;
+                for p in l2 {
+                    if p.0 != 0 {
+                        free_data_block(device, sb, p.0)?;
                     }
                 }
-                free_data_block(device, sb, l1p)?;
+                free_data_block(device, sb, l1p.0)?;
             }
         }
         free_data_block(device, sb, inode.double_indirect)?;

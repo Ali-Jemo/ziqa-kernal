@@ -19,7 +19,11 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
+const PT_TLS: u32 = 7;
+const PT_GNU_STACK: u32 = 0x6474e551;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -78,6 +82,7 @@ struct Elf64Phdr {
     p_vaddr: u64,
     p_filesz: u64,
     p_memsz: u64,
+    p_align: u64,
 }
 
 // ── Pure parsers (no logging) ─────────────────────────────────────────────────
@@ -123,6 +128,7 @@ fn parse_phdr(b: &ElfBytes, offset: usize) -> Result<Elf64Phdr, AbiError> {
         p_vaddr: b.u64_at(offset + 16)?,
         p_filesz: b.u64_at(offset + 32)?,
         p_memsz: b.u64_at(offset + 40)?,
+        p_align: b.u64_at(offset + 48)?,
     })
 }
 
@@ -134,24 +140,29 @@ pub fn load_elf(binary: &[u8], process: &mut Process) -> Result<(), AbiError> {
     let b = ElfBytes::new(binary);
     let hdr = parse_header(&b)?;
 
+    process.interpreter = None;
+    process.interp_base = None;
+    process.tls_template = None;
+
     // ET_EXEC already contains absolute virtual addresses in e_entry/p_vaddr.
     // Only position-independent ET_DYN images need a kernel-chosen load base.
-    let load_base = if hdr.e_type == ET_DYN { 0x400000 } else { 0 };
+    let load_base = if hdr.e_type == ET_DYN { 0x400000u64 } else { 0u64 };
+    let entry = hdr.e_entry.checked_add(load_base).ok_or(AbiError::Other("ELF entry overflow"))?;
+    if entry >= 0x0000_8000_0000_0000 { return Err(AbiError::Other("ELF entry in kernel range")); }
 
     crate::println!(
         "[ELF] entry=0x{:x} (base=0x{:x}) phdrs={} type={}",
-        hdr.e_entry + load_base,
-        load_base,
-        hdr.e_phnum,
+        entry, load_base, hdr.e_phnum,
         if hdr.e_type == ET_EXEC { "EXEC" } else { "DYN" }
     );
 
-    process.entry_point = VirtAddr::new(hdr.e_entry + load_base);
-    process.elf_entry = hdr.e_entry + load_base;
-    process.cpu_state.rip = hdr.e_entry + load_base;
+    process.entry_point = VirtAddr::new(entry);
+    process.elf_entry = entry;
+    process.cpu_state.rip = entry;
 
     process.elf_phent = hdr.e_phentsize as u64;
     process.elf_phnum = hdr.e_phnum as u64;
+    process.elf_phdr = 0;
     let mut load_count = 0u32;
     let mut max_vaddr: u64 = 0;
 
@@ -163,21 +174,29 @@ pub fn load_elf(binary: &[u8], process: &mut Process) -> Result<(), AbiError> {
 
         match phdr.p_type {
             PT_LOAD => {
-                let vaddr = phdr.p_vaddr + load_base;
-                // ponytail: use checked math to prevent end_vaddr wraparound past kernel space
-                let end_vaddr = vaddr
-                    .checked_add(phdr.p_memsz)
-                    .ok_or(AbiError::Other("ELF segment memsz overflow"))?;
-                if end_vaddr > 0x0000_7FFF_FFFF_FFFF {
+                if phdr.p_filesz > phdr.p_memsz {
+                    return Err(AbiError::Other("ELF segment p_filesz > p_memsz"));
+                }
+                let vaddr = phdr.p_vaddr.checked_add(load_base).ok_or(AbiError::Other("ELF vaddr overflow"))?;
+                let end_vaddr = vaddr.checked_add(phdr.p_memsz).ok_or(AbiError::Other("ELF memsz overflow"))?;
+                if end_vaddr >= crate::memory::USER_ADDR_MAX {
                     return Err(AbiError::Other("ELF segment overlaps kernel space"));
                 }
-                if vaddr > end_vaddr {
-                    return Err(AbiError::Other("ELF segment address overflow"));
-                }
-
                 let aligned_vaddr = vaddr & !0xFFF;
-                let offset_diff = vaddr - aligned_vaddr;
-                let aligned_size = ((phdr.p_memsz + offset_diff + 0xFFF) & !0xFFF) as usize;
+                let offset_diff = vaddr.saturating_sub(aligned_vaddr);
+                // ELF requires (p_vaddr % page) == (p_offset % page) for loadable segments.
+                if offset_diff != (phdr.p_offset & 0xFFF) {
+                    return Err(AbiError::Other("ELF segment alignment mismatch"));
+                }
+                let file_off_end = phdr.p_offset.checked_add(phdr.p_filesz).ok_or(AbiError::Other("ELF file range overflow"))?;
+                if file_off_end as usize > b.len() {
+                    return Err(AbiError::Other("ELF segment exceeds file"));
+                }
+                let map_off = phdr.p_offset.checked_sub(offset_diff).ok_or(AbiError::Other("ELF file offset underflow"))?;
+                let map_fsz = phdr.p_filesz.checked_add(offset_diff).ok_or(AbiError::Other("ELF file size overflow"))?;
+                let map_msz = phdr.p_memsz.checked_add(offset_diff).ok_or(AbiError::Other("ELF mem size overflow"))?;
+                let aligned_size_u64 = (map_msz.checked_add(0xFFF).ok_or(AbiError::Other("ELF align overflow"))?) & !0xFFF;
+                let aligned_size = usize::try_from(aligned_size_u64).map_err(|_| AbiError::Other("ELF segment too large"))?;
 
                 let flags = crate::memory::paging::MemoryRegionFlags {
                     readable: (phdr.p_flags & PF_R) != 0,
@@ -192,8 +211,8 @@ pub fn load_elf(binary: &[u8], process: &mut Process) -> Result<(), AbiError> {
                     flags,
                     is_file_backed: false,
                     file_path: None,
-                    file_offset: phdr.p_offset.saturating_sub(offset_diff),
-                    file_size: phdr.p_filesz + offset_diff,
+                    file_offset: map_off,
+                    file_size: map_fsz,
                     bco_hook: None,
                 };
                 process.add_region(Vma::from(region));
@@ -204,17 +223,13 @@ pub fn load_elf(binary: &[u8], process: &mut Process) -> Result<(), AbiError> {
                     aligned_size,
                     page_flags,
                     binary,
-                    phdr.p_offset.saturating_sub(offset_diff),
-                    phdr.p_filesz + offset_diff,
+                    map_off,
+                    map_fsz,
                 )
                 .map_err(|_| AbiError::Other("ELF segment mapping failed"))?;
 
-                if end_vaddr > max_vaddr {
-                    max_vaddr = end_vaddr;
-                }
-                if hdr.e_phoff >= phdr.p_offset
-                    && hdr.e_phoff < phdr.p_offset.saturating_add(phdr.p_filesz)
-                {
+                if end_vaddr > max_vaddr { max_vaddr = end_vaddr; }
+                if hdr.e_phoff >= phdr.p_offset && hdr.e_phoff < file_off_end {
                     process.elf_phdr = vaddr + hdr.e_phoff - phdr.p_offset;
                 }
                 load_count += 1;
@@ -230,6 +245,23 @@ pub fn load_elf(binary: &[u8], process: &mut Process) -> Result<(), AbiError> {
                     }
                 }
             }
+            PT_PHDR => {
+                // Program header table virtual address (authoritative for auxv AT_PHDR).
+                let v = phdr.p_vaddr.saturating_add(load_base);
+                if v != 0 {
+                    process.elf_phdr = v;
+                }
+            }
+            PT_TLS => {
+                // (vaddr, filesz, memsz, align)
+                process.tls_template = Some((
+                    phdr.p_vaddr.saturating_add(load_base),
+                    phdr.p_filesz,
+                    phdr.p_memsz,
+                    phdr.p_align.max(1),
+                ));
+            }
+            PT_GNU_STACK | PT_DYNAMIC => {}
             _ => {}
         }
     }
@@ -255,14 +287,18 @@ pub fn load_elf(binary: &[u8], process: &mut Process) -> Result<(), AbiError> {
 /// Base address used for a position-independent (ET_DYN) interpreter.
 const INTERP_BASE: u64 = 0x0000_7F00_0000_0000;
 
-/// Read the PT_INTERP image from the VFS, trying the on-disk FAT layout.
+/// Read the PT_INTERP image from the VFS, trying common layouts.
 fn read_interpreter(path: &str) -> Option<alloc::vec::Vec<u8>> {
     let base = path.rsplit('/').next().unwrap_or(path);
     let candidates = alloc::vec![
         alloc::string::String::from(path),
         alloc::format!("/fat{}", path),
+        alloc::format!("/fat/lib/{}", base),
+        alloc::format!("/fat/usr/lib/{}", base),
         alloc::format!("/fat/bin/{}", base),
         alloc::format!("/fat/{}", base),
+        alloc::format!("/lib/{}", base),
+        alloc::format!("/usr/lib/{}", base),
     ];
     let vfs = crate::fs::vfs::VFS.read();
     for candidate in candidates {
@@ -276,6 +312,7 @@ fn read_interpreter(path: &str) -> Option<alloc::vec::Vec<u8>> {
             return Some(bytes);
         }
     }
+    crate::println!("[ELF] interpreter {} not found in VFS", path);
     None
 }
 

@@ -38,7 +38,9 @@ pub struct PageInfo {
 
 impl Default for PageInfo {
     fn default() -> Self {
-        Self { refcount: AtomicUsize::new(0) }
+        Self {
+            refcount: AtomicUsize::new(0),
+        }
     }
 }
 
@@ -46,7 +48,11 @@ impl PageInfo {
     /// Mark frame as "used" with an initial refcount of 1.
     pub fn init_used(&self, kind: RefKind) {
         let bits = RC_USED_NOT_FREE
-            | if kind == RefKind::Shared { RC_SHARED_NOT_COW } else { 0 }
+            | if kind == RefKind::Shared {
+                RC_SHARED_NOT_COW
+            } else {
+                0
+            }
             | 1;
         self.refcount.store(bits, Ordering::Release);
     }
@@ -125,7 +131,10 @@ static PAGE_INFO_TABLE: [PageInfo; MAX_TRACKED_FRAMES] = {
 
 /// Look up the `PageInfo` for a physical frame address.
 ///
-/// Returns `None` if the address is above `MAX_TRACKED_FRAMES * PAGE_SIZE`.
+/// Returns `None` if the address is above `MAX_TRACKED_FRAMES * PAGE_SIZE` (4 GiB).
+/// Callers such as `release_user_leaf_frame` conservatively treat untracked frames
+/// as having unprovable ownership (e.g. potential COW sharing) and leak rather than
+/// deallocate them to prevent use-after-free corruption.
 #[inline]
 pub fn get_page_info(phys_addr: u64) -> Option<&'static PageInfo> {
     let idx = (phys_addr as usize) / PAGE_SIZE;

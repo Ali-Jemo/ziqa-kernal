@@ -11,6 +11,7 @@ use spin::Mutex;
 
 pub mod debug;
 pub mod pipe;
+pub mod pty;
 pub mod user;
 pub mod time;
 pub mod irq;
@@ -29,6 +30,7 @@ pub mod input_bridge;
 
 use self::debug::DebugScheme;
 use self::pipe::PipeScheme;
+use self::pty::PtyScheme;
 use self::time::TimeScheme;
 use self::proc::ProcScheme;
 use self::irq::IrqSchemeWrapper;
@@ -59,6 +61,13 @@ pub trait Scheme: Send + Sync {
     /// Check for readiness events. Used by the event scheme.
     fn fevent(&self, _id: usize, _flags: usize) -> SchemeResult<usize> {
         Ok(0) // Default: not ready
+    }
+
+    /// Device-specific control request (termios, window size, foreground
+    /// process group, ...). Schemes that are not devices reject everything
+    /// with ENOTTY instead of pretending to succeed.
+    fn ioctl(&self, _id: usize, _request: usize, _arg: usize) -> SchemeResult<usize> {
+        Err(crate::abi::AbiError::Other("ENOTTY: ioctl not supported"))
     }
     
     /// Close a resource
@@ -98,6 +107,7 @@ pub fn init() {
     let mut registry = SCHEME_REGISTRY.lock();
     registry.register("debug", Box::new(DebugScheme::new()));
     registry.register("pipe", Box::new(PipeScheme::new()));
+    registry.register("pty", Box::new(PtyScheme::new()));
     registry.register("time", Box::new(TimeScheme::new()));
     registry.register("proc", Box::new(ProcScheme::new()));
     registry.register("irq", Box::new(IrqSchemeWrapper::new()));

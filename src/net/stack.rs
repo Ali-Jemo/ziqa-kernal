@@ -1,8 +1,8 @@
 use super::device::ZiqaDevice;
+use alloc::boxed::Box;
 /// TCP/IP stack powered by smoltcp
 use alloc::vec;
 use alloc::vec::Vec;
-use alloc::boxed::Box;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
@@ -12,7 +12,10 @@ use spin::Mutex;
 /// Network configuration
 const IP_ADDR: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
 const GATEWAY: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
-const MAC: [u8; 6] = [0x52, 0x54, 0x12, 0x34, 0x56, 0x78];
+// Must match the virtio-net device MAC (QEMU legacy default 52:54:00:12:34:56,
+// hardcoded in drivers/virtio_net.rs). A mismatched source MAC makes QEMU's
+// DHCP/ARP replies unreachable.
+const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 pub struct TcpIpStack {
     pub iface: Box<Interface>,
@@ -60,7 +63,8 @@ impl TcpIpStack {
 
     pub fn poll(&mut self) -> bool {
         let timestamp = Self::now();
-        let changed = self.iface
+        let changed = self
+            .iface
             .poll(timestamp, &mut self.device, &mut *self.sockets);
         self.poll_dhcp();
         changed
@@ -77,9 +81,12 @@ impl TcpIpStack {
                     }
                     Some((true, config.address, config.router, dns_servers))
                 }
-                Some(dhcpv4::Event::Deconfigured) => {
-                    Some((false, Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0), None, Vec::new()))
-                }
+                Some(dhcpv4::Event::Deconfigured) => Some((
+                    false,
+                    Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0),
+                    None,
+                    Vec::new(),
+                )),
                 None => None,
             }
         };

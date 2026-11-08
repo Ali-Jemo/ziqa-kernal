@@ -24,7 +24,9 @@ use crate::memory::FRAME_ALLOCATOR;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ptr::{read_volatile, write_volatile};
-use x86_64::structures::paging::FrameAllocator;
+use spin::Mutex;
+use x86_64::PhysAddr;
+use x86_64::structures::paging::{FrameAllocator, PhysFrame, Size4KiB};
 
 // ── PCI identifiers ──────────────────────────────────────────────────────────
 const PCI_CLASS_STORAGE: u8 = 0x01;
@@ -107,11 +109,11 @@ struct CmdHeader {
     _pmp_attr: u8, // Port Multiplier (bits 3:0) + reserved
     prdtl: u16,    // Physical Region Descriptor Table length (entries)
     // DW1
-    prdbc: u32,    // PRD Byte Count (written back by controller)
+    prdbc: u32, // PRD Byte Count (written back by controller)
     // DW2
-    ctba: u32,     // Command Table Base Address (lower)
+    ctba: u32, // Command Table Base Address (lower)
     // DW3
-    ctbau: u32,    // Command Table Base Address (upper)
+    ctbau: u32, // Command Table Base Address (upper)
     // DW4–DW7
     _rsv: [u32; 4],
 }
@@ -122,10 +124,10 @@ struct CmdHeader {
 /// then PRDT entries. We cram a fixed 8-entry PRDT for simplicity.
 #[repr(C, packed)]
 struct CmdTable {
-    cfis: [u8; 64],         // Command FIS
-    _acmd: [u8; 16],        // ATAPI command (unused)
-    _rsv: [u8; 48],         // Reserved
-    prdt: [PrdtEntry; 8],   // Physical Region Descriptor Table
+    cfis: [u8; 64],       // Command FIS
+    _acmd: [u8; 16],      // ATAPI command (unused)
+    _rsv: [u8; 48],       // Reserved
+    prdt: [PrdtEntry; 8], // Physical Region Descriptor Table
 }
 
 /// PRDT entry (16 bytes) – describes one physically contiguous data region.
@@ -140,23 +142,23 @@ struct PrdtEntry {
 /// Register – Host to Device FIS (exactly 20 bytes for FIS type 0x27).
 #[repr(C, packed)]
 struct FisRegH2D {
-    fis_type: u8,     // 0x27
-    pm_port: u8,      // Port Multiplier (bit 7 = C)
-    command: u8,      // ATA command
+    fis_type: u8, // 0x27
+    pm_port: u8,  // Port Multiplier (bit 7 = C)
+    command: u8,  // ATA command
     features: u8,
     lba0: u8,
     lba1: u8,
     lba2: u8,
-    device: u8,       // Device register
+    device: u8, // Device register
     lba3: u8,
     lba4: u8,
     lba5: u8,
     features_ex: u8,
-    countl: u8,       // Sector count (low)
-    counth: u8,       // Sector count (high)
-    icc: u8,          // Isochronous Command Completion
-    control: u8,      // Control
-    _rsv: [u8; 4],    // Reserved
+    countl: u8,    // Sector count (low)
+    counth: u8,    // Sector count (high)
+    icc: u8,       // Isochronous Command Completion
+    control: u8,   // Control
+    _rsv: [u8; 4], // Reserved
 }
 
 /// Per-port runtime state (DMA structures).
@@ -205,6 +207,8 @@ pub struct AhciController {
     port_count: u32,
     /// Per-port state (indexed by port number)
     ports: [AhciPort; MAX_PORTS],
+    /// Serialize I/O per port (single command slot).
+    port_locks: [Mutex<()>; MAX_PORTS],
 }
 
 unsafe impl Send for AhciController {}
@@ -233,16 +237,24 @@ impl AhciController {
         unsafe { write_volatile((self.hba_virt as *mut u32).add(addr / 4), val) }
     }
 
-    /// Allocate a physically contiguous 4 KiB page and return (phys, virt).
-    fn alloc_page() -> (u64, *mut u8) {
-        let mut fa_guard = FRAME_ALLOCATOR.lock();
-        let fa = fa_guard.as_mut().expect("frame allocator not ready");
-        let frame = fa.allocate_frame().expect("OOM allocating DMA frame");
+    /// Allocate a physically contiguous 4 KiB DMA page and return (phys, virt).
+    fn alloc_page() -> Result<(u64, *mut u8), AbiError> {
+        let frame = {
+            let mut fa_guard = FRAME_ALLOCATOR.lock();
+            let fa = fa_guard.as_mut().ok_or(AbiError::Other("frame allocator not ready"))?;
+            fa.allocate_frame().ok_or(AbiError::Other("AHCI DMA OOM"))?
+        };
         let paddr = frame.start_address().as_u64();
         let vaddr = (phys_offset().as_u64() + paddr) as *mut u8;
         // Zero it out so stale command data doesn't confuse the controller.
         unsafe { core::ptr::write_bytes(vaddr, 0, 4096) }
-        (paddr, vaddr)
+        Ok((paddr, vaddr))
+    }
+
+    /// Free a 4 KiB DMA page allocated by `alloc_page`.
+    fn free_page(phys: u64) {
+        let frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(PhysAddr::new(phys));
+        unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
     }
 
     /// Spin until the controller clears bit `mask` in `port_cmd`.
@@ -379,37 +391,28 @@ impl AhciController {
 
     /// Send IDENTIFY DEVICE and extract total sectors.
     fn identify_device(&self, port: u32) -> Result<u64, AbiError> {
-        let (buf_phys, buf_virt) = Self::alloc_page();
-
+        let (buf_phys, buf_virt) = Self::alloc_page()?;
         let result = self.submit_command(port, CMD_IDENTIFY_DEVICE, 0, 1, buf_phys, false);
-
-        if result.is_err() {
-            // Free the bounce page.
-            // For now we leak it (no page deallocator in this kernel); on error
-            // a page-sized leak is acceptable.
-            return Err(AbiError::Other("IDENTIFY DEVICE failed"));
+        if let Err(e) = result {
+            Self::free_page(buf_phys);
+            return Err(e);
         }
 
         // Parse IDENTIFY data: words 100–103 = max LBA (48-bit addressing).
-        // The data is 512 bytes (1 sector).
         let data = unsafe { core::slice::from_raw_parts(buf_virt as *const u16, 256) };
         let lba_low = (data[100] as u64) | ((data[101] as u64) << 16);
         let lba_high = (data[102] as u64) | ((data[103] as u64) << 16);
         let total = lba_low | (lba_high << 32);
+        Self::free_page(buf_phys);
 
-        // Sanity: if total is 0 or suspicious, fall back to CHS (word 1+3).
         let total_sectors = if total != 0 && total != u64::MAX {
             total
         } else {
-            // CHS fallback: C = word 1, H = word 3, S = word 6 (low byte)
             let cyls = data[1] as u64;
             let heads = data[3] as u64;
             let spt = (data[6] & 0x3F) as u64;
             if cyls > 0 { cyls * heads * spt } else { 0 }
         };
-
-        // Leak the page (no deallocator available — acceptable cost at init).
-        // In production this page would be freed.
         Ok(total_sectors.max(1))
     }
 
@@ -423,9 +426,18 @@ impl AhciController {
         crate::println!("[AHCI] Found ATA device on port {}", port);
 
         // ── 1. Allocate DMA structures ───────────────────────────────────────
-        let (cl_phys, cl_virt) = Self::alloc_page();
-        let (fis_phys, fis_virt) = Self::alloc_page();
-        let (ct_phys, ct_virt) = Self::alloc_page();
+        let (cl_phys, cl_virt) = match Self::alloc_page() {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let (fis_phys, fis_virt) = match Self::alloc_page() {
+            Ok(v) => v,
+            Err(_) => { Self::free_page(cl_phys); return; }
+        };
+        let (ct_phys, ct_virt) = match Self::alloc_page() {
+            Ok(v) => v,
+            Err(_) => { Self::free_page(cl_phys); Self::free_page(fis_phys); return; }
+        };
 
         let p = AhciPort {
             present: true,
@@ -533,19 +545,36 @@ impl AhciBlockDevice {
 impl BlockDevice for AhciBlockDevice {
     fn read_sectors(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), AbiError> {
         let ctrl = self.ctrl();
+        let port = self.port as usize;
+        if port >= MAX_PORTS || !ctrl.ports[port].present {
+            return Err(AbiError::Other("AHCI port not present"));
+        }
+        let total = ctrl.ports[port].total_sectors;
+        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > total && total != 0 {
+            return Err(AbiError::OutOfBounds);
+        }
+        let byte_len = (count as usize).checked_mul(SECTOR_SIZE).ok_or(AbiError::OutOfBounds)?;
+        if buf.len() < byte_len {
+            return Err(AbiError::OutOfBounds);
+        }
+        let _lock = ctrl.port_locks[port].lock();
         let mut remaining = count as u64;
         let mut current_lba = sector;
         let mut offset = 0usize;
 
         while remaining > 0 {
             let chunk = remaining.min(BUF_PAGE_SECTORS) as u16;
-            let (buf_phys, buf_virt) = AhciController::alloc_page();
-            ctrl.submit_command(self.port, CMD_READ_DMA_EXT, current_lba, chunk, buf_phys, false)?;
-            // Copy from DMA buffer to caller buffer.
+            let (buf_phys, buf_virt) = AhciController::alloc_page()?;
+            let res = ctrl.submit_command(self.port, CMD_READ_DMA_EXT, current_lba, chunk, buf_phys, false);
+            if let Err(e) = res {
+                AhciController::free_page(buf_phys);
+                return Err(e);
+            }
             let copy_size = (chunk as usize) * SECTOR_SIZE;
             unsafe {
                 core::ptr::copy_nonoverlapping(buf_virt, buf.as_mut_ptr().add(offset), copy_size);
             }
+            AhciController::free_page(buf_phys);
             offset += copy_size;
             current_lba += chunk as u64;
             remaining -= chunk as u64;
@@ -555,19 +584,33 @@ impl BlockDevice for AhciBlockDevice {
 
     fn write_sectors(&self, sector: u64, count: u32, buf: &[u8]) -> Result<(), AbiError> {
         let ctrl = self.ctrl();
+        let port = self.port as usize;
+        if port >= MAX_PORTS || !ctrl.ports[port].present {
+            return Err(AbiError::Other("AHCI port not present"));
+        }
+        let total = ctrl.ports[port].total_sectors;
+        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > total && total != 0 {
+            return Err(AbiError::OutOfBounds);
+        }
+        let byte_len = (count as usize).checked_mul(SECTOR_SIZE).ok_or(AbiError::OutOfBounds)?;
+        if buf.len() < byte_len {
+            return Err(AbiError::OutOfBounds);
+        }
+        let _lock = ctrl.port_locks[port].lock();
         let mut remaining = count as u64;
         let mut current_lba = sector;
         let mut offset = 0usize;
 
         while remaining > 0 {
             let chunk = remaining.min(BUF_PAGE_SECTORS) as u16;
-            let (buf_phys, buf_virt) = AhciController::alloc_page();
-            // Copy from caller buffer to DMA buffer.
+            let (buf_phys, buf_virt) = AhciController::alloc_page()?;
             let copy_size = (chunk as usize) * SECTOR_SIZE;
             unsafe {
                 core::ptr::copy_nonoverlapping(buf.as_ptr().add(offset), buf_virt, copy_size);
             }
-            ctrl.submit_command(self.port, CMD_WRITE_DMA_EXT, current_lba, chunk, buf_phys, true)?;
+            let res = ctrl.submit_command(self.port, CMD_WRITE_DMA_EXT, current_lba, chunk, buf_phys, true);
+            AhciController::free_page(buf_phys);
+            res?;
             offset += copy_size;
             current_lba += chunk as u64;
             remaining -= chunk as u64;
@@ -622,11 +665,13 @@ impl Driver for AhciDriver {
         let hba_virt = (phys_offset().as_u64() + bar_addr) as *mut u8;
 
         // ── HBA reset ────────────────────────────────────────────────────────
-        let mut controller = AhciController {
+        // Allocate controller on heap upfront so registered block devices get a stable pointer.
+        let mut controller = Box::new(AhciController {
             hba_virt,
             port_count: 0,
             ports: [const { AhciPort::empty() }; MAX_PORTS],
-        };
+            port_locks: [const { Mutex::new(()) }; MAX_PORTS],
+        });
 
         // Reset HBA (set GHC.HR, wait for it to clear).
         controller.hba_write(HBA_GHC, GHC_HR);
@@ -678,9 +723,8 @@ impl Driver for AhciDriver {
             return Err(());
         }
 
-        // Pin the controller into a leaked Box so it lives forever.
-        let ctrl_heap: Box<AhciController> = Box::new(controller);
-        core::mem::forget(ctrl_heap); // Leak: the block device refs point here.
+        // Keep the heap-allocated controller alive for the kernel lifetime.
+        Box::leak(controller);
 
         Ok(())
     }

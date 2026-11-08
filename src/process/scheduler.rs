@@ -29,6 +29,20 @@ impl GlobalProcessTable {
     }
 }
 
+/// Per-switch scheduler tracing is extremely noisy (100 Hz timer) and can
+/// serial-bind the machine. Enable with `--features sched-debug`.
+#[cfg(feature = "sched-debug")]
+macro_rules! sdbg {
+    ($($arg:tt)*) => { crate::println!($($arg)*) };
+}
+#[cfg(not(feature = "sched-debug"))]
+macro_rules! sdbg {
+    ($($arg:tt)*) => {{
+        // Compile-time no-op that still type-checks the format arguments.
+        let _ = format_args!($($arg)*);
+    }};
+}
+
 use alloc::collections::BTreeSet;
 // ...
 /// Ready queue for DWRR scheduler (CFS-style vruntime).
@@ -52,6 +66,25 @@ impl ReadySet {
 
     pub fn pop_lowest(&mut self) -> Option<Pid> {
         self.queues.pop_first().map(|(_, pid)| pid)
+    }
+
+    /// Pop the lowest-vruntime entry with its vruntime, so a caller that
+    /// cannot use the task can re-insert it instead of losing it.
+    pub fn pop_lowest_entry(&mut self) -> Option<(u64, Pid)> {
+        self.queues.pop_first()
+    }
+
+    /// Is `pid` currently runnable?
+    pub fn contains(&self, pid: Pid) -> bool {
+        self.queues.iter().any(|&(_, p)| p == pid)
+    }
+
+    /// Drop `pid` from the runqueue (task reaped before it was ever scheduled).
+    pub fn remove(&mut self, pid: Pid) -> bool {
+        match self.queues.iter().find(|&&(_, p)| p == pid).copied() {
+            Some(entry) => self.queues.remove(&entry),
+            None => false,
+        }
     }
 }
 
@@ -156,8 +189,8 @@ impl Scheduler {
             VirtAddr::new(0),
         );
 
-        let kstack = alloc::vec![0u8; 65536];
-        let top = kstack.as_ptr() as u64 + 65536;
+        let kstack = alloc::vec![0u8; 131072];
+        let top = kstack.as_ptr() as u64 + 131072;
         proc.kernel_stack = Some(kstack);
         proc.kernel_stack_top = top;
         #[cfg(target_arch = "x86_64")]
@@ -186,48 +219,14 @@ impl Scheduler {
         Some(pid)
     }
 
+    /// Spawn a generic ELF into a dedicated address space.
+    ///
+    /// Delegates to [`Self::spawn_elf_with_args`] so *every* ELF process gets
+    /// its own L4 page table and capability set. The previous implementation
+    /// left `page_table_frame = None`, which mapped user pages into the shared
+    /// `KERNEL_MAPPER` and let any process reach the kernel's address space.
     pub fn spawn_elf(&self, binary: &[u8]) -> Option<Pid> {
-        let registry = crate::init_abi_registry();
-        let plugin = registry.detect(binary)?;
-        let pid = self.pid_allocator.lock().alloc_pid();
-        let entry = VirtAddr::new(0x1000000); // Dummy, will be overwritten by load_elf
-        let stack = VirtAddr::new(0x7FFF_FFFF_000);
-        let mut proc = Process::new(pid, plugin.kind(), entry, stack);
-        proc.binary_data = binary.to_vec();
-
-        let kstack = alloc::vec![0u8; 65536];
-        let top = kstack.as_ptr() as u64 + 65536;
-        proc.kernel_stack = Some(kstack);
-        proc.kernel_stack_top = top;
-
-        // ponytail: generic spawn_elf gets kernel-shared page table for now;
-        // dedicated page tables isolated to redox-elf path (fixing #UD in orbital).
-        // TODO: enable dedicated tables for all ELF types once triple fault is resolved.
-
-        let stack_size = 256 * 1024;
-        let stack_start = stack.as_u64().checked_sub(stack_size as u64).unwrap_or(0);
-        proc.add_region(Vma::from(crate::memory::MemoryRegion {
-            start: VirtAddr::new(stack_start),
-            size: stack_size as usize,
-            flags: crate::memory::paging::MemoryRegionFlags::read_write(),
-            is_file_backed: false,
-            file_path: None,
-            file_offset: 0,
-            file_size: 0,
-            bco_hook: None,
-        }));
-
-        match plugin.load(binary, &mut proc) {
-            Ok(()) => {
-                init_process_stack(&mut proc);
-                proc.set_state_ready();
-                let mut table = self.process_table.write();
-                table.tasks.insert(pid, Arc::new(Mutex::new(proc)));
-                self.push_ready(pid, 0);
-                Some(pid)
-            }
-            Err(_) => None,
-        }
+        self.spawn_elf_with_args(binary.to_vec(), Vec::new(), Vec::new())
     }
     pub fn spawn_elf_from_vec(&self, binary: Vec<u8>) -> Option<Pid> {
         self.spawn_elf_with_args(binary, Vec::new(), Vec::new())
@@ -243,21 +242,50 @@ impl Scheduler {
     /// If the interrupted context still owns the process lock, skip this
     /// tick instead of spinning with interrupts disabled.
     pub fn preempt_current(&self) {
+        static PREEMPT_DBG: AtomicU64 = AtomicU64::new(0);
+        let n = PREEMPT_DBG.fetch_add(1, Ordering::Relaxed);
+        if n < 20 {
+            sdbg!("[PRE-DBG] preempt #{}", n);
+        }
         let Some(pid) = self.current_pid() else {
+            if n < 20 {
+                sdbg!("[PRE-DBG] no current_pid");
+            }
             return;
         };
         let Some(arc) = self.get_process(pid) else {
+            if n < 20 {
+                sdbg!("[PRE-DBG] pid={} not in table", pid.0);
+            }
             return;
         };
-        let Some(mut proc) = arc.try_lock() else {
-            return;
+        // try_lock first; if a preempted context owns the lock, fall back to
+        // the lockless borrow (same idiom as schedule/fork/notify_exit). The
+        // alternative — returning here — makes the current task unpreemptible
+        // forever: every timer tick hits the same contended lock and no other
+        // process ever runs again.
+        let now_tick = self.ticks.load(Ordering::Relaxed);
+        let vruntime = {
+            let mut proc_guard = arc.try_lock();
+            let proc: &mut Process = match proc_guard.as_mut() {
+                Some(g) => &mut **g,
+                None => unsafe { get_process_lockless(&arc) },
+            };
+            if proc.state != ProcessState::Running {
+                return;
+            }
+            // Minimum timeslice: a process dispatched fewer than QUANTUM_TICKS
+            // ago has not yet run past its iretq/sysretq-to-userspace entry
+            // window. Preempting it there strands it at the resume RIP forever
+            // (observed: fork child frozen after first syscall, zero further
+            // syscalls). 3 ticks ≈ 30 ms at 10 ms/tick — small enough to stay
+            // responsive, large enough to guarantee forward progress.
+            if now_tick.saturating_sub(proc.sched_tick_at_dispatch) < 3 {
+                return;
+            }
+            proc.state = ProcessState::Ready;
+            proc.vruntime
         };
-        if proc.state != ProcessState::Running {
-            return;
-        }
-        proc.state = ProcessState::Ready;
-        let vruntime = proc.vruntime;
-        drop(proc);
         self.push_ready(pid, vruntime);
         self.schedule();
     }
@@ -282,8 +310,8 @@ impl Scheduler {
         }
         grant_user_caps(&mut proc);
 
-        let kstack = alloc::vec![0u8; 65536];
-        let top = kstack.as_ptr() as u64 + 65536;
+        let kstack = alloc::vec![0u8; 131072];
+        let top = kstack.as_ptr() as u64 + 131072;
         proc.kernel_stack = Some(kstack);
         proc.kernel_stack_top = top;
 
@@ -328,8 +356,8 @@ impl Scheduler {
         let mut proc = Process::new(pid, AbiKind::RedoxElf, entry, stack);
         proc.binary_data = binary.to_vec();
 
-        let kstack = alloc::vec![0u8; 65536];
-        let top = kstack.as_ptr() as u64 + 65536;
+        let kstack = alloc::vec![0u8; 131072];
+        let top = kstack.as_ptr() as u64 + 131072;
         proc.kernel_stack = Some(kstack);
         proc.kernel_stack_top = top;
 
@@ -374,8 +402,8 @@ impl Scheduler {
         proc.argv.push(alloc::vec::Vec::from(&b"/bin/launcher"[..]));
         proc.envp.push(alloc::vec::Vec::from(&b"VT=1"[..]));
 
-        let kstack = alloc::vec![0u8; 65536];
-        let top = kstack.as_ptr() as u64 + 65536;
+        let kstack = alloc::vec![0u8; 131072];
+        let top = kstack.as_ptr() as u64 + 131072;
         proc.kernel_stack = Some(kstack);
         proc.kernel_stack_top = top;
 
@@ -465,8 +493,8 @@ impl Scheduler {
         proc.argv = argv;
         proc.envp = envp;
 
-        let kstack = alloc::vec![0u8; 65536];
-        let top = kstack.as_ptr() as u64 + 65536;
+        let kstack = alloc::vec![0u8; 131072];
+        let top = kstack.as_ptr() as u64 + 131072;
         proc.kernel_stack = Some(kstack);
         proc.kernel_stack_top = top;
 
@@ -566,19 +594,31 @@ impl Scheduler {
     /// Safe to call after syscall dispatch has marked `proc.state = Exited`
     /// (process lock not held by caller). Idempotent-ish: drains waiters.
     pub fn notify_exit(&self, pid: Pid) {
+        crate::println!("[NE-DBG] notify_exit pid={}", pid.0);
         let (parent_pid, waiters) = {
             let proc_arc = match self.get_process(pid) {
                 Some(p) => p,
                 None => return,
             };
-            let mut proc = proc_arc.lock();
+            crate::println!("[NE-DBG] locking exited proc");
+            // Same rule as schedule/fork: a preempted context can own this
+            // process lock; spinning here deadlocks. Fall back to the
+            // lockless borrow — the holder is not running, so the data is
+            // stable for this read.
+            let mut proc_guard = proc_arc.try_lock();
+            let proc: &mut Process = match proc_guard.as_mut() {
+                Some(g) => &mut **g,
+                None => unsafe { get_process_lockless(&proc_arc) },
+            };
             let parent_pid = proc.parent;
             let waiters = core::mem::take(&mut proc.join_waiters);
             (parent_pid, waiters)
         };
+        crate::println!("[NE-DBG] parent={} waiters={}", parent_pid, waiters.len());
         if parent_pid != 0 {
             self.send_signal(Pid(parent_pid), crate::process::signal::sig::SIGCHLD);
         }
+        crate::println!("[NE-DBG] signal sent");
         for waiter_pid in waiters {
             if let Some(proc_mutex) = self.get_process(Pid(waiter_pid)) {
                 let mut proc = proc_mutex.lock();
@@ -586,6 +626,7 @@ impl Scheduler {
                 self.push_ready(proc.pid, proc.vruntime);
             }
         }
+        crate::println!("[NE-DBG] done");
     }
 
     pub fn exit_process(&self, pid: Pid, code: i64) {
@@ -595,7 +636,13 @@ impl Scheduler {
                 Some(p) => p,
                 None => return,
             };
-            let mut proc = proc_arc.lock();
+            // Never spin on a process lock (see notify_exit): a preempted
+            // context may own it.
+            let mut proc_guard = proc_arc.try_lock();
+            let proc: &mut Process = match proc_guard.as_mut() {
+                Some(g) => &mut **g,
+                None => unsafe { get_process_lockless(&proc_arc) },
+            };
             crate::println!("[PROC_EXIT] pid={} code={}", pid.0, code);
             proc.state = ProcessState::Exited(code);
         }
@@ -703,14 +750,65 @@ impl Scheduler {
             child.cpu_state = parent.cpu_state;
             child.priority = parent.priority;
             child.parent = parent_pid.0;
+            // fork(2) keeps the child in the parent's process group and
+            // session; only setsid(2)/setpgid(2) change them.
+            child.pgid = parent.pgid;
+            child.sid = parent.sid;
             child.vmas = parent.vmas.clone();
             child.binary_data = parent.binary_data.clone();
             child.state = ProcessState::Ready;
             child.capabilities = parent.capabilities.clone();
             child.fds.clone_from(&parent.fds);
+            // Inherit everything Process::new resets: TLS bases (musl reads
+            // %fs:0 for errno/stack guard the moment fork returns — fs_base=0
+            // is an instant #PF at address 0), heap/mmap cursors, cwd, and
+            // the FPU image so the child resumes with identical FP state.
+            child.fs_base = parent.fs_base;
+            child.gs_base = parent.gs_base;
+            child.brk = parent.brk;
+            child.mmap_bump = parent.mmap_bump;
+            child.cwd = parent.cwd;
+            child.cwd_len = parent.cwd_len;
+            child.fpu_state = parent.fpu_state;
+            child.robust_list_head = parent.robust_list_head;
+            child.exe_path = parent.exe_path.clone();
+            child.argv = parent.argv.clone();
+            child.envp = parent.envp.clone();
+            child.interpreter = parent.interpreter.clone();
+            child.elf_phdr = parent.elf_phdr;
+            child.elf_phent = parent.elf_phent;
+            child.elf_phnum = parent.elf_phnum;
+            child.elf_entry = parent.elf_entry;
+            child.interp_base = parent.interp_base;
+            child.tls_template = parent.tls_template;
 
             if let Some(frame) = child_l4_frame {
                 child.page_table_frame = Some(frame);
+            }
+
+            // Dedicated kernel stack for the child plus the exact frame
+            // `switch_context` expects: 6 callee-saved slots, then the return
+            // address `jump_to_user_stub`, then the CpuState it restores.
+            // Without this the first switch into a child used RSP=0/garbage.
+            let kstack = alloc::vec![0u8; 131072];
+            let kstack_top = kstack.as_ptr() as u64 + 131072;
+            child.kernel_stack = Some(kstack);
+            child.kernel_stack_top = kstack_top;
+            child.cpu_state.rax = 0; // fork() returns 0 in the child
+
+            unsafe {
+                let cpu_state_size = core::mem::size_of::<crate::process::CpuState>() as u64;
+                let cpu_state_ptr = (kstack_top - cpu_state_size) as *mut crate::process::CpuState;
+                cpu_state_ptr.write(child.cpu_state);
+
+                let ret_addr_ptr = (kstack_top - cpu_state_size - 8) as *mut u64;
+                ret_addr_ptr.write(crate::arch::x86_64::jump_to_user_stub as *const () as u64);
+
+                let context_ptr = (kstack_top - cpu_state_size - 8 - 48) as *mut u64;
+                for i in 0..6 {
+                    context_ptr.add(i).write(0);
+                }
+                child.kernel_stack_ptr = kstack_top - cpu_state_size - 8 - 48;
             }
 
             for vma in parent.vmas.iter_mut() {
@@ -735,7 +833,15 @@ impl Scheduler {
         crate::arch::without_interrupts(|| {
             let table = self.process_table.read();
             for (&_pid, proc_arc) in table.tasks.iter() {
-                let proc = proc_arc.lock();
+                // try_lock, not lock: a preempted context can still own a
+                // task's process lock. Spinning here with IRQs off deadlocks
+                // the whole kernel; waitpid_blocking retries every 50 ms, so
+                // skipping a contended task is safe — it cannot be Exited
+                // while its lock is held by a live context.
+                let proc = match proc_arc.try_lock() {
+                    Some(p) => p,
+                    None => continue,
+                };
                 let matches = if child_pid == -1 {
                     proc.parent == parent.0
                 } else {
@@ -781,19 +887,28 @@ impl Scheduler {
     ) -> Option<(Pid, i64)> {
         const WNOHANG: i32 = 1;
         loop {
+            crate::println!("[WB-DBG] waitpid_blocking iter parent={}", parent.0);
             if let Some(r) = self.waitpid(parent, child_pid, options) {
                 return Some(r);
             }
+            crate::println!("[WB-DBG] waitpid none; has_child check");
             if options & WNOHANG != 0 || !self.has_child(parent, child_pid) {
                 return None;
             }
+            crate::println!("[WB-DBG] sleeping 50ms then schedule");
             crate::timer::sleep_ms(parent, 50);
             self.schedule();
+            crate::println!("[WB-DBG] schedule returned");
             // Clear the timer's timed_out flag so later futex waits on this
-            // process don't observe a stale timeout.
+            // process don't observe a stale timeout. try_lock, not lock: a
+            // preempted context may own the process lock; spinning here with
+            // IRQs off deadlocks the whole kernel. A stale timed_out flag is
+            // harmless (waitpid_blocking clears it every iteration).
             crate::arch::without_interrupts(|| {
                 if let Some(proc_arc) = self.get_process(parent) {
-                    proc_arc.lock().timed_out = false;
+                    if let Some(mut p) = proc_arc.try_lock() {
+                        p.timed_out = false;
+                    }
                 }
             });
         }
@@ -802,31 +917,106 @@ impl Scheduler {
     pub fn has_child(&self, parent: Pid, child_pid: i64) -> bool {
         crate::arch::without_interrupts(|| {
             let table = self.process_table.read();
-            table.tasks.values().any(|arc| {
-                let p = arc.lock();
-                p.parent == parent.0 && (child_pid < 0 || p.pid.0 == child_pid as u64)
+            // Never spin on a process lock with IRQs off (see waitpid): a
+            // preempted context can own one. The map key is the pid, so a
+            // specific child needs exactly one try_lock; the any-child scan
+            // skips contended entries — waitpid_blocking retries every 50 ms.
+            if child_pid >= 0 {
+                return match table.tasks.get(&Pid(child_pid as u64)) {
+                    Some(arc) => match arc.try_lock() {
+                        Some(p) => p.parent == parent.0,
+                        None => true, // contended = alive; keep waiting
+                    },
+                    None => false,
+                };
+            }
+            table.tasks.values().any(|arc| match arc.try_lock() {
+                Some(p) => p.parent == parent.0,
+                None => false,
             })
         })
     }
 
     pub fn send_signal(&self, target: Pid, signum: u8) -> bool {
-        if let Some(proc_arc) = self.get_process(target) {
-            let mut proc = proc_arc.lock();
-            proc.signals.send(signum);
-            if signum == crate::process::signal::sig::SIGKILL {
-                proc.exit_code = -1;
-                proc.state = ProcessState::Exited(-1);
-            } else if signum == crate::process::signal::sig::SIGSTOP {
-                proc.state = ProcessState::Blocked;
-            } else if signum == crate::process::signal::sig::SIGCONT {
-                if proc.state == ProcessState::Blocked {
-                    proc.state = ProcessState::Ready;
-                    self.push_ready(target, proc.vruntime);
+        use crate::process::signal::{SignalDisposition, disposition_for, sig};
+
+        let proc_arc = match self.get_process(target) {
+            Some(p) => p,
+            None => return false,
+        };
+        // Never spin on a process lock: a preempted context may own it.
+        // Lockless fallback matches schedule/fork/notify_exit.
+        let mut terminated = false;
+        {
+            let mut proc_guard = proc_arc.try_lock();
+            let proc: &mut Process = match proc_guard.as_mut() {
+                Some(g) => &mut **g,
+                None => unsafe { get_process_lockless(&proc_arc) },
+            };
+            if !proc.signals.send(signum) {
+                return false; // signum out of range
+            }
+            // Apply the kernel-side disposition now, so kill(2) and
+            // terminal-generated signals take effect immediately instead of
+            // sitting in the pending mask forever. Handlers stay queued.
+            match disposition_for(&proc.signals, signum) {
+                SignalDisposition::Ignore => {
+                    proc.signals.pending &= !(1 << (signum - 1));
+                }
+                SignalDisposition::Defer | SignalDisposition::Handler(_) => {}
+                SignalDisposition::Terminate(code) => {
+                    // SIGKILL keeps its historical -1 marker for existing
+                    // callers; every other terminating signal records
+                    // 128 + signo so a parent sees a non-zero status.
+                    if signum == sig::SIGKILL {
+                        proc.exit_code = -1;
+                        proc.state = ProcessState::Exited(-1);
+                    } else {
+                        proc.exit_code = code;
+                        proc.state = ProcessState::Exited(code);
+                    }
+                    terminated = true;
+                }
+                SignalDisposition::Stop => {
+                    proc.state = ProcessState::Blocked;
                 }
             }
-            return true;
+            if signum == sig::SIGCONT && proc.state == ProcessState::Blocked {
+                proc.state = ProcessState::Ready;
+                self.push_ready(target, proc.vruntime);
+            }
         }
-        false
+        // notify_exit re-locks the process, so it must run after the guard is
+        // dropped. It wakes the parent (SIGCHLD) and any join waiters.
+        if terminated {
+            self.notify_exit(target);
+        }
+        true
+    }
+
+    /// Send `signum` to every process whose process group is `pgid`.
+    ///
+    /// Used by the terminal line discipline for Ctrl-C / Ctrl-\\ / Ctrl-Z, and
+    /// by `kill(-pgid, sig)`. Returns how many processes the signal reached.
+    pub fn send_signal_to_process_group(&self, pgid: Pid, signum: u8) -> usize {
+        let targets: alloc::vec::Vec<Pid> = {
+            let table = self.process_table.read();
+            table
+                .tasks
+                .iter()
+                .filter_map(|(&pid, proc_arc)| match proc_arc.try_lock() {
+                    Some(p) if p.pgid == pgid => Some(pid),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut sent = 0;
+        for pid in targets {
+            if self.send_signal(pid, signum) {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// Try to pick a UI-boosted process. Returns Some(pid) if a boosted
@@ -898,8 +1088,16 @@ impl Scheduler {
         let _t = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(pid) = self.current_pid() {
             if let Some(proc_arc) = self.get_process(pid) {
+                // try_lock first; a syscall context often holds the process
+                // lock for the whole syscall, so try_lock alone freezes
+                // vruntime at 0 and the ready-queue pid tie-break starves
+                // children forever (fork wait4 hang). Lockless fallback
+                // matches schedule()/fork()/notify_exit().
                 if let Some(mut proc) = proc_arc.try_lock() {
                     proc.vruntime += 1;
+                } else {
+                    let p = unsafe { get_process_lockless(&proc_arc) };
+                    p.vruntime = p.vruntime.wrapping_add(1);
                 }
             }
         }
@@ -936,7 +1134,7 @@ impl Scheduler {
             };
             let normal_picks = stats.total_picks.saturating_sub(stats.ui_picks);
             crate::println!(
-                "[SCHED_ZIQA_UI] boosts={} ui_picks={} budget_expired={} avg_wake_to_run_us={} max_wake_to_run_us={} normal_picks={} starvation_prevented={}",
+                "[SCHED_ZIQA_UI] boosts={} ui_picks={} budget_expired={} avg_wake_to_run_us={} max_wake_to_run_us={} normal_picks={} starvation_prevented={} preempt={} current={:?}",
                 total_boosts,
                 stats.ui_picks,
                 stats.budget_expired,
@@ -944,6 +1142,8 @@ impl Scheduler {
                 stats.max_wake_to_run_us,
                 normal_picks,
                 stats.starvation_prevented,
+                preemption_enabled(),
+                self.current_pid().map(|p| p.0),
             );
 
             if let Some(table) = self.process_table.try_read() {
@@ -963,6 +1163,20 @@ impl Scheduler {
     }
 
     pub fn schedule(&self) {
+        crate::println!("[SCH-DBG] schedule() entered");
+        {
+            let rq = self.ready_queues.lock();
+            let mut s = alloc::string::String::new();
+            for &(v, p) in rq.queues.iter() {
+                s.push_str(&alloc::format!("({},{} ", p.0, v));
+            }
+            crate::println!(
+                "[RQ-DBG] len={} entries=[{}] cur={:?}",
+                rq.queues.len(),
+                s,
+                self.current_pid().map(|p| p.0)
+            );
+        }
         let interrupts_enabled = crate::arch::interrupts_enabled();
         if interrupts_enabled {
             crate::arch::disable_interrupts();
@@ -972,18 +1186,30 @@ impl Scheduler {
         let mut boost_next = self.try_pick_boosted();
 
         loop {
-            let next_pid = boost_next.take().or_else(|| self.pop_ready());
+            // Keep the queue entry so a contended process lock can be handled
+            // by re-inserting the task instead of dropping it forever.
+            let mut dequeued: Option<(u64, Pid)> = None;
+            let next_pid = match boost_next.take() {
+                Some(pid) => Some(pid),
+                None => self.pop_ready_entry().map(|(vruntime, pid)| {
+                    dequeued = Some((vruntime, pid));
+                    pid
+                }),
+            };
             let new_pid = match next_pid {
                 Some(pid) => pid,
                 None => {
+                    sdbg!("[SCHED-DBG] schedule: ready queue empty");
                     if interrupts_enabled {
                         crate::arch::enable_interrupts();
                     }
                     return;
                 }
             };
+            sdbg!("[SCHED-DBG] schedule popped pid={}", new_pid.0);
 
             let old_pid = self.current_pid();
+            sdbg!("[SCHED-DBG] pid={} got arc", new_pid.0);
 
             let new_proc_arc = match self.get_process(new_pid) {
                 Some(p) => p,
@@ -997,30 +1223,48 @@ impl Scheduler {
             };
             let new_state = match new_proc_arc.try_lock() {
                 Some(p) => p.state,
-                // A preempted context still owns this process lock; retry
-                // on the next tick instead of spinning with IRQs disabled.
-                None => return,
+                None => unsafe { get_process_lockless(&new_proc_arc) }.state,
             };
+            sdbg!("[SCHED-DBG] pid={} state={:?}", new_pid.0, new_state);
+            // A Blocked/Exited process must never be re-selected, even when
+            // it is the current process: sleep_ms() marks the current task
+            // Blocked but leaves it in the ready queue, and the vruntime tie
+            // (all zero) makes old_pid == new_pid win every pop. Without this
+            // guard schedule() returns to the blocked parent forever and the
+            // child never runs (fork wait4 hang).
+            if new_state != ProcessState::Ready {
+                continue;
+            }
             if old_pid == Some(new_pid) {
                 // Same process selected again (likely after yield). Charge its run time and update last_run_tsc.
                 if let Some(mut p) = new_proc_arc.try_lock() {
                     let now = unsafe { core::arch::x86_64::_rdtsc() };
-                    let elapsed = now.wrapping_sub(p.last_run_tsc);
+                    let elapsed = if p.last_run_tsc == 0 {
+                        0
+                    } else {
+                        now.wrapping_sub(p.last_run_tsc)
+                    };
                     let cycles_per_us = crate::timer::TSC_PER_US
                         .load(core::sync::atomic::Ordering::Relaxed)
                         .max(1);
-                    let elapsed_us = elapsed / cycles_per_us;
+                    let elapsed_us =
+                        (elapsed / cycles_per_us).min(crate::timer::MAX_VRUNTIME_CHARGE_US);
                     p.vruntime += elapsed_us;
                     p.last_run_tsc = now;
                     p.state = ProcessState::Running;
                 } else {
                     let p = unsafe { get_process_lockless(&new_proc_arc) };
                     let now = unsafe { core::arch::x86_64::_rdtsc() };
-                    let elapsed = now.wrapping_sub(p.last_run_tsc);
+                    let elapsed = if p.last_run_tsc == 0 {
+                        0
+                    } else {
+                        now.wrapping_sub(p.last_run_tsc)
+                    };
                     let cycles_per_us = crate::timer::TSC_PER_US
                         .load(core::sync::atomic::Ordering::Relaxed)
                         .max(1);
-                    let elapsed_us = elapsed / cycles_per_us;
+                    let elapsed_us =
+                        (elapsed / cycles_per_us).min(crate::timer::MAX_VRUNTIME_CHARGE_US);
                     p.vruntime += elapsed_us;
                     p.last_run_tsc = now;
                     p.state = ProcessState::Running;
@@ -1030,12 +1274,7 @@ impl Scheduler {
                 }
                 return;
             }
-            if new_state != ProcessState::Ready {
-                continue;
-            }
 
-            // Total context switches for fairness metrics
-            self.last_ui_boost_stats.lock().total_picks += 1;
             self.set_current_pid(Some(new_pid));
             let old_proc_arc = old_pid.and_then(|id| self.get_process(id));
             let old_proc_raw: *mut Process = {
@@ -1070,18 +1309,27 @@ impl Scheduler {
                         (*old_proc_raw).gs_base = gs;
                     }
                 } else if let Some(old_arc) = old_proc_arc.clone() {
-                    let mut old_proc = old_arc.lock();
+                    // Never spin on a process lock (see preempt_current):
+                    // a preempted context may own it.
+                    let mut g = old_arc.try_lock();
+                    let old_proc: &mut Process = match g.as_mut() {
+                        Some(p) => &mut **p,
+                        None => unsafe { get_process_lockless(&old_arc) },
+                    };
                     old_proc.fs_base = fs;
                     old_proc.gs_base = gs;
                 }
             }
             let (new_cr3, new_sp, new_kstack_top, new_proc_ptr) = {
-                let mut new_proc = match new_proc_arc.try_lock() {
-                    Some(p) => p,
-                    None => return,
+                let mut new_proc_guard = new_proc_arc.try_lock();
+                let new_proc: &mut Process = match new_proc_guard.as_mut() {
+                    Some(p) => &mut **p,
+                    None => unsafe { get_process_lockless(&new_proc_arc) },
                 };
+                self.last_ui_boost_stats.lock().total_picks += 1;
                 new_proc.state = ProcessState::Running;
                 new_proc.last_run_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                new_proc.sched_tick_at_dispatch = self.ticks.load(Ordering::Relaxed);
                 let new_proc_ptr = &mut *new_proc as *mut Process as u64;
 
                 let cr3 =
@@ -1110,16 +1358,21 @@ impl Scheduler {
                 .current_process_raw
                 .store(new_proc_ptr, Ordering::Relaxed);
 
-            // Load FS/GS base of the new process
+            // Load FS/GS base of the new process. Never early-return here:
+            // current_pid/current_process_raw were already committed above, so
+            // bailing out desyncs the scheduler from the CPU and a later
+            // switch_context writes a foreign RSP into another process's
+            // kernel_stack_ptr. Fall back to the lockless borrow on contention.
             #[cfg(target_arch = "x86_64")]
             {
                 use x86_64::registers::model_specific::Msr;
-                let new_proc = match new_proc_arc.try_lock() {
-                    Some(p) => p,
-                    None => return,
-                };
                 let mut fs_msr = Msr::new(0xC0000100);
                 let mut kgs_msr = Msr::new(0xC0000102);
+                let mut g = new_proc_arc.try_lock();
+                let new_proc: &mut Process = match g.as_mut() {
+                    Some(p) => &mut **p,
+                    None => unsafe { get_process_lockless(&new_proc_arc) },
+                };
                 unsafe {
                     fs_msr.write(new_proc.fs_base);
                     kgs_msr.write(new_proc.gs_base);
@@ -1148,16 +1401,56 @@ impl Scheduler {
                 }
             }
             crate::arch::update_trap_stacks(new_kstack_top);
-            let old_fpu_ptr = if !old_proc_raw.is_null() {
-                unsafe { &mut (*old_proc_raw).fpu_state as *mut _ }
+            if new_pid.0 == 3 || new_pid.0 == 4 {
+                let ret_addr = unsafe { *(new_sp as *const u64).add(6) };
+                crate::println!(
+                    "[SCHED-DBG] switch -> pid={} state={:?} sp={:#x} ret_addr={:#x} cr3={:?}",
+                    new_pid.0,
+                    new_state,
+                    new_sp,
+                    ret_addr,
+                    new_cr3.map(|f| f.start_address().as_u64())
+                );
+            } else {
+                crate::println!(
+                    "[SCHED-DBG] switch -> pid={} state={:?} sp={:#x} cr3={:?}",
+                    new_pid.0,
+                    new_state,
+                    new_sp,
+                    new_cr3.map(|f| f.start_address().as_u64())
+                );
+            }
+            let old_fpu_ptr: *mut crate::arch::x86_64::FpuState = if !old_proc_raw.is_null() {
+                unsafe { &mut (*old_proc_raw).fpu_state as *mut crate::arch::x86_64::FpuState }
             } else if let Some(old_arc) = old_proc_arc.clone() {
-                let mut proc = old_arc.lock();
-                &mut proc.fpu_state as *mut _
+                // Never spin on a process lock (see preempt_current).
+                let mut g = old_arc.try_lock();
+                let old_proc: &mut Process = match g.as_mut() {
+                    Some(p) => &mut **p,
+                    None => unsafe { get_process_lockless(&old_arc) },
+                };
+                &mut old_proc.fpu_state as *mut crate::arch::x86_64::FpuState
             } else {
                 core::ptr::null_mut()
             };
-            let new_fpu_ptr = &new_proc_arc.lock().fpu_state as *const _;
+            // try_lock + lockless fallback, never a blocking lock: a blocked
+            // lock here (with current_pid already committed) desyncs the
+            // scheduler from the CPU before switch_context runs.
+            let new_fpu_ptr = {
+                let mut g = new_proc_arc.try_lock();
+                let proc: &mut Process = match g.as_mut() {
+                    Some(p) => &mut **p,
+                    None => unsafe { get_process_lockless(&new_proc_arc) },
+                };
+                &proc.fpu_state as *const _
+            };
 
+            // Save old FPU (live regs = old context) BEFORE restoring new.
+            if !old_fpu_ptr.is_null() {
+                unsafe {
+                    crate::arch::save_fpu(old_fpu_ptr);
+                }
+            }
             unsafe {
                 crate::arch::restore_fpu(new_fpu_ptr);
             }
@@ -1166,31 +1459,56 @@ impl Scheduler {
                 let old_sp_ptr = if !old_proc_raw.is_null() {
                     let old_proc = unsafe { &mut *old_proc_raw };
                     let now = unsafe { core::arch::x86_64::_rdtsc() };
-                    let elapsed = now.wrapping_sub(old_proc.last_run_tsc);
+                    let elapsed = if old_proc.last_run_tsc == 0 {
+                        0
+                    } else {
+                        now.wrapping_sub(old_proc.last_run_tsc)
+                    };
                     let cycles_per_us = crate::timer::TSC_PER_US
                         .load(core::sync::atomic::Ordering::Relaxed)
                         .max(1);
-                    let elapsed_us = elapsed / cycles_per_us;
+                    let elapsed_us =
+                        (elapsed / cycles_per_us).min(crate::timer::MAX_VRUNTIME_CHARGE_US);
                     old_proc.vruntime += elapsed_us;
 
+                    // A task marked Ready by a caller that did not enqueue it
+                    // (e.g. SCHED_YIELD) must be put back, or switching away
+                    // strands it with no queue entry forever.
                     if old_proc.state == ProcessState::Running {
                         old_proc.state = ProcessState::Ready;
+                    }
+                    if old_proc.state == ProcessState::Ready {
                         self.push_ready(old_proc.pid, old_proc.vruntime);
                     }
                     &mut old_proc.kernel_stack_ptr as *mut u64
                 } else {
                     let old_arc = old_proc_arc.clone().unwrap();
-                    let mut old_proc = old_arc.lock();
+                    // Never spin on a process lock (see preempt_current).
+                    let mut g = old_arc.try_lock();
+                    let old_proc: &mut Process = match g.as_mut() {
+                        Some(p) => &mut **p,
+                        None => unsafe { get_process_lockless(&old_arc) },
+                    };
                     let now = unsafe { core::arch::x86_64::_rdtsc() };
-                    let elapsed = now.wrapping_sub(old_proc.last_run_tsc);
+                    let elapsed = if old_proc.last_run_tsc == 0 {
+                        0
+                    } else {
+                        now.wrapping_sub(old_proc.last_run_tsc)
+                    };
                     let cycles_per_us = crate::timer::TSC_PER_US
                         .load(core::sync::atomic::Ordering::Relaxed)
                         .max(1);
-                    let elapsed_us = elapsed / cycles_per_us;
+                    let elapsed_us =
+                        (elapsed / cycles_per_us).min(crate::timer::MAX_VRUNTIME_CHARGE_US);
                     old_proc.vruntime += elapsed_us;
 
+                    // A task marked Ready by a caller that did not enqueue it
+                    // (e.g. SCHED_YIELD) must be put back, or switching away
+                    // strands it with no queue entry forever.
                     if old_proc.state == ProcessState::Running {
                         old_proc.state = ProcessState::Ready;
+                    }
+                    if old_proc.state == ProcessState::Ready {
                         self.push_ready(old_proc.pid, old_proc.vruntime);
                     }
                     &mut old_proc.kernel_stack_ptr as *mut u64
@@ -1221,6 +1539,12 @@ impl Scheduler {
 
     pub fn pop_ready(&self) -> Option<Pid> {
         crate::arch::without_interrupts(|| self.ready_queues.lock().pop_lowest())
+    }
+
+    /// Like `pop_ready`, but keeps the vruntime so the caller can re-queue
+    /// the task if it cannot be switched to right now.
+    pub fn pop_ready_entry(&self) -> Option<(u64, Pid)> {
+        crate::arch::without_interrupts(|| self.ready_queues.lock().pop_lowest_entry())
     }
 
     pub fn get_process(&self, pid: Pid) -> Option<Arc<Mutex<Process>>> {
@@ -1260,8 +1584,8 @@ impl Scheduler {
             let pid = self.pid_allocator.lock().alloc_pid();
             let mut proc =
                 Process::new(pid, AbiKind::ZiqaNative, VirtAddr::new(0), VirtAddr::new(0));
-            let kstack = alloc::vec![0u8; 65536];
-            let top = kstack.as_ptr() as u64 + 65536;
+            let kstack = alloc::vec![0u8; 131072];
+            let top = kstack.as_ptr() as u64 + 131072;
             proc.kernel_stack = Some(kstack);
             proc.kernel_stack_top = top;
             proc.state = ProcessState::Running;
@@ -1353,6 +1677,23 @@ pub fn spawn_redox_elf_from_vec(binary: Vec<u8>) -> Option<Pid> {
 /// Safely obtain a mutable reference to a process locklessly, even if the lock is held,
 /// by exploiting the known layout of spin::Mutex. This is safe because when a process
 /// is Blocked or sleeping, it is not running on any CPU, so no other thread is modifying it.
+/// True when `pid` is the process currently running on *this* CPU. Only then
+/// is the lockless borrow sound: the dispatcher holding the lock is this same
+/// CPU, so no other CPU can be mutating the process.
+fn is_current_cpu_process(pid: Pid) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let raw = crate::arch::x86_64::per_cpu::current_cpu()
+            .current_process_raw
+            .load(core::sync::atomic::Ordering::Relaxed);
+        raw != 0 && (*(raw as *const Process)).pid == pid
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        SCHEDULER.current_pid() == Some(pid)
+    }
+}
+
 pub unsafe fn get_process_lockless(proc_arc: &Arc<Mutex<Process>>) -> &mut Process {
     unsafe {
         let spin_mutex = &*(Arc::as_ptr(proc_arc) as *const spin::mutex::SpinMutex<Process>);
@@ -1369,9 +1710,13 @@ where
         let proc_arc = SCHEDULER.get_process(pid)?;
         if let Some(proc) = proc_arc.try_lock() {
             Some(f(&proc))
-        } else {
+        } else if is_current_cpu_process(pid) {
+            // Same-CPU current task: the syscall dispatcher already owns this
+            // lock. Never forge a reference to a process owned by another CPU.
             let proc = unsafe { get_process_lockless(&proc_arc) };
             Some(f(proc))
+        } else {
+            None
         }
     })
 }
@@ -1384,12 +1729,29 @@ where
         let proc_arc = SCHEDULER.get_process(pid)?;
         if let Some(mut proc) = proc_arc.try_lock() {
             Some(f(&mut proc))
-        } else {
+        } else if is_current_cpu_process(pid) {
+            // Same-CPU current task: the syscall dispatcher already owns this
+            // lock. Never forge a reference to a process owned by another CPU.
             let proc = unsafe { get_process_lockless(&proc_arc) };
             Some(f(proc))
+        } else {
+            None
         }
     })
 }
+/// Wake one process by PID. Works for any PID, unlike the 64-bit mask API.
+pub fn wake_pid(pid: Pid) {
+    if let Some(proc_arc) = SCHEDULER.get_process(pid) {
+        crate::arch::without_interrupts(|| {
+            if let Some(mut proc) = proc_arc.try_lock() {
+                if proc.state == ProcessState::Blocked {
+                    proc.unblock();
+                }
+            }
+        });
+    }
+}
+
 pub fn wake_sleeping(woken_mask: u64) {
     crate::arch::without_interrupts(|| SCHEDULER.wake_sleeping_mask(woken_mask));
 }
@@ -1450,8 +1812,13 @@ where
     crate::arch::without_interrupts(|| {
         let pid = SCHEDULER.current_pid()?;
         let proc_arc = SCHEDULER.get_process(pid)?;
-        let proc = proc_arc.lock();
-        Some(f(&proc))
+        if let Some(proc) = proc_arc.try_lock() {
+            return Some(f(&proc));
+        }
+        // The dispatcher on this CPU already holds the current task's lock;
+        // borrow it locklessly instead of self-deadlocking on lock().
+        let proc = unsafe { get_process_lockless(&proc_arc) };
+        Some(f(proc))
     })
 }
 
@@ -1464,8 +1831,13 @@ where
     crate::arch::without_interrupts(|| {
         let pid = SCHEDULER.current_pid()?;
         let proc_arc = SCHEDULER.get_process(pid)?;
-        let mut proc = proc_arc.lock();
-        Some(f(&mut proc))
+        if let Some(mut proc) = proc_arc.try_lock() {
+            return Some(f(&mut proc));
+        }
+        // The dispatcher on this CPU already holds the current task's lock;
+        // borrow it locklessly instead of self-deadlocking on lock().
+        let proc = unsafe { get_process_lockless(&proc_arc) };
+        Some(f(proc))
     })
 }
 
@@ -1526,6 +1898,7 @@ pub fn yield_now() {
 /// This clears old mappings, loads the new binary, and resets CPU state.
 pub fn exec_process(
     pid: Pid,
+    path: &str,
     binary: &[u8],
     args: &[&[u8]],
     env: &[&[u8]],
@@ -1569,11 +1942,19 @@ pub fn exec_process(
         proc.stack_top = VirtAddr::new(0x7FFF_FFFF_000);
         proc.brk = 0x2000_0000;
         proc.mmap_bump = 0x7000_0000;
+        proc.interpreter = None;
+        proc.interp_base = None;
+        proc.elf_phdr = 0;
+        proc.elf_phent = 0;
+        proc.elf_phnum = 0;
+        proc.elf_entry = 0;
+        proc.tls_template = None;
 
         // Populate argv/envp so init_process_stack writes them onto the
         // new user stack (argc/argv/envp/auxv layout).
         proc.argv = args.iter().map(|a| a.to_vec()).collect();
         proc.envp = env.iter().map(|a| a.to_vec()).collect();
+        proc.exe_path = alloc::string::String::from(path);
 
         // Load the new ELF
         plugin
@@ -1605,8 +1986,13 @@ pub fn exec_process(
             }
         }
 
-        // Free old page table frames (best-effort)
-        let _ = old_frame;
+        // Free old page table frames (best-effort). Never free the shared kernel table.
+        if let Some(frame) = old_frame {
+            let kernel_cr3 = KERNEL_CR3.load(core::sync::atomic::Ordering::SeqCst);
+            if kernel_cr3 == 0 || frame.start_address().as_u64() != kernel_cr3 {
+                crate::memory::paging::release_user_address_space(frame);
+            }
+        }
 
         Ok(())
     })

@@ -11,7 +11,7 @@ pub mod paging;
 pub mod swap;
 
 pub use frame_allocator::BootInfoFrameAllocator;
-pub use paging::{AddressSpace, MemoryRegion, MemoryRegionFlags};
+pub use paging::{MemoryRegion, MemoryRegionFlags};
 pub use x86_64::VirtAddr;
 use x86_64::structures::paging::FrameAllocator;
 
@@ -30,7 +30,9 @@ pub fn allocate_percpu_area() -> u64 {
         let ptr: *mut u8 = vaddr.as_mut_ptr();
         core::ptr::write_bytes(ptr, 0, PAGE_SIZE);
     }
-    frame.start_address().as_u64()
+    // Callers (alloc_ap) dereference this as a pointer, so return the
+    // direct-map virtual address, not the physical frame address.
+    vaddr.as_u64()
 }
 
 /// Page size on x86_64
@@ -54,25 +56,63 @@ pub fn verify_user_region(addr: u64, len: usize) -> bool {
     if end > USER_ADDR_MAX {
         return false; // touches kernel space
     }
-    // Check if the range is within the current task's VMAs.
-    // If we are currently executing a syscall, the scheduler process lock is already
-    // held by this CPU core, so we bypass the mutex to avoid recursive deadlock.
+    with_current_vmas(|vmas| {
+        vmas.iter()
+            .any(|vma| addr >= vma.start.as_u64() && end <= vma.end.as_u64())
+    })
+    .unwrap_or(false)
+}
+
+/// Return `true` if the entire byte range `[addr, addr+len)` lies inside a
+/// *writable* user VMA.
+///
+/// Syscalls that write into user memory must use this rather than
+/// [`verify_user_region`], so a `.text`/`.rodata` pointer can never be used as a
+/// destination (W^X).
+pub fn verify_user_region_writable(addr: u64, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let end = match addr.checked_add(len as u64) {
+        Some(e) => e,
+        None => return false, // overflow
+    };
+    if end > USER_ADDR_MAX {
+        return false; // touches kernel space
+    }
+    with_current_vmas(|vmas| vma_permits_write(vmas, addr, len)).unwrap_or(false)
+}
+
+/// Do the VMAs allow writing `[addr, addr+len)`?
+///
+/// Split out from [`verify_user_region_writable`] so the W^X decision can be
+/// exercised without a live address space.
+pub fn vma_permits_write(vmas: &[crate::process::vma::Vma], addr: u64, len: usize) -> bool {
+    let end = match addr.checked_add(len as u64) {
+        Some(e) => e,
+        None => return false,
+    };
+    if end > USER_ADDR_MAX {
+        return false;
+    }
+    vmas.iter()
+        .any(|vma| vma.flags.writable && addr >= vma.start.as_u64() && end <= vma.end.as_u64())
+}
+
+/// Run `f` over the current task's VMA list.
+///
+/// While a syscall runs, the scheduler process lock is already held by this CPU
+/// core, so the raw per-CPU pointer is used to avoid a recursive `Mutex`
+/// deadlock.
+fn with_current_vmas<R>(f: impl FnOnce(&[crate::process::vma::Vma]) -> R) -> Option<R> {
     let raw = crate::arch::x86_64::per_cpu::current_cpu()
         .current_process_raw
         .load(core::sync::atomic::Ordering::Relaxed);
     if raw != 0 {
         let proc = unsafe { &*(raw as *const crate::process::Process) };
-        proc.vmas
-            .iter()
-            .any(|vma| addr >= vma.start.as_u64() && end <= vma.end.as_u64())
-    } else {
-        crate::process::scheduler::with_current_task(|proc| {
-            proc.vmas
-                .iter()
-                .any(|vma| addr >= vma.start.as_u64() && end <= vma.end.as_u64())
-        })
-        .unwrap_or(false)
+        return Some(f(&proc.vmas));
     }
+    crate::process::scheduler::with_current_task(|proc| f(&proc.vmas))
 }
 
 /// Copy `len` bytes from user-space address `src` into `dst`.
@@ -102,10 +142,11 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), ()> {
 /// Returns `Ok(())` on success, `Err(())` if the range is invalid or read-only.
 pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), ()> {
     let len = src.len();
-    if !verify_user_region(dst, len) {
+    // W^X: the destination must live in a writable VMA, so a syscall can never
+    // be tricked into patching a user's own `.text`/`.rodata`.
+    if !verify_user_region_writable(dst, len) {
         return Err(());
     }
-    // Also verify the destination pages are writable; resolve COW where valid.
     let start_page = dst & !(PAGE_SIZE as u64 - 1);
     let end = dst + len as u64;
     let mut page = start_page;

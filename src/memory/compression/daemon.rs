@@ -1,21 +1,28 @@
+use crate::memory::PAGE_SIZE;
+use crate::memory::compression::COMPRESSION_ENGINE;
+use crate::memory::compression::PAGE_STORE;
+use crate::memory::compression::classifier;
+use crate::memory::compression::fault::COMPRESSED_BIT;
 use alloc::vec::Vec;
 use x86_64::VirtAddr;
 use x86_64::structures::paging::PageTableFlags;
-use crate::memory::PAGE_SIZE;
-use crate::memory::compression::classifier;
-use crate::memory::compression::fault::COMPRESSED_BIT;
-use crate::memory::compression::COMPRESSION_ENGINE;
-use crate::memory::compression::PAGE_STORE;
 
 /// Run one cycle of the background compression daemon.
 ///
-/// Scans pages across all active processes, compressing those that are
-/// present and classified as compressible.  At most `max_pages` pages
-/// are processed per call so the caller can rate-limit by invoking this
-/// periodically from the idle loop or a shell command.
-///
 /// Returns the number of pages actually compressed.
-pub fn run_daemon_cycle(max_pages: usize) -> usize {
+pub fn run_daemon_cycle(_max_pages: usize) -> usize {
+    // Disabled: safe compression requires (1) stop/freeze or write-protect the
+    // target page + TLB shootdown before reading, (2) correct address-space
+    // keying/walk context, (3) PageInfo/refcount integration, (4) bounded store
+    // with frame reclamation and exit cleanup. The previous implementation
+    // marked live pages compressed while the owner could still write and held
+    // forged PTE refs across long operations, which can corrupt process memory
+    // and page tables. Re-enable only with a correct protocol.
+    0
+}
+
+#[allow(dead_code)]
+fn run_daemon_cycle_inner(max_pages: usize) -> usize {
     let pids = crate::process::scheduler::list_pids();
     let mut total_compressed = 0;
 
@@ -63,17 +70,27 @@ pub fn run_daemon_cycle(max_pages: usize) -> usize {
                         // Read page content from physical memory.
                         let phys_addr = entry.addr();
                         let virt = crate::memory::paging::phys_offset() + phys_addr.as_u64();
-                        let page_data = unsafe {
-                            core::slice::from_raw_parts(virt.as_ptr::<u8>(), PAGE_SIZE)
-                        };
+                        let page_data =
+                            unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>(), PAGE_SIZE) };
 
                         // Classify – skip incompressible pages early.
                         let classification = classifier::classify(page_data);
                         if classification.should_compress {
                             // Compress.
                             if let Some(compressed) = COMPRESSION_ENGINE.compress(page_data) {
-                                // Store in the compressed-page store.
-                                if PAGE_STORE.store(page_addr, &compressed, classification.recommended_tier) {
+                                // Store in the compressed-page store, keyed by the
+                                // owning address space (this runs on another
+                                // process's behalf, so the caller's CR3 is wrong).
+                                let space = match pt_frame {
+                                    Some(frame) => frame.start_address().as_u64(),
+                                    None => crate::memory::compression::store::current_space(),
+                                };
+                                if PAGE_STORE.store_in(
+                                    space,
+                                    page_addr,
+                                    &compressed,
+                                    classification.recommended_tier,
+                                ) {
                                     // Mark the PTE: clear PRESENT, set COMPRESSED_BIT.
                                     let mut new_flags = flags;
                                     new_flags.remove(PageTableFlags::PRESENT);
@@ -103,9 +120,7 @@ pub fn daemon_status() -> alloc::string::String {
     let mut total_pages = 0usize;
 
     for pid in &pids {
-        let vmas = crate::process::scheduler::with_process(*pid, |proc| {
-            proc.vmas.clone()
-        });
+        let vmas = crate::process::scheduler::with_process(*pid, |proc| proc.vmas.clone());
         if let Some(vmas) = vmas {
             for vma in &vmas {
                 let size = (vma.end.as_u64() - vma.start.as_u64()) as usize;

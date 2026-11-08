@@ -2,7 +2,6 @@
 ///
 /// Allows attaching eBPF programs to kernel tracepoints (e.g., syscall entry/exit)
 // Useful for tracing, monitoring, and security auditing.
-
 use crate::ebpf::BpfInstruction;
 use crate::ebpf::vm::BpfVm;
 use crate::klog::Level;
@@ -83,7 +82,11 @@ impl EbpfAttachments {
 
     /// Attach an eBPF program to a tracepoint.
     /// Returns an opaque ID that can be used to detach later.
-    pub fn attach(&self, tp: TracepointType, prog: BpfProgram) -> Result<usize, crate::ebpf::BpfError> {
+    pub fn attach(
+        &self,
+        tp: TracepointType,
+        prog: BpfProgram,
+    ) -> Result<usize, crate::ebpf::BpfError> {
         crate::ebpf::verifier::BpfVerifier::new(&prog.instructions).verify()?;
         prog.inc_ref();
         let mut lock = self.entries.lock();
@@ -112,7 +115,7 @@ impl EbpfAttachments {
         for (tp_ref, prog) in lock.iter() {
             if *tp_ref == tp {
                 let mut vm = BpfVm::new();
-                
+
                 // Initialize VM registers based on tracepoint context
                 match &ctx {
                     TracepointCtx::Syscall(sc) => {
@@ -150,6 +153,64 @@ impl EbpfAttachments {
         any
     }
 }
+
+/// Registry of loaded eBPF programs.
+///
+/// `sys_bpf_prog_load` used to hand out a raw `Box::into_raw` pointer as the
+/// program "handle". ProgArray tail calls then dereferenced whatever u64 a
+/// map update stored — an arbitrary kernel pointer. Handles are now indices
+/// into this registry, so a forged map entry can only name a program that was
+/// actually loaded and verified.
+pub struct BpfProgramRegistry {
+    progs: Mutex<Vec<alloc::sync::Arc<BpfProgram>>>,
+}
+
+impl BpfProgramRegistry {
+    pub const fn new() -> Self {
+        Self {
+            progs: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Register a verified program; returns its handle (index + 1, 0 = invalid).
+    pub fn register(&self, prog: BpfProgram) -> u64 {
+        let mut progs = self.progs.lock();
+        progs.push(alloc::sync::Arc::new(prog));
+        progs.len() as u64 // index+1 because handle 0 is reserved/invalid
+    }
+
+    /// Look up a program by handle.
+    pub fn get(&self, handle: u64) -> Option<alloc::sync::Arc<BpfProgram>> {
+        if handle == 0 {
+            return None;
+        }
+        self.progs.lock().get((handle - 1) as usize).cloned()
+    }
+
+    /// Borrow a program for `'static` without touching the refcount.
+    ///
+    /// # Safety contract
+    /// Entries are append-only: nothing removes or frees a registered
+    /// `BpfProgram`, and each `Arc` target is a separate heap allocation that
+    /// does not move when the `Vec` grows. The pointee therefore outlives
+    /// every borrow. Callers must treat `instructions` as read-only.
+    pub fn get_static(&self, handle: u64) -> Option<&'static BpfProgram> {
+        if handle == 0 {
+            return None;
+        }
+        let ptr = {
+            let progs = self.progs.lock();
+            progs
+                .get((handle - 1) as usize)
+                .map(alloc::sync::Arc::as_ptr)
+        }?;
+        // SAFETY: append-only registry; the Arc heap target is never freed
+        // or relocated (see contract above).
+        Some(unsafe { &*ptr })
+    }
+}
+
+pub static BPF_PROGRAMS: BpfProgramRegistry = BpfProgramRegistry::new();
 
 pub static EBPF_ATTACHMENTS: EbpfAttachments = EbpfAttachments::new();
 

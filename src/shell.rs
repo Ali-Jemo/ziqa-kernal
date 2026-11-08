@@ -1829,7 +1829,14 @@ impl Shell {
             println!("sleep: invalid duration '{}'", arg);
             return 1;
         }
-        crate::timer::sleep_ms(crate::process::Pid(0), ms);
+        if let Some(pid) = crate::process::scheduler::SCHEDULER.current_pid() {
+            crate::timer::sleep_ms(pid, ms);
+        } else {
+            let start = crate::timer::uptime_ms();
+            while crate::timer::uptime_ms().saturating_sub(start) < ms {
+                core::hint::spin_loop();
+            }
+        }
         if ms >= 1000 {
             println!("Slept {}.{}s", ms / 1000, (ms % 1000) / 100);
         } else {
@@ -3080,7 +3087,7 @@ impl Shell {
 
             stack.sockets.remove(handle);
 
-            let loss = (count - received) * 100 / count;
+            let loss = if count == 0 { 0 } else { (count - received) * 100 / count };
             println!("\n--- {} ping statistics ---", host);
             println!(
                 "{} packets transmitted, {} received, {}% packet loss",
@@ -3213,7 +3220,9 @@ impl Shell {
         if response.status >= 400 {
             println!("wget: server returned error {}", response.status);
             if let Ok(text) = core::str::from_utf8(&response.body) {
-                let preview = if text.len() > 256 { &text[..256] } else { text };
+                let mut end = 256.min(text.len());
+                while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+                let preview = &text[..end];
                 println!("{}", preview);
             }
             return 1;

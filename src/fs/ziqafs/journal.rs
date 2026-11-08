@@ -37,9 +37,9 @@ pub fn journal_commit(
         block,
         data: [0u8; 56],
     };
-    let n = data.len().min(56);
+    // Payload is 52 bytes; last 4 bytes hold CRC32 of payload.
+    let n = data.len().min(52);
     entry.data[..n].copy_from_slice(&data[..n]);
-    // Stamp CRC-32 of the entry payload into the last 4 bytes of the data field.
     let checksum = zig_kernel_ops::crc32(&entry.data[..52]);
     entry.data[52..56].copy_from_slice(&checksum.to_le_bytes());
     unsafe {
@@ -50,7 +50,7 @@ pub fn journal_commit(
         );
     }
     hdr.head = (hdr.head + 1) % JOURNAL_ENTRIES as u32;
-    hdr.committed += 1;
+    hdr.committed = hdr.committed.wrapping_add(1);
     unsafe {
         core::ptr::copy_nonoverlapping(
             &hdr as *const JournalHeader as *const u8,
@@ -70,17 +70,23 @@ pub fn journal_replay(device: &dyn BlockDevice) -> u32 {
     if hdr.magic != JOURNAL_MAGIC || hdr.committed == 0 {
         return 0;
     }
+    // Only the last `live` slots before `head` belong to the current ring
+    // generation. Scanning all slots re-applies stale entries left over from
+    // earlier wrap-arounds, corrupting newer data.
+    let live = (hdr.committed as usize).min(JOURNAL_ENTRIES);
+    let start = (hdr.head as usize + JOURNAL_ENTRIES - live) % JOURNAL_ENTRIES;
     let mut replayed = 0u32;
-    for i in 0..JOURNAL_ENTRIES {
+    for k in 0..live {
+        let i = (start + k) % JOURNAL_ENTRIES;
         let off = core::mem::size_of::<JournalHeader>() + i * JOURNAL_ENTRY_SIZE;
         let entry: JournalEntry =
             unsafe { core::ptr::read_unaligned(buf[off..].as_ptr() as *const JournalEntry) };
-        
+
         let mut csum_bytes = [0u8; 4];
         csum_bytes.copy_from_slice(&entry.data[52..56]);
         let stored_crc = u32::from_le_bytes(csum_bytes);
         let computed_crc = zig_kernel_ops::crc32(&entry.data[..52]);
-        
+
         if stored_crc != computed_crc {
             continue;
         }
@@ -89,18 +95,17 @@ pub fn journal_replay(device: &dyn BlockDevice) -> u32 {
         if entry.op == JournalOp::WriteInode as u8 {
             let inode_id = entry.block;
             if inode_id < INODE_COUNT {
-                // ARCH: [journal→inode] CS-22 journal_replay patches inode directly via
-                //       inode::patch_inode_raw helper. Crash-recovery path.
-                if patch_inode_raw(device, inode_id, 0, &entry.data).is_ok() {
+                // Payload excludes CRC bytes (52..56).
+                if patch_inode_raw(device, inode_id, 0, &entry.data[..52]).is_ok() {
                     replayed += 1;
                 }
             }
         } else if entry.op == JournalOp::WriteBitmap as u8 {
-        // ARCH: [journal→block] CS-23 journal_replay patches bitmap directly via
-        //       block::patch_bitmap_byte helper. Crash-recovery path.
-        // The journal now relies on these specialized helpers instead of constructing
-        // raw read/write_block calls for structures it does not own, improving
-        // encapsulation and maintainability.
+            // ARCH: [journal→block] CS-23 journal_replay patches bitmap directly via
+            //       block::patch_bitmap_byte helper. Crash-recovery path.
+            // The journal now relies on these specialized helpers instead of constructing
+            // raw read/write_block calls for structures it does not own, improving
+            // encapsulation and maintainability.
             if patch_bitmap_byte(device, entry.block as usize, entry.data[0]).is_ok() {
                 replayed += 1;
             }

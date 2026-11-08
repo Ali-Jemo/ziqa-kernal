@@ -55,6 +55,30 @@ pub unsafe fn deallocate_frame(frame: PhysFrame<Size4KiB>) {
     }
 }
 
+/// Allocate `count` physically *contiguous* 4KiB frames (DMA rings, APU stacks,
+/// framebuffers). The buddy allocator scans for a free run of exactly this
+/// length, so callers may free with the same count.
+pub fn allocate_contiguous_frames(count: usize) -> Option<PhysAddr> {
+    let mut alloc = RMM_ALLOC.lock();
+    let alloc = alloc.as_mut()?;
+    let phys = alloc.allocate(rmm::FrameCount::new(count.max(1)))?;
+    Some(PhysAddr::new(phys.data() as u64))
+}
+
+/// Free a run previously handed out by [`allocate_contiguous_frames`].
+/// # Safety
+/// The run must be unmapped everywhere and have no remaining references.
+pub unsafe fn free_contiguous_frames(phys: PhysAddr, count: usize) {
+    if let Some(alloc) = RMM_ALLOC.lock().as_mut() {
+        unsafe {
+            alloc.free(
+                rmm::PhysicalAddress::new(phys.as_u64() as usize),
+                rmm::FrameCount::new(count.max(1)),
+            );
+        }
+    }
+}
+
 #[allow(dead_code)]
 /// Init hook: provided by boot.rs once the frame allocator is live.
 pub fn _rmm_set_allocator(alloc: rmm::BuddyAllocator<rmm::x86_64::X8664Arch>) {

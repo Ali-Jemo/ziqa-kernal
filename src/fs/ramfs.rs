@@ -35,11 +35,17 @@ impl File for RamFile {
     }
 
     fn write(&mut self, buf: &[u8], offset: usize) -> Result<usize, AbiError> {
-        let new_min_size = offset + buf.len();
-        if new_min_size > self.data.len() {
-            self.data.resize(new_min_size, 0);
+        let end = offset
+            .checked_add(buf.len())
+            .ok_or(AbiError::OutOfBounds)?;
+        if end > self.data.len() {
+            // Bound growth to avoid OOM/panic on absurd offsets.
+            if end > 64 * 1024 * 1024 {
+                return Err(AbiError::OutOfBounds);
+            }
+            self.data.resize(end, 0);
         }
-        self.data[offset..new_min_size].copy_from_slice(buf);
+        self.data[offset..end].copy_from_slice(buf);
         Ok(buf.len())
     }
 

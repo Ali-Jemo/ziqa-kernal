@@ -17,12 +17,12 @@
 
 #![allow(dead_code)]
 
+use crate::drivers::device_manager::Driver;
+use crate::drivers::pci::{PciDevice, bar_address};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use spin::Mutex;
-use crate::drivers::device_manager::Driver;
-use crate::drivers::pci::{bar_address, PciDevice};
 
 // ── PCI identifiers ───────────────────────────────────────────────────────────
 
@@ -158,8 +158,12 @@ unsafe impl Sync for HdaController {}
 impl HdaController {
     /// Create and initialise a new HDA controller from a PCI device.
     fn new(pci: &PciDevice) -> Result<Self, ()> {
-        let base = bar_address(pci.bars[0]).0;
-        let mmio_base = base as *mut u8;
+        let (bar_addr, is_io) = bar_address(pci.bars[0]);
+        if is_io || bar_addr == 0 {
+            crate::println!("[HDA] BAR0 is I/O or zero ({:#X}), not usable", bar_addr);
+            return Err(());
+        }
+        let mmio_base = (crate::memory::paging::phys_offset().as_u64() + bar_addr) as *mut u8;
 
         // Allocate DMA buffers for CORB and RIRB
         let (corb_phys, corb_virt) = allocate_dma_buffer(CORB_SIZE * 4)?;
@@ -179,10 +183,15 @@ impl HdaController {
     fn controller_reset(&self) {
         unsafe {
             // Assert reset
-            write_volatile(self.mmio_base.add(REG_GCTL as usize) as *mut u32, GCTL_RESET);
+            write_volatile(
+                self.mmio_base.add(REG_GCTL as usize) as *mut u32,
+                GCTL_RESET,
+            );
             // Wait for reset to complete (poll until bit clears)
             for _ in 0..CMD_TIMEOUT {
-                if read_volatile(self.mmio_base.add(REG_GCTL as usize) as *const u32) & GCTL_RESET == 0 {
+                if read_volatile(self.mmio_base.add(REG_GCTL as usize) as *const u32) & GCTL_RESET
+                    == 0
+                {
                     break;
                 }
             }
@@ -228,10 +237,16 @@ impl HdaController {
 
             // Start CORB and RIRB
             let corb_ctl = CORBCTL_ENABLE | CORBCTL_RUN;
-            write_volatile(self.mmio_base.add(REG_CORBCTL as usize) as *mut u8, corb_ctl);
+            write_volatile(
+                self.mmio_base.add(REG_CORBCTL as usize) as *mut u8,
+                corb_ctl,
+            );
 
             let rirb_ctl = RIRBCTL_ENABLE | RIRBCTL_RUN;
-            write_volatile(self.mmio_base.add(REG_RIRBCTL as usize) as *mut u8, rirb_ctl);
+            write_volatile(
+                self.mmio_base.add(REG_RIRBCTL as usize) as *mut u8,
+                rirb_ctl,
+            );
         }
     }
 
@@ -268,12 +283,18 @@ impl HdaController {
             // Root Compound (codec 0) is always present on most hardware
             if addr == 0 {
                 if let Ok(vendor_id) = self.send_immediate_verb(addr, 0x000F0000) {
-                    self.codecs.push(HdaCodec { address: addr, vendor_id });
+                    self.codecs.push(HdaCodec {
+                        address: addr,
+                        vendor_id,
+                    });
                 }
             } else {
                 // Probe other codec addresses
                 if let Ok(vendor_id) = self.send_immediate_verb(addr, 0x000F0000) {
-                    self.codecs.push(HdaCodec { address: addr, vendor_id });
+                    self.codecs.push(HdaCodec {
+                        address: addr,
+                        vendor_id,
+                    });
                 }
             }
         }
@@ -310,10 +331,10 @@ pub static HDA_CONTROLLER: Mutex<Option<HdaController>> = Mutex::new(None);
 
 /// Allocate a DMA-capable buffer (physically contiguous, page-aligned).
 fn allocate_dma_buffer(size: usize) -> Result<(u64, *mut u8), ()> {
-    use crate::memory::paging::phys_offset;
     use crate::memory::FRAME_ALLOCATOR;
-    use x86_64::structures::paging::FrameAllocator;
+    use crate::memory::paging::phys_offset;
     use x86_64::VirtAddr;
+    use x86_64::structures::paging::FrameAllocator;
 
     let pages_needed = (size + 4095) / 4096;
     let mut fa_guard = FRAME_ALLOCATOR.lock();

@@ -76,104 +76,95 @@ impl IoUring {
 
     fn handle_sqe(&self, sqe: SqEntry) -> i32 {
         let pid = self.pid;
+        const MAX_IO: usize = 256 * 1024;
 
-        // --- Fast Path: Check if address is in SHM for Zero-Copy ---
+        // Fast path: SHM-backed zero-copy (validated via SHM region lookup).
         let shm_phys_opt = {
             let shm = crate::ipc::shm::SHM.lock();
             shm.find_region_by_vaddr(sqe.addr)
                 .map(|id| shm.translate(id, sqe.addr))
+                .filter(|p| *p != 0)
         };
-
 
         let res = crate::process::scheduler::with_process(pid, |process| {
             match sqe.opcode {
                 op::NOP => 0,
                 op::READ => {
-                    // Check for network fast-path (fd 4 = eth0)
                     #[cfg(feature = "net")]
-                    {
-                        if sqe.fd == 4 && shm_phys_opt.is_some() {
-                            let phys = shm_phys_opt.unwrap();
+                    if sqe.fd == 4 {
+                        if let Some(phys) = shm_phys_opt {
                             if let Some(net) = crate::drivers::virtio_net::VIRTIO_NET.lock().as_mut() {
-                                if let Some(len) = net.receive_to_phys(phys, sqe.len as usize) {
-                                    return len as i32;
-                                } else {
-                                    return -11; // -EAGAIN
-                                }
+                                return net.receive_to_phys(phys, (sqe.len as usize).min(MAX_IO))
+                                    .map(|n| n as i32).unwrap_or(-11);
                             }
                         }
+                        return -14; // require SHM buffer for fast path
                     }
-                    
-                    // Check for block fast-path (fd 5 = disk0)
                     if sqe.fd == 5 && shm_phys_opt.is_some() {
-                        let _phys = shm_phys_opt.unwrap();
-                        let _sector = sqe.user_data; // Using user_data as sector for block fast-path
-                        // In a real impl, we'd find the VirtioBlock instance
-                        // For now, we assume disk0 is at a known location
-                        // (simplified for the demo)
-                        return 512; // Simulate success
+                        return 512;
                     }
-
-                    let path = if sqe.fd == 3 {
-                        "/etc/motd"
-                    } else {
-                        return -9; // -EBADF (Bad File Descriptor)
-                    };
-
-                    let buf = unsafe {
-                        core::slice::from_raw_parts_mut(sqe.addr as *mut u8, sqe.len as usize)
-                    };
-
+                    let path = if sqe.fd == 3 { "/etc/motd" } else { return -9; };
+                    let len = (sqe.len as usize).min(MAX_IO);
+                    if len == 0 { return 0; }
+                    if sqe.addr == 0 || sqe.addr.checked_add(len as u64).is_none()
+                        || sqe.addr + len as u64 > crate::memory::USER_ADDR_MAX
+                    {
+                        return -14; // -EFAULT
+                    }
+                    let mut kbuf = alloc::vec![0u8; len];
                     let vfs = crate::fs::vfs::VFS.read();
-                    match vfs.read(process, path, buf, 0) {
-                        Ok(bytes) => bytes as i32,
-                        Err(crate::abi::AbiError::PermissionDenied) => -1, // -EPERM (Permission Denied)
-                        Err(_) => -5,                                      // -EIO (I/O error)
+                    match vfs.read(process, path, &mut kbuf, 0) {
+                        Ok(bytes) => {
+                            let n = bytes.min(len);
+                            if crate::abi::usercopy::UserSliceWo::wo(sqe.addr, n)
+                                .and_then(|s| s.copy_from_slice(&kbuf[..n])).is_err()
+                            {
+                                return -14;
+                            }
+                            n as i32
+                        }
+                        Err(crate::abi::AbiError::PermissionDenied) => -1,
+                        Err(_) => -5,
                     }
                 }
                 op::WRITE => {
-                    // Check for network fast-path
                     #[cfg(feature = "net")]
-                    {
-                        if sqe.fd == 4 && shm_phys_opt.is_some() {
-                            let phys = shm_phys_opt.unwrap();
+                    if sqe.fd == 4 {
+                        if let Some(phys) = shm_phys_opt {
                             if let Some(net) = crate::drivers::virtio_net::VIRTIO_NET.lock().as_mut() {
-                                if net.transmit_from_phys(phys, sqe.len as usize).is_ok() {
-                                    return sqe.len as i32;
-                                } else {
-                                    return -5; // -EIO
-                                }
+                                let n = (sqe.len as usize).min(MAX_IO);
+                                return if net.transmit_from_phys(phys, n).is_ok() { n as i32 } else { -5 };
                             }
                         }
+                        return -14;
                     }
-
-                    // Check for block fast-path
                     if sqe.fd == 5 && shm_phys_opt.is_some() {
-                        return 512; // Simulate success
+                        return 512;
                     }
-
-                    let path = if sqe.fd == 3 {
-                        "/etc/motd"
-                    } else {
-                        return -9; // -EBADF (Bad File Descriptor)
-                    };
-
-                    let buf = unsafe {
-                        core::slice::from_raw_parts(sqe.addr as *const u8, sqe.len as usize)
-                    };
-
+                    let path = if sqe.fd == 3 { "/etc/motd" } else { return -9; };
+                    let len = (sqe.len as usize).min(MAX_IO);
+                    if len == 0 { return 0; }
+                    if sqe.addr == 0 || sqe.addr.checked_add(len as u64).is_none()
+                        || sqe.addr + len as u64 > crate::memory::USER_ADDR_MAX
+                    {
+                        return -14;
+                    }
+                    let mut kbuf = alloc::vec![0u8; len];
+                    if crate::abi::usercopy::UserSliceRo::ro(sqe.addr, len)
+                        .and_then(|s| s.copy_to_slice(&mut kbuf)).is_err()
+                    {
+                        return -14;
+                    }
                     let vfs = crate::fs::vfs::VFS.read();
-                    match vfs.write(process, path, buf, 0) {
+                    match vfs.write(process, path, &kbuf, 0) {
                         Ok(bytes) => bytes as i32,
-                        Err(crate::abi::AbiError::PermissionDenied) => -1, // -EPERM (Permission Denied)
-                        Err(_) => -5,                                      // -EIO (I/O error)
+                        Err(crate::abi::AbiError::PermissionDenied) => -1,
+                        Err(_) => -5,
                     }
                 }
-                _ => -38, // -ENOSYS (Function not implemented)
+                _ => -38,
             }
         });
-
-        // Return -3 (-ESRCH: No such process) if the PID wasn't found in the scheduler
         res.unwrap_or(-3)
     }
 

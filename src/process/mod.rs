@@ -291,6 +291,10 @@ pub struct Process {
     pub stack_top: VirtAddr,
     pub signals: SignalState,
     pub parent: u64,
+    /// Process group id (job control). A new process is its own group leader.
+    pub pgid: Pid,
+    /// Session id (job control). A new process starts its own session.
+    pub sid: Pid,
     pub exit_code: i64,
     pub join_waiters: alloc::vec::Vec<u64>,
     pub fds: FdTable,
@@ -336,12 +340,26 @@ pub struct Process {
     pub elf_entry: u64,
     /// Interpreter load base (AT_BASE); `None` when no PT_INTERP was loaded.
     pub interp_base: Option<u64>,
+    /// PT_TLS template (vaddr, filesz, memsz, align) for main executable; optional.
+    pub tls_template: Option<(u64, u64, u64, u64)>,
     /// Robust futex list head (set_robust_list); owner-death handling pending.
     pub robust_list_head: u64,
     /// Userspace argv strings copied to the initial stack.
     pub argv: alloc::vec::Vec<alloc::vec::Vec<u8>>,
     /// Userspace envp strings copied to the initial stack as `KEY=VALUE`.
     pub envp: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+    /// Resolved executable path for /proc/self/exe and AT_EXECFN.
+    pub exe_path: alloc::string::String,
+    /// False until this process has executed past its first iretq-to-userspace
+    /// and made its first syscall. The timer handler uses this to skip
+    /// preemption in the entry window (which otherwise strands a not-yet-run
+    /// process at its resume RIP forever) without starving syscall-heavy
+    /// processes the way a cpu_state.rip check would.
+    pub userspace_entered: bool,
+    /// Scheduler tick count at the last dispatch to this process. preempt_current
+    /// uses it to enforce a minimum timeslice so a just-resumed process is not
+    /// preempted in the iretq/sysretq-to-userspace entry window before it runs.
+    pub sched_tick_at_dispatch: u64,
 }
 impl Process {
     pub fn new(pid: Pid, abi: AbiKind, entry: VirtAddr, stack: VirtAddr) -> Self {
@@ -354,8 +372,8 @@ impl Process {
         // Allocate a dedicated kernel stack (64KB) for user mode execution
         // Boot process (indicated by stack == 0) shares kernel context/stack
         let (kstack, kstack_top) = if stack.as_u64() != 0 {
-            let mut kstack = alloc::vec![0u8; 65536];
-            let top = kstack.as_mut_ptr() as u64 + 65536;
+            let mut kstack = alloc::vec![0u8; 131072];
+            let top = kstack.as_mut_ptr() as u64 + 131072;
             (Some(kstack), top)
         } else {
             (None, 0)
@@ -374,6 +392,8 @@ impl Process {
             stack_top: stack,
             signals: SignalState::new(),
             parent: 0,
+            pgid: pid,
+            sid: pid,
             exit_code: 0,
             join_waiters: alloc::vec::Vec::new(),
             fds: FdTable::new(),
@@ -403,9 +423,13 @@ impl Process {
             elf_phnum: 0,
             elf_entry: entry.as_u64(),
             interp_base: None,
+            tls_template: None,
             robust_list_head: 0,
             argv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
+            exe_path: alloc::string::String::new(),
+            userspace_entered: false,
+            sched_tick_at_dispatch: 0,
         }
     }
 
@@ -471,7 +495,10 @@ impl Process {
     }
 
     pub fn unblock(&mut self) {
-        self.state = ProcessState::Ready;
+        // Must go through schedule_ready: setting Ready without pushing into
+        // SCHEDULER.ready_queues leaves the task unschedulable forever, so
+        // every futex/waitqueue/signal wake silently hung the waiter.
+        self.schedule_ready();
     }
 
     pub fn prepare_trap_frame(&self) -> TrapFrame {

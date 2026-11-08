@@ -45,7 +45,7 @@ pub enum WindowKind {
 pub enum CursorShape {
     #[default]
     Default, // arrow
-    Text,    // I-beam
+    Text, // I-beam
     Hidden,
 }
 
@@ -62,7 +62,7 @@ pub enum Action {
 
 /// Modifier flags matching keyboard.rs constants.
 #[allow(unused_imports)]
-use crate::drivers::keyboard::{MOD_SHIFT, MOD_CTRL, MOD_ALT, MOD_SUPER};
+use crate::drivers::keyboard::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 use pc_keyboard::KeyCode;
 
 /// Static keybinding table: (modifiers, keycode, action).
@@ -176,15 +176,15 @@ impl Rect {
 /// - pending_idx: fully rendered, waiting for VRAM copy
 /// - displayed_idx: last frame copied to VRAM
 /// This eliminates the backbuffer stall where drawing waits for VRAM copy.
-struct TripleSwapchain {
-    buffers: [alloc::vec::Vec<u8>; 3],
-    draw_idx: usize,
-    pending_idx: usize,
-    displayed_idx: usize,
+pub(crate) struct TripleSwapchain {
+    pub(crate) buffers: [alloc::vec::Vec<u8>; 3],
+    pub(crate) draw_idx: usize,
+    pub(crate) pending_idx: usize,
+    pub(crate) displayed_idx: usize,
 }
 
 impl TripleSwapchain {
-    fn new(fb_size: usize) -> Self {
+    pub(crate) fn new(fb_size: usize) -> Self {
         Self {
             buffers: [
                 alloc::vec![0u8; fb_size],
@@ -199,10 +199,14 @@ impl TripleSwapchain {
     fn draw_mut(&mut self) -> &mut [u8] {
         &mut self.buffers[self.draw_idx]
     }
-    fn advance(&mut self) {
+    pub(crate) fn advance(&mut self) {
+        // Rotate draw → pending → displayed. The old code assigned draw_idx
+        // from the already-updated displayed_idx, so two roles aliased the same
+        // buffer and buffer index 1 was never drawn into again.
+        let old_displayed = self.displayed_idx;
         self.displayed_idx = self.pending_idx;
         self.pending_idx = self.draw_idx;
-        self.draw_idx = self.displayed_idx;
+        self.draw_idx = old_displayed;
     }
 }
 
@@ -247,7 +251,14 @@ impl Compositor {
     }
 
     /// Create a new surface with a specified ID. The entire surface is marked dirty.
-    pub fn create_surface(&mut self, id: SurfaceId, width: u32, height: u32, shm_id: ShmId, shm_addr: u64) -> SurfaceId {
+    pub fn create_surface(
+        &mut self,
+        id: SurfaceId,
+        width: u32,
+        height: u32,
+        shm_id: ShmId,
+        shm_addr: u64,
+    ) -> SurfaceId {
         // Surface starts clean — shm_addr is set later via BufferAttach
         self.surfaces.push(Surface {
             id,
@@ -361,7 +372,12 @@ impl Compositor {
             s.width = new_w;
             s.height = new_h;
             s.dirty = true;
-            s.dirty_rect = Rect { x: 0, y: 0, w: new_w, h: new_h };
+            s.dirty_rect = Rect {
+                x: 0,
+                y: 0,
+                w: new_w,
+                h: new_h,
+            };
             // Mark new bounds as damaged
             if s.x >= 0 && s.y >= 0 {
                 self.damage = self.damage.union(Rect {
@@ -373,7 +389,6 @@ impl Compositor {
             }
         }
     }
-
 
     /// Move a surface and mark both old and new position as dirty.
     pub fn set_position(&mut self, id: SurfaceId, x: i32, y: i32) {
@@ -566,13 +581,20 @@ impl Compositor {
             return;
         }
         // Find current focus index
-        let current_idx = self.surfaces.iter().position(|s| s.id == self.focused_surface_id);
+        let current_idx = self
+            .surfaces
+            .iter()
+            .position(|s| s.id == self.focused_surface_id);
         let next_idx = match current_idx {
             Some(i) => {
                 if forward {
                     (i + 1) % self.surfaces.len()
                 } else {
-                    if i == 0 { self.surfaces.len() - 1 } else { i - 1 }
+                    if i == 0 {
+                        self.surfaces.len() - 1
+                    } else {
+                        i - 1
+                    }
                 }
             }
             None => 0, // No current focus — focus the bottom surface
@@ -594,7 +616,10 @@ impl Compositor {
                 if let Some(r) = s.restore_rect.take() {
                     // Damage old (fullscreen) bounds
                     self.damage = self.damage.union(Rect {
-                        x: s.x as u32, y: s.y as u32, w: s.width, h: s.height,
+                        x: s.x as u32,
+                        y: s.y as u32,
+                        w: s.width,
+                        h: s.height,
                     });
                     s.x = r.x as i32;
                     s.y = r.y as i32;
@@ -602,7 +627,12 @@ impl Compositor {
                     s.height = r.h;
                     s.kind = WindowKind::Floating;
                     s.dirty = true;
-                    s.dirty_rect = Rect { x: 0, y: 0, w: s.width, h: s.height };
+                    s.dirty_rect = Rect {
+                        x: 0,
+                        y: 0,
+                        w: s.width,
+                        h: s.height,
+                    };
                     self.damage = self.damage.union(r);
                 }
             }
@@ -610,13 +640,17 @@ impl Compositor {
                 // Damage current bounds
                 if s.x >= 0 && s.y >= 0 {
                     self.damage = self.damage.union(Rect {
-                        x: s.x as u32, y: s.y as u32, w: s.width, h: s.height,
+                        x: s.x as u32,
+                        y: s.y as u32,
+                        w: s.width,
+                        h: s.height,
                     });
                 }
                 s.restore_rect = Some(Rect {
                     x: if s.x >= 0 { s.x as u32 } else { 0 },
                     y: if s.y >= 0 { s.y as u32 } else { 0 },
-                    w: s.width, h: s.height,
+                    w: s.width,
+                    h: s.height,
                 });
                 s.x = 0;
                 s.y = 0;
@@ -624,9 +658,17 @@ impl Compositor {
                 s.height = fb_h;
                 s.kind = WindowKind::Fullscreen;
                 s.dirty = true;
-                s.dirty_rect = Rect { x: 0, y: 0, w: fb_w, h: fb_h };
+                s.dirty_rect = Rect {
+                    x: 0,
+                    y: 0,
+                    w: fb_w,
+                    h: fb_h,
+                };
                 self.damage = self.damage.union(Rect {
-                    x: 0, y: 0, w: fb_w, h: fb_h,
+                    x: 0,
+                    y: 0,
+                    w: fb_w,
+                    h: fb_h,
                 });
             }
         }
@@ -660,12 +702,22 @@ fn handle_action(comp: &mut Compositor, action: Action, fb_w: u32, fb_h: u32) ->
         }
         Action::ToggleCRT => {
             comp.crt_effect = !comp.crt_effect;
-            comp.damage = Rect { x: 0, y: 0, w: fb_w, h: fb_h };
+            comp.damage = Rect {
+                x: 0,
+                y: 0,
+                w: fb_w,
+                h: fb_h,
+            };
             true
         }
         Action::ToggleVignette => {
             comp.vignette_effect = !comp.vignette_effect;
-            comp.damage = Rect { x: 0, y: 0, w: fb_w, h: fb_h };
+            comp.damage = Rect {
+                x: 0,
+                y: 0,
+                w: fb_w,
+                h: fb_h,
+            };
             true
         }
     }
@@ -789,7 +841,6 @@ pub fn compositor_main(_arg: *const ()) {
     let mut drag_offset_x: i32 = 0;
     let mut drag_offset_y: i32 = 0;
 
-
     loop {
         let frame_start = crate::timer::uptime_ms();
         // Track whether anything needs a redraw this frame
@@ -813,7 +864,13 @@ pub fn compositor_main(_arg: *const ()) {
                             core::ptr::read_unaligned(msg.data.as_ptr().add(1)
                                 as *const crate::ipc::gui::CreateSurfaceMsg)
                         };
-                        let sid = comp.create_surface(SurfaceId(payload.surface_id), payload.width, payload.height, ShmId(0), 0);
+                        let sid = comp.create_surface(
+                            SurfaceId(payload.surface_id),
+                            payload.width,
+                            payload.height,
+                            ShmId(0),
+                            0,
+                        );
                         crate::klog!(
                             crate::klog::Level::Info,
                             "[Compositor] Surface {} created ({}x{})",
@@ -927,18 +984,23 @@ pub fn compositor_main(_arg: *const ()) {
                         crate::klog!(
                             crate::klog::Level::Info,
                             "[Compositor] Resize surface={} -> {}x{}",
-                            payload.surface_id, payload.width, payload.height,
+                            payload.surface_id,
+                            payload.width,
+                            payload.height,
                         );
-                        comp.resize_surface(SurfaceId(payload.surface_id), payload.width, payload.height);
+                        comp.resize_surface(
+                            SurfaceId(payload.surface_id),
+                            payload.width,
+                            payload.height,
+                        );
                     }
                 }
                 9 => {
                     // DestroySurface
                     if msg.len >= 1 + core::mem::size_of::<crate::ipc::gui::DestroySurfaceMsg>() {
                         let payload = unsafe {
-                            core::ptr::read_unaligned(
-                                msg.data.as_ptr().add(1) as *const crate::ipc::gui::DestroySurfaceMsg
-                            )
+                            core::ptr::read_unaligned(msg.data.as_ptr().add(1)
+                                as *const crate::ipc::gui::DestroySurfaceMsg)
                         };
                         crate::klog!(
                             crate::klog::Level::Info,
@@ -968,9 +1030,8 @@ pub fn compositor_main(_arg: *const ()) {
                     // SetWindowKind
                     if msg.len >= 1 + core::mem::size_of::<crate::ipc::gui::SetWindowKindMsg>() {
                         let payload = unsafe {
-                            core::ptr::read_unaligned(
-                                msg.data.as_ptr().add(1) as *const crate::ipc::gui::SetWindowKindMsg
-                            )
+                            core::ptr::read_unaligned(msg.data.as_ptr().add(1)
+                                as *const crate::ipc::gui::SetWindowKindMsg)
                         };
                         let kind = match payload.kind {
                             0 => WindowKind::Floating,
@@ -979,7 +1040,11 @@ pub fn compositor_main(_arg: *const ()) {
                             3 => WindowKind::Popup,
                             _ => WindowKind::Floating,
                         };
-                        if let Some(s) = comp.surfaces.iter_mut().find(|s| s.id == SurfaceId(payload.surface_id)) {
+                        if let Some(s) = comp
+                            .surfaces
+                            .iter_mut()
+                            .find(|s| s.id == SurfaceId(payload.surface_id))
+                        {
                             s.kind = kind;
                         }
                     }
@@ -988,16 +1053,19 @@ pub fn compositor_main(_arg: *const ()) {
                     // SetCursorShape
                     if msg.len >= 1 + core::mem::size_of::<crate::ipc::gui::SetCursorShapeMsg>() {
                         let payload = unsafe {
-                            core::ptr::read_unaligned(
-                                msg.data.as_ptr().add(1) as *const crate::ipc::gui::SetCursorShapeMsg
-                            )
+                            core::ptr::read_unaligned(msg.data.as_ptr().add(1)
+                                as *const crate::ipc::gui::SetCursorShapeMsg)
                         };
                         let shape = match payload.shape {
                             1 => CursorShape::Text,
                             2 => CursorShape::Hidden,
                             _ => CursorShape::Default,
                         };
-                        if let Some(s) = comp.surfaces.iter_mut().find(|s| s.id == SurfaceId(payload.surface_id)) {
+                        if let Some(s) = comp
+                            .surfaces
+                            .iter_mut()
+                            .find(|s| s.id == SurfaceId(payload.surface_id))
+                        {
                             s.cursor_shape = shape;
                         }
                     }
@@ -1052,10 +1120,16 @@ pub fn compositor_main(_arg: *const ()) {
         let mb = crate::drivers::ps2_mouse::get_mouse_btn();
         let mouse_moved = mx != last_mouse_x || my != last_mouse_y || mb != last_mouse_btn;
         if mouse_moved {
+            comp.damage = comp.damage.union(cursor_damage_rect(
+                last_mouse_x,
+                last_mouse_y,
+                fb_w,
+                fb_h,
+                current_cursor_shape,
+            ));
             comp.damage =
                 comp.damage
-                    .union(cursor_damage_rect(last_mouse_x, last_mouse_y, fb_w, fb_h, current_cursor_shape));
-            comp.damage = comp.damage.union(cursor_damage_rect(mx, my, fb_w, fb_h, current_cursor_shape));
+                    .union(cursor_damage_rect(mx, my, fb_w, fb_h, current_cursor_shape));
             needs_redraw = true;
             let mut hit = if comp.surfaces.is_empty() {
                 (true, mx, my, SurfaceId(0))
@@ -1070,7 +1144,8 @@ pub fn compositor_main(_arg: *const ()) {
                 }
             }
             let new_shape = if hit.0 && hit.3 != SurfaceId(0) {
-                comp.surfaces.iter()
+                comp.surfaces
+                    .iter()
                     .find(|s| s.id == hit.3)
                     .map(|s| s.cursor_shape)
                     .unwrap_or(CursorShape::Default)
@@ -1078,8 +1153,12 @@ pub fn compositor_main(_arg: *const ()) {
                 CursorShape::Default
             };
             if new_shape != current_cursor_shape {
-                comp.damage = comp.damage.union(cursor_damage_rect(mx, my, fb_w, fb_h, current_cursor_shape));
-                comp.damage = comp.damage.union(cursor_damage_rect(mx, my, fb_w, fb_h, new_shape));
+                comp.damage =
+                    comp.damage
+                        .union(cursor_damage_rect(mx, my, fb_w, fb_h, current_cursor_shape));
+                comp.damage = comp
+                    .damage
+                    .union(cursor_damage_rect(mx, my, fb_w, fb_h, new_shape));
                 current_cursor_shape = new_shape;
             }
             if hit.0 && hit.3 != SurfaceId(0) && mb != 0 {
@@ -1088,7 +1167,9 @@ pub fn compositor_main(_arg: *const ()) {
                 comp.raise_surface(hit.3);
                 // Send focus notification if focus actually changed
                 if prev_focus != hit.3 {
-                    let notify = crate::ipc::gui::FocusNotifyMsg { focused_id: hit.3.0 };
+                    let notify = crate::ipc::gui::FocusNotifyMsg {
+                        focused_id: hit.3.0,
+                    };
                     let notify_bytes = unsafe {
                         core::slice::from_raw_parts(
                             &notify as *const crate::ipc::gui::FocusNotifyMsg as *const u8,
@@ -1117,7 +1198,11 @@ pub fn compositor_main(_arg: *const ()) {
                         let n2 = lost_bytes.len().min(255);
                         lost_buf[1..1 + n2].copy_from_slice(&lost_bytes[..n2]);
                         if let Some(chan) = surface_event_channel(&comp.surfaces, prev_focus) {
-                            let _ = crate::ipc::send(chan.0, crate::process::Pid(0), &lost_buf[..1 + n2]);
+                            let _ = crate::ipc::send(
+                                chan.0,
+                                crate::process::Pid(0),
+                                &lost_buf[..1 + n2],
+                            );
                         }
                     }
                 }
@@ -1180,7 +1265,9 @@ pub fn compositor_main(_arg: *const ()) {
             let mut frame_damage = comp.damage;
 
             if comp.surfaces.is_empty()
-                && crate::scheme::orbital_bridge::WINDOW_COUNT.load(core::sync::atomic::Ordering::Relaxed) == 0
+                && crate::scheme::orbital_bridge::WINDOW_COUNT
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    == 0
             {
                 let repaint = no_surface_repaint(wallpaper_drawn, comp.damage, fb_w, fb_h);
                 draw_wallpaper(swapchain.draw_mut(), fb_w, fb_h, &repaint);
@@ -1206,7 +1293,10 @@ pub fn compositor_main(_arg: *const ()) {
                 // clients render their own content. Just clear damage tracking.
                 if !wallpaper_drawn {
                     let full_screen = Rect {
-                        x: 0, y: 0, w: fb_w, h: fb_h,
+                        x: 0,
+                        y: 0,
+                        w: fb_w,
+                        h: fb_h,
                     };
                     draw_wallpaper(swapchain.draw_mut(), fb_w, fb_h, &full_screen);
                     wallpaper_drawn = true;
@@ -1215,18 +1305,40 @@ pub fn compositor_main(_arg: *const ()) {
                 comp.damage = Rect::default();
             }
 
-            draw_cursor(swapchain.draw_mut(), fb_w, fb_h, mx, my, current_cursor_shape);
+            draw_cursor(
+                swapchain.draw_mut(),
+                fb_w,
+                fb_h,
+                mx,
+                my,
+                current_cursor_shape,
+            );
             frame_damage = frame_damage
-                .union(cursor_damage_rect(last_mouse_x, last_mouse_y, fb_w, fb_h, current_cursor_shape))
+                .union(cursor_damage_rect(
+                    last_mouse_x,
+                    last_mouse_y,
+                    fb_w,
+                    fb_h,
+                    current_cursor_shape,
+                ))
                 .union(cursor_damage_rect(mx, my, fb_w, fb_h, current_cursor_shape));
             // ponytail: Bulk VRAM copy — full-width → single memcpy, else row-by-row.
-            let clip = frame_damage.intersect(Rect { x: 0, y: 0, w: fb_w, h: fb_h });
+            let clip = frame_damage.intersect(Rect {
+                x: 0,
+                y: 0,
+                w: fb_w,
+                h: fb_h,
+            });
             if !clip.is_empty() {
                 let stride = (fb_w * 4) as usize;
                 #[cfg(feature = "zig-hotpaths")]
                 {
                     let start = clip.y as usize * stride + (clip.x * 4) as usize;
-                    let sub_fb = unsafe { swapchain.buffers[swapchain.pending_idx].as_mut_ptr().add(start) };
+                    let sub_fb = unsafe {
+                        swapchain.buffers[swapchain.pending_idx]
+                            .as_mut_ptr()
+                            .add(start)
+                    };
 
                     if comp.crt_effect {
                         unsafe {
@@ -1498,13 +1610,15 @@ fn surface_event_channel(surfaces: &[Surface], id: SurfaceId) -> Option<EventCha
     None
 }
 
-const fn target_event_channel(surface: Option<EventChannelId>, fallback: Option<EventChannelId>) -> Option<EventChannelId> {
+const fn target_event_channel(
+    surface: Option<EventChannelId>,
+    fallback: Option<EventChannelId>,
+) -> Option<EventChannelId> {
     match surface {
         Some(chan) => Some(chan),
         None => fallback,
     }
 }
-
 
 const fn local_mouse_hit(mx: i32, my: i32, sx: i32, sy: i32, sw: u32, sh: u32) -> (bool, i32, i32) {
     if sw > i32::MAX as u32 || sh > i32::MAX as u32 {
@@ -1536,7 +1650,14 @@ const fn cursor_damage_rect(mx: i32, my: i32, fb_w: u32, fb_h: u32, shape: Curso
     let fb_w = sat_i32(fb_w);
     let fb_h = sat_i32(fb_h);
     let (cw, ch) = match shape {
-        CursorShape::Hidden => return Rect { x: 0, y: 0, w: 0, h: 0 },
+        CursorShape::Hidden => {
+            return Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            };
+        }
         CursorShape::Default => (CURSOR_W as i32, CURSOR_H as i32),
         CursorShape::Text => (IBEAM_W as i32, IBEAM_H as i32),
     };
@@ -1578,8 +1699,14 @@ const _: () = {
     assert!(!should_raise_surface(1, 2));
     assert!(!should_raise_surface(0, 1));
 
-    assert!(matches!(target_event_channel(Some(EventChannelId(7)), Some(EventChannelId(3))), Some(EventChannelId(7))));
-    assert!(matches!(target_event_channel(None, Some(EventChannelId(3))), Some(EventChannelId(3))));
+    assert!(matches!(
+        target_event_channel(Some(EventChannelId(7)), Some(EventChannelId(3))),
+        Some(EventChannelId(7))
+    ));
+    assert!(matches!(
+        target_event_channel(None, Some(EventChannelId(3))),
+        Some(EventChannelId(3))
+    ));
     assert!(matches!(target_event_channel(None, None), None));
 
     let initial = no_surface_repaint(
@@ -1608,18 +1735,33 @@ const _: () = {
     );
     assert!(damaged.x == 8 && damaged.y == 9 && damaged.w == 10 && damaged.h == 11);
     // Keybinding resolver self-checks
-    assert!(matches!(resolve_keybinding(MOD_SUPER, KeyCode::Q as u8), Some(Action::CloseFocused)));
-    assert!(matches!(resolve_keybinding(MOD_SUPER | MOD_SHIFT, KeyCode::Tab as u8), Some(Action::FocusPrev)));
-    assert!(matches!(resolve_keybinding(MOD_SUPER, KeyCode::Tab as u8), Some(Action::FocusNext)));
-    assert!(matches!(resolve_keybinding(MOD_SHIFT, KeyCode::Q as u8), None)); // Shift alone doesn't match Super+Q
-    assert!(matches!(resolve_keybinding(MOD_SUPER | MOD_CTRL, KeyCode::Q as u8), None)); // Extra mod doesn't match
+    assert!(matches!(
+        resolve_keybinding(MOD_SUPER, KeyCode::Q as u8),
+        Some(Action::CloseFocused)
+    ));
+    assert!(matches!(
+        resolve_keybinding(MOD_SUPER | MOD_SHIFT, KeyCode::Tab as u8),
+        Some(Action::FocusPrev)
+    ));
+    assert!(matches!(
+        resolve_keybinding(MOD_SUPER, KeyCode::Tab as u8),
+        Some(Action::FocusNext)
+    ));
+    assert!(matches!(
+        resolve_keybinding(MOD_SHIFT, KeyCode::Q as u8),
+        None
+    )); // Shift alone doesn't match Super+Q
+    assert!(matches!(
+        resolve_keybinding(MOD_SUPER | MOD_CTRL, KeyCode::Q as u8),
+        None
+    )); // Extra mod doesn't match
 };
 
 /// Draw a proper arrow cursor at the mouse position.
 /// Black outline + white fill, fully clipped to framebuffer bounds.
 fn draw_cursor(fb: &mut [u8], fb_w: u32, fb_h: u32, mx: i32, my: i32, shape: CursorShape) {
     match shape {
-        CursorShape::Hidden => {},
+        CursorShape::Hidden => {}
         CursorShape::Default => {
             let stride = (fb_w as usize) * 4;
             for row in 0..CURSOR_H {
