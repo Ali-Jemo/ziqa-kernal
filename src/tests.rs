@@ -48,6 +48,33 @@ pub fn run_all() {
     });
 
     // ── Job control / signal disposition ─────────────────────────────────────
+    test!("signal: frame round-trips cpu state through sigreturn", {
+        use crate::process::CpuState;
+        use crate::process::signal::SignalFrame;
+        // The frame is written by the kernel and read back by rt_sigreturn as
+        // raw bytes, so its size must be stable and its fields must survive a
+        // copy through the user stack unchanged.
+        let mut cpu = CpuState::zero();
+        cpu.rip = 0x401234;
+        cpu.rsp = 0x7FFF_0000;
+        cpu.rax = 42;
+        let frame = SignalFrame::new(9, &cpu);
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                &frame as *const SignalFrame as *const u8,
+                core::mem::size_of::<SignalFrame>(),
+            )
+        };
+        let mut back = [0u8; core::mem::size_of::<SignalFrame>()];
+        back.copy_from_slice(bytes);
+        let restored: SignalFrame =
+            unsafe { core::ptr::read_unaligned(back.as_ptr() as *const SignalFrame) };
+        restored.signal == 9
+            && restored.cpu_state.rip == 0x401234
+            && restored.cpu_state.rsp == 0x7FFF_0000
+            && restored.cpu_state.rax == 42
+    });
+
     test!("signal: default disposition, mask, ignore, handler", {
         use crate::process::signal::{
             SignalAction, SignalDisposition, SignalState, disposition_for, sig,

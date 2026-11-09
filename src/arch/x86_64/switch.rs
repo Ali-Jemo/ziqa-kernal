@@ -490,6 +490,10 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
             proc.cpu_state.rflags &= 0xFFF88AFF;
             proc.cpu_state.rflags |= 0x200;
 
+            // Deliver a pending catchable signal before resuming Ring 3, so
+            // the handler starts from the exact interrupted context.
+            crate::process::signal::deliver_pending(proc);
+
             (
                 proc.cpu_state,
                 matches!(proc.state, crate::process::ProcessState::Exited(_)),

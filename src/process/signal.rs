@@ -215,43 +215,70 @@ impl SignalFrame {
     }
 }
 
-/// Deliver a signal to a process by setting up the signal frame
+/// Push a `SignalFrame` below the current user RSP and redirect the process
+/// into `handler` (a userspace trampoline that ends in `rt_sigreturn`).
+///
+/// The interrupted state is preserved inside the frame, so `sigreturn`
+/// restores registers *and* RSP exactly. Returns false if the frame cannot be
+/// written (bad stack VMA); the caller then drops the signal rather than
+/// redirecting into a corridor with no valid frame.
+fn install_signal_frame(p: &mut super::Process, sig: u8, handler: u64) -> bool {
+    let size = core::mem::size_of::<SignalFrame>() as u64;
+    let rsp = p.cpu_state.rsp;
+    // Only require the frame itself to fit above the mapped stack base; RSP
+    // normally starts exactly at the top of the stack, so a fixed page of
+    // headroom would reject the very first delivery.
+    let stack_base = p
+        .vmas
+        .iter()
+        .filter(|v| v.flags.writable && rsp >= v.start.as_u64() && rsp <= v.end.as_u64())
+        .map(|v| v.start.as_u64())
+        .max();
+    let floor = match stack_base {
+        Some(base) => base.max(4096),
+        None => 4096,
+    };
+    if rsp < floor + size {
+        return false;
+    }
+
+    let frame = SignalFrame::new(sig, &p.cpu_state);
+    let bytes = unsafe {
+        core::slice::from_raw_parts(&frame as *const SignalFrame as *const u8, size as usize)
+    };
+    let new_rsp = (rsp - size) & !0xF;
+    if crate::memory::copy_to_user(new_rsp, bytes).is_err() {
+        return false;
+    }
+
+    // RSP→frame for sigreturn, RDI=signum for the trampoline/dispatch.
+    p.cpu_state.rsp = new_rsp;
+    p.cpu_state.rdi = sig as u64;
+    p.cpu_state.rip = handler;
+    p.signals.pending_signal = sig;
+    p.signals.handler_addr = handler;
+    true
+}
+
+/// Deliver at most one pending catchable signal to `p`.
+///
+/// Must be called with the process lock held (it rewrites `cpu_state`), on the
+/// path back to Ring 3. Default/ignore dispositions are left to
+/// [`crate::process::scheduler::GlobalProcessTable::send_signal`], which applies
+/// them at send time.
+pub fn deliver_pending(p: &mut super::Process) -> bool {
+    let sig = p.signals.dequeue();
+    if sig == 0 {
+        return false;
+    }
+    match p.signals.get_action(sig) {
+        SignalAction::Handler(handler) => install_signal_frame(p, sig, handler),
+        SignalAction::Default | SignalAction::Ignore => false,
+    }
+}
+
 /// Returns true if the signal was delivered (context modified)
 pub fn deliver_signal_to_user(pid: super::Pid) -> bool {
-    // Find the process
-    let result = crate::process::scheduler::with_process_mut(pid, |p| {
-        // Get pending signal info
-        let sig = p.signals.dequeue();
-        if sig == 0 {
-            return None;
-        }
-
-        let action = p.signals.get_action(sig);
-
-        match action {
-            SignalAction::Ignore => None,
-            SignalAction::Handler(handler_addr) => {
-                // Store signal info for the handler
-                crate::println!(
-                    "[SIGNAL] Delivering signal {} to PID {}, handler at 0x{:x}",
-                    sig,
-                    pid.0,
-                    handler_addr
-                );
-
-                // Store in process state for scheduler to pick up
-                p.signals.pending_signal = sig;
-                p.signals.handler_addr = handler_addr;
-
-                Some(())
-            }
-
-            SignalAction::Default => {
-                // Default action is handled by deliver_signals()
-                None
-            }
-        }
-    });
-
-    result.is_some()
+    let result = crate::process::scheduler::with_process_mut(pid, |p| deliver_pending(p));
+    result.unwrap_or(false)
 }
