@@ -629,6 +629,74 @@ impl Scheduler {
         crate::println!("[NE-DBG] done");
     }
 
+    /// Reap zombie processes whose parent is dead (or is `exiting_pid`,
+    /// which is mid-exit). Frees their page-table frames and kernel stacks —
+    /// otherwise unreaped children accumulate forever. Only touches Exited
+    /// processes; running/blocked children are reparented implicitly by the
+    /// parent check and left alone.
+    fn reap_dead_children(&self, exiting_pid: Pid) {
+        use crate::memory::paging::release_user_address_space;
+        use core::sync::atomic::Ordering;
+        use x86_64::structures::paging::PhysFrame;
+
+        let zombies: alloc::vec::Vec<(Pid, Option<PhysFrame>)> = {
+            let table = self.process_table.read();
+            let mut out = alloc::vec::Vec::new();
+            for (&cpid, proc_arc) in table.tasks.iter() {
+                if cpid == exiting_pid {
+                    continue;
+                }
+                let mut g = proc_arc.try_lock();
+                let proc: &mut Process = match g.as_mut() {
+                    Some(p) => &mut **p,
+                    None => unsafe { get_process_lockless(&proc_arc) },
+                };
+                if !matches!(proc.state, ProcessState::Exited(_)) {
+                    continue;
+                }
+                // Only true orphans: the parent must ALREADY be dead before
+                // this exit. Children of `exiting_pid` are left for waitpid()
+                // to reap so the parent still receives their exit status —
+                // reaping them here would make wait4 return a bogus success
+                // and break fork/wait4 accounting.
+                if proc.parent == exiting_pid.0 || proc.parent == 0 {
+                    continue;
+                }
+                let parent_dead = match self.get_process(Pid(proc.parent)) {
+                    None => true,
+                    Some(parc) => {
+                        let mut pg = parc.try_lock();
+                        let pproc: &mut Process = match pg.as_mut() {
+                            Some(p) => &mut **p,
+                            None => unsafe { get_process_lockless(&parc) },
+                        };
+                        matches!(pproc.state, ProcessState::Exited(_))
+                    }
+                };
+                if parent_dead {
+                    out.push((cpid, proc.page_table_frame));
+                }
+            }
+            out
+        };
+
+        let kernel_cr3 = KERNEL_CR3.load(Ordering::SeqCst);
+        for (zpid, frame) in zombies {
+            // Remove from table + ready queue, then free the address space.
+            // The Process (and its kernel_stack Vec) drops with the Arc.
+            {
+                let mut table = self.process_table.write();
+                table.tasks.remove(&zpid);
+            }
+            self.ready_queues.lock().remove(zpid);
+            if let Some(f) = frame {
+                if kernel_cr3 == 0 || f.start_address().as_u64() != kernel_cr3 {
+                    release_user_address_space(f);
+                }
+            }
+        }
+    }
+
     pub fn exit_process(&self, pid: Pid, code: i64) {
         // Mark exited and capture notification data under process lock.
         {
@@ -647,6 +715,10 @@ impl Scheduler {
             proc.state = ProcessState::Exited(code);
         }
         self.notify_exit(pid);
+        // Reap zombies orphaned by this exit (children whose parent just died,
+        // plus any older orphans whose parent is already gone). Frees their
+        // page tables and kernel stacks instead of leaking them forever.
+        self.reap_dead_children(pid);
 
         if with_current_task(|p| p.pid) == Some(pid) {
             self.schedule();
@@ -859,6 +931,10 @@ impl Scheduler {
                         crate::println!("[Scheduler] REAPING process PID {}!", pid.0);
                         write_table.tasks.remove(&pid);
                         drop(write_table);
+                        // Also drop any stale ready-queue entry: a reaped
+                        // zombie left in the queue makes schedule() pop it,
+                        // see Exited, and churn forever.
+                        self.ready_queues.lock().remove(pid);
                         if let Some(frame) = page_table_frame {
                             let (kernel_cr3, _) = x86_64::registers::control::Cr3::read();
                             if frame != kernel_cr3 {

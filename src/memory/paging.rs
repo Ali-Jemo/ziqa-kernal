@@ -954,6 +954,11 @@ fn release_user_page_table(frame: PhysFrame, level: u8, is_root: bool) {
 /// Release a process-owned address space created by `create_process_page_table`.
 /// Must NOT be called for `KERNEL_CR3`/shared kernel page tables.
 pub fn release_user_address_space(root_frame: PhysFrame) {
+    // Free any compressed pages belonging to this address space first —
+    // the store is keyed by the CR3 frame's physical address, which is about
+    // to be deallocated. Without this, compressed slots for a dead process
+    // leak their physical frames and page_map entries forever.
+    crate::memory::compression::PAGE_STORE.release_space(root_frame.start_address().as_u64());
     release_user_page_table(root_frame, 4, true);
     unsafe { crate::memory::frame_allocator::deallocate_frame(root_frame) };
 }
