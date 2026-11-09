@@ -1284,16 +1284,25 @@ pub fn handle_brk(
 /// CR3, since sharing it collides with kernel low-memory mappings (e.g. a
 /// userspace ELF loaded at 0xfff000 would overlay kernel frames → #UD).
 pub fn create_process_page_table() -> Option<PhysFrame> {
-    let mut fa_guard = FRAME_ALLOCATOR.lock();
-    let fa = fa_guard.as_mut()?;
-    // Clone the *boot kernel* table, never the caller's CR3: execve/spawn from
-    // a running process would otherwise inherit that process's user mappings.
-    let kernel_cr3 =
-        crate::process::scheduler::KERNEL_CR3.load(core::sync::atomic::Ordering::SeqCst);
-    let kernel_l4 = if kernel_cr3 != 0 {
-        PhysFrame::containing_address(x86_64::PhysAddr::new(kernel_cr3))
-    } else {
-        Cr3::read().0
-    };
-    clone_user_table_tree(kernel_l4, 4, fa)
+    // IRQs off for the whole clone: FRAME_ALLOCATOR stays locked across the
+    // entire tree walk, and a timer preemption mid-clone lets another context
+    // spin on FRAME_ALLOCATOR with IRQs off (page-fault/demand-page path) —
+    // permanent deadlock, timer frozen. fork() already guards cow_fork_parent
+    // the same way; do it here so direct callers (snapshot restore, tests)
+    // are protected too.
+    crate::arch::without_interrupts(|| {
+        let mut fa_guard = FRAME_ALLOCATOR.lock();
+        let fa = fa_guard.as_mut()?;
+        // Clone the *boot kernel* table, never the caller's CR3: execve/spawn
+        // from a running process would otherwise inherit that process's user
+        // mappings.
+        let kernel_cr3 =
+            crate::process::scheduler::KERNEL_CR3.load(core::sync::atomic::Ordering::SeqCst);
+        let kernel_l4 = if kernel_cr3 != 0 {
+            PhysFrame::containing_address(x86_64::PhysAddr::new(kernel_cr3))
+        } else {
+            Cr3::read().0
+        };
+        clone_user_table_tree(kernel_l4, 4, fa)
+    })
 }

@@ -639,7 +639,12 @@ impl Scheduler {
         use core::sync::atomic::Ordering;
         use x86_64::structures::paging::PhysFrame;
 
-        let zombies: alloc::vec::Vec<(Pid, Option<PhysFrame>)> = {
+        // Phase 1: collect zombie candidates under ONE read guard. Do NOT call
+        // get_process() here — it re-acquires process_table.read(), and a
+        // recursive read on spin::RwLock deadlocks once a writer (fork/spawn)
+        // queues between the two reads. Parent liveness is checked in phase 2
+        // with fresh, non-nested locks.
+        let candidates: alloc::vec::Vec<(Pid, u64, Option<PhysFrame>)> = {
             let table = self.process_table.read();
             let mut out = alloc::vec::Vec::new();
             for (&cpid, proc_arc) in table.tasks.iter() {
@@ -651,50 +656,59 @@ impl Scheduler {
                     Some(p) => &mut **p,
                     None => unsafe { get_process_lockless(&proc_arc) },
                 };
-                if !matches!(proc.state, ProcessState::Exited(_)) {
-                    continue;
-                }
-                // Only true orphans: the parent must ALREADY be dead before
-                // this exit. Children of `exiting_pid` are left for waitpid()
-                // to reap so the parent still receives their exit status —
-                // reaping them here would make wait4 return a bogus success
-                // and break fork/wait4 accounting.
-                if proc.parent == exiting_pid.0 || proc.parent == 0 {
-                    continue;
-                }
-                let parent_dead = match self.get_process(Pid(proc.parent)) {
-                    None => true,
-                    Some(parc) => {
-                        let mut pg = parc.try_lock();
-                        let pproc: &mut Process = match pg.as_mut() {
-                            Some(p) => &mut **p,
-                            None => unsafe { get_process_lockless(&parc) },
-                        };
-                        matches!(pproc.state, ProcessState::Exited(_))
-                    }
-                };
-                if parent_dead {
-                    out.push((cpid, proc.page_table_frame));
+                if matches!(proc.state, ProcessState::Exited(_)) {
+                    out.push((cpid, proc.parent, proc.page_table_frame));
                 }
             }
             out
         };
 
-        let kernel_cr3 = KERNEL_CR3.load(Ordering::SeqCst);
-        for (zpid, frame) in zombies {
-            // Remove from table + ready queue, then free the address space.
-            // The Process (and its kernel_stack Vec) drops with the Arc.
-            {
-                let mut table = self.process_table.write();
-                table.tasks.remove(&zpid);
+        // Phase 2: keep only true orphans — parent already dead before this
+        // exit. Children of `exiting_pid` are left for waitpid() to reap so
+        // the parent still receives their exit status (wait4 must not see a
+        // bogus success). parent == 0 means init/kernel-owned: never orphaned.
+        let mut zombies: alloc::vec::Vec<(Pid, Option<PhysFrame>)> = alloc::vec::Vec::new();
+        for (cpid, parent, frame) in candidates {
+            if parent == exiting_pid.0 || parent == 0 {
+                continue;
             }
-            self.ready_queues.lock().remove(zpid);
-            if let Some(f) = frame {
-                if kernel_cr3 == 0 || f.start_address().as_u64() != kernel_cr3 {
-                    release_user_address_space(f);
+            let parent_dead = match self.get_process(Pid(parent)) {
+                None => true,
+                Some(parc) => {
+                    let mut pg = parc.try_lock();
+                    let pproc: &mut Process = match pg.as_mut() {
+                        Some(p) => &mut **p,
+                        None => unsafe { get_process_lockless(&parc) },
+                    };
+                    matches!(pproc.state, ProcessState::Exited(_))
                 }
+            };
+            if parent_dead {
+                zombies.push((cpid, frame));
             }
         }
+
+        let kernel_cr3 = KERNEL_CR3.load(Ordering::SeqCst);
+        // IRQs off for the reap: release_user_address_space walks the whole
+        // address space (PAGE_STORE + per-frame dealloc) — a timer preemption
+        // mid-release lets an IRQ-off fault/compression path spin on those
+        // locks forever. Same guard fork() uses around cow_fork_parent.
+        crate::arch::without_interrupts(|| {
+            for (zpid, frame) in zombies {
+                // Remove from table + ready queue, then free the address space.
+                // The Process (and its kernel_stack Vec) drops with the Arc.
+                {
+                    let mut table = self.process_table.write();
+                    table.tasks.remove(&zpid);
+                }
+                self.ready_queues.lock().remove(zpid);
+                if let Some(f) = frame {
+                    if kernel_cr3 == 0 || f.start_address().as_u64() != kernel_cr3 {
+                        release_user_address_space(f);
+                    }
+                }
+            }
+        });
     }
 
     pub fn exit_process(&self, pid: Pid, code: i64) {
