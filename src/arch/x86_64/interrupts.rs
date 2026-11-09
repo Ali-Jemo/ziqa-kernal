@@ -257,6 +257,12 @@ extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, error_code: u6
         "EXCEPTION: GENERAL PROTECTION FAULT (code={:#x})\n{:#?}",
         error_code, frame
     );
+    // A user-mode GP fault (bad jump, privilege violation) must kill only the
+    // offending process — never halt the kernel. Kernel-mode GP faults are
+    // fatal.
+    if is_user_frame(&frame) {
+        terminate_current_user_process(-13); // SIGKILL-ish exit code
+    }
     // In a real kernel we'd kill the offending process; for now halt.
     loop {
         x86_64::instructions::hlt();

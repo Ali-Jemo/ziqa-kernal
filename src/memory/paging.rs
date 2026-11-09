@@ -999,6 +999,30 @@ fn map_allocated_frame(
     }
 }
 
+/// Returns true if any 4 KiB page in `[start, start + size)` is already present
+/// in the page table rooted at `root_frame`. The ELF loader uses this to detect
+/// user segments that would land on the kernel's cloned low-half mappings and
+/// decide whether relocation is required.
+pub fn range_overlaps_mapped(root_frame: Option<PhysFrame>, start: u64, size: u64) -> bool {
+    let Some(root_frame) = root_frame else {
+        return false;
+    };
+    let po = phys_offset();
+    unsafe {
+        let l4 = frame_as_page_table_mut(root_frame);
+        let mut mapper = OffsetPageTable::new(l4, po);
+        let end = start.saturating_add(size);
+        let mut addr = start & !0xFFF;
+        while addr < end {
+            if mapper.translate_addr(VirtAddr::new(addr)).is_some() {
+                return true;
+            }
+            addr += 0x1000;
+        }
+    }
+    false
+}
+
 unsafe fn map_or_replace(
     mapper: &mut OffsetPageTable<'static>,
     page: Page<x86_64::structures::paging::Size4KiB>,
