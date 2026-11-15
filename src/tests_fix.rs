@@ -890,6 +890,135 @@ pub fn run_all() {
         }
     );
 
+    test!(
+        "memory: compressed-fault restore keeps the page's own frame",
+        {
+            use crate::memory::compression::fault::COMPRESSED_BIT;
+            use crate::memory::compression::{COMPRESSION_ENGINE, PAGE_STORE};
+            use crate::memory::paging::{get_leaf_entry_mut_any, phys_offset};
+            use x86_64::instructions::interrupts::without_interrupts;
+            use x86_64::structures::idt::PageFaultErrorCode;
+            use x86_64::structures::paging::PageTableFlags;
+
+            without_interrupts(|| {
+                // Scratch VA: candidates genuinely unmapped in the active
+                // (kernel) page table, all below USER_ADDR_MAX which
+                // handle_compressed_fault requires. The x86_64 mapper walk
+                // resolves huge-page regions (the direct physical map), so a
+                // candidate inside it is rejected instead of overwritten; the
+                // "any" walker then confirms no leaf entry survives from an
+                // earlier test.
+                let va = {
+                    use x86_64::structures::paging::Translate;
+                    let mapper = unsafe { crate::memory::paging::current_mapper() };
+                    [
+                        0x7000_0000_0000u64,
+                        0x6800_0000_0000u64,
+                        0x5800_0000_0000u64,
+                    ]
+                    .iter()
+                    .map(|a| VirtAddr::new(*a))
+                    .find(|a| {
+                        mapper.translate_addr(*a).is_none() && get_leaf_entry_mut_any(*a).is_none()
+                    })
+                };
+                let va = match va {
+                    Some(a) => a,
+                    None => return false,
+                };
+
+                // Compressible content, whole-page checked: 4096 bytes of
+                // repeating "ABC" (a kernel-stack array of that size would
+                // overflow the test thread's stack).
+                let mut init = alloc::vec![0u8; crate::memory::PAGE_SIZE];
+                for (i, b) in init.iter_mut().enumerate() {
+                    *b = b"ABC"[i % 3];
+                }
+                let flags = PageTableFlags::PRESENT
+                    | PageTableFlags::WRITABLE
+                    | PageTableFlags::USER_ACCESSIBLE;
+                if !crate::memory::paging::demand_page_for_root(None, va, flags, Some(&init)) {
+                    return false;
+                }
+
+                let entry = match get_leaf_entry_mut_any(va) {
+                    Some(e) => e,
+                    None => return false,
+                };
+                let own_frame = entry.addr();
+                if own_frame.as_u64() == 0 {
+                    return false;
+                }
+
+                // Mirror the production compress path: store the compressed
+                // bytes, then tombstone the PTE (PRESENT cleared, frame address
+                // kept, COMPRESSED_BIT set).
+                let page = unsafe {
+                    core::slice::from_raw_parts(
+                        (phys_offset() + own_frame.as_u64()).as_ptr::<u8>(),
+                        crate::memory::PAGE_SIZE,
+                    )
+                };
+                let compressed = match COMPRESSION_ENGINE.compress(page) {
+                    Some(c) => c,
+                    None => return false,
+                };
+                let tier = crate::memory::compression::classifier::classify(page).recommended_tier;
+                let space = crate::memory::compression::store::current_space();
+                if !PAGE_STORE.store_in(space, va, &compressed, tier) {
+                    return false;
+                }
+                let mut tomb = flags;
+                tomb.remove(PageTableFlags::PRESENT);
+                tomb.insert(COMPRESSED_BIT);
+                entry.set_addr(own_frame, tomb);
+                crate::memory::paging::smp_tlb_flush(va);
+
+                // Drive the real handler (it ignores the error code).
+                let handled = crate::memory::compression::fault::handle_compressed_fault(
+                    va,
+                    PageFaultErrorCode::empty(),
+                );
+
+                let restored = match get_leaf_entry_mut_any(va) {
+                    Some(e) => e,
+                    None => return false,
+                };
+                let pte_ok = handled
+                    && restored.flags().contains(PageTableFlags::PRESENT)
+                    && !restored.flags().contains(COMPRESSED_BIT)
+                    && restored.addr() == own_frame; // the invariant this pins
+                let content_ok = unsafe {
+                    core::slice::from_raw_parts(
+                        (phys_offset() + own_frame.as_u64()).as_ptr::<u8>(),
+                        crate::memory::PAGE_SIZE,
+                    ) == &init[..]
+                };
+                let slot_ok = !PAGE_STORE.is_compressed(va);
+
+                // Teardown (pass or fail): drop any store slot the handler did
+                // not release, unmap, and free the frame.
+                PAGE_STORE.release_in(space, va);
+                let unmap_ok = unsafe {
+                    use x86_64::structures::paging::{Mapper, Page};
+                    let mut mapper = crate::memory::paging::current_mapper();
+                    match mapper.unmap(Page::containing_address(va)) {
+                        Ok((unmapped, flush)) => {
+                            flush.flush();
+                            // SAFETY: the test mapping was removed and is the
+                            // frame's only non-physical-map reference.
+                            unsafe { crate::memory::frame_allocator::deallocate_frame(unmapped) };
+                            unmapped.start_address() == own_frame
+                        }
+                        Err(_) => false,
+                    }
+                };
+
+                pte_ok && content_ok && slot_ok && unmap_ok
+            })
+        }
+    );
+
     println!(
         "[TEST] Fixed results: {}/{} passed",
         passed,
