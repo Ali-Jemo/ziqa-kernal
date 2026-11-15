@@ -1,10 +1,10 @@
-use crate::scheme::{Scheme, SchemeResult};
 use crate::abi::AbiError;
-use crate::process::scheduler::with_current_task;
 use crate::capability::ResourceKind;
+use crate::process::scheduler::with_current_task;
+use crate::scheme::{Scheme, SchemeResult};
+use alloc::collections::BTreeMap;
 use core::cmp::min;
 use spin::Mutex;
-use alloc::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryType {
@@ -16,6 +16,9 @@ pub struct HandleState {
     pub owner: crate::process::Pid,
     pub mem_type: MemoryType,
     pub offset: u64,
+    /// Whether the opening process held a *write*-capable Memory capability.
+    /// Captured at open; `write()` refuses without it.
+    pub can_write: bool,
 }
 
 pub struct MemoryScheme {
@@ -25,7 +28,9 @@ pub struct MemoryScheme {
 
 impl MemoryScheme {
     fn owner_ok(&self, id: usize) -> SchemeResult<MemoryType> {
-        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let cur = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
         let h = self.handles.lock();
         let st = h.get(&id).ok_or(AbiError::Other("Invalid descriptor"))?;
         if st.owner != cur && cur.0 != 0 {
@@ -46,9 +51,17 @@ impl MemoryScheme {
 
 impl Scheme for MemoryScheme {
     fn open(&self, path: &str, _flags: usize) -> SchemeResult<usize> {
-        let has_cap = with_current_task(|proc| {
-            proc.capabilities.has_permission(ResourceKind::Memory, false, false)
-        }).unwrap_or(false);
+        // Read requires any Memory capability; write additionally requires the
+        // capability to carry write permission (captured on the handle below).
+        let (has_cap, can_write) = with_current_task(|proc| {
+            (
+                proc.capabilities
+                    .has_permission(ResourceKind::Memory, false, false),
+                proc.capabilities
+                    .has_permission(ResourceKind::Memory, true, false),
+            )
+        })
+        .unwrap_or((false, false));
 
         if !has_cap {
             return Err(AbiError::PermissionDenied);
@@ -59,26 +72,44 @@ impl Scheme for MemoryScheme {
             _ => return Err(AbiError::Other("Invalid memory type")),
         };
 
-        let owner = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
-        let id = self.next_id.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.handles.lock().insert(id, HandleState { owner, mem_type, offset: 0 });
+        let owner = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
+        let id = self
+            .next_id
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.handles.lock().insert(
+            id,
+            HandleState {
+                owner,
+                mem_type,
+                offset: 0,
+                can_write,
+            },
+        );
         Ok(id)
     }
 
     fn read(&self, id: usize, buf: &mut [u8]) -> SchemeResult<usize> {
         self.owner_ok(id)?;
         let mut handles = self.handles.lock();
-        let state = handles.get_mut(&id).ok_or(AbiError::Other("Invalid descriptor"))?;
+        let state = handles
+            .get_mut(&id)
+            .ok_or(AbiError::Other("Invalid descriptor"))?;
         let offset_u64 = state.offset;
         let phys_addr = match state.mem_type {
             MemoryType::Allocated(_) => return Err(AbiError::Other("Not supported")),
             MemoryType::Physical => offset_u64,
         };
         let to_read = min(buf.len(), buf.len());
-        if to_read == 0 { return Ok(0); }
+        if to_read == 0 {
+            return Ok(0);
+        }
         // SAFETY: gated by Memory capability on open + owner check; physical mapping.
         unsafe {
-            let virt_addr = crate::memory::VirtAddr::new(crate::memory::paging::phys_offset().as_u64() + phys_addr);
+            let virt_addr = crate::memory::VirtAddr::new(
+                crate::memory::paging::phys_offset().as_u64() + phys_addr,
+            );
             let src = core::slice::from_raw_parts(virt_addr.as_ptr::<u8>(), to_read);
             buf[..to_read].copy_from_slice(src);
         }
@@ -89,16 +120,27 @@ impl Scheme for MemoryScheme {
     fn write(&self, id: usize, buf: &[u8]) -> SchemeResult<usize> {
         self.owner_ok(id)?;
         let mut handles = self.handles.lock();
-        let state = handles.get_mut(&id).ok_or(AbiError::Other("Invalid descriptor"))?;
+        let state = handles
+            .get_mut(&id)
+            .ok_or(AbiError::Other("Invalid descriptor"))?;
+        // Arbitrary physical writes require a write-capable Memory capability,
+        // checked at open and recorded here. A read-only cap cannot write.
+        if !state.can_write {
+            return Err(AbiError::PermissionDenied);
+        }
         let offset_u64 = state.offset;
         let phys_addr = match state.mem_type {
             MemoryType::Allocated(_) => return Err(AbiError::Other("Not supported")),
             MemoryType::Physical => offset_u64,
         };
         let to_write = min(buf.len(), buf.len());
-        if to_write == 0 { return Ok(0); }
+        if to_write == 0 {
+            return Ok(0);
+        }
         unsafe {
-            let virt_addr = crate::memory::VirtAddr::new(crate::memory::paging::phys_offset().as_u64() + phys_addr);
+            let virt_addr = crate::memory::VirtAddr::new(
+                crate::memory::paging::phys_offset().as_u64() + phys_addr,
+            );
             let dst = core::slice::from_raw_parts_mut(virt_addr.as_mut_ptr::<u8>(), to_write);
             dst.copy_from_slice(&buf[..to_write]);
         }
@@ -107,10 +149,14 @@ impl Scheme for MemoryScheme {
     }
 
     fn close(&self, id: usize) -> SchemeResult<()> {
-        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let cur = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
         let mut h = self.handles.lock();
         if let Some(st) = h.get(&id) {
-            if st.owner != cur && cur.0 != 0 { return Err(AbiError::PermissionDenied); }
+            if st.owner != cur && cur.0 != 0 {
+                return Err(AbiError::PermissionDenied);
+            }
         }
         h.remove(&id);
         Ok(())
