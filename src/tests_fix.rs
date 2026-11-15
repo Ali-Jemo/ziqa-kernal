@@ -44,6 +44,312 @@ pub fn run_all() {
         space.lookup(id).is_none()
     });
 
+    test!("memory scheme: write needs a write-capable Memory cap", {
+        // Regression: `memory:` used to gate write() on the same read-only
+        // capability check as open(), so any process holding a read Memory cap
+        // could write arbitrary physical memory. The gate must reject a
+        // read-only capability before touching the physical mapping.
+        use crate::capability::{Permissions, ResourceKind};
+        use crate::process::scheduler::{SCHEDULER, with_process_mut};
+        use crate::process::{AbiKind, Pid};
+        use crate::scheme::{Scheme, memory::MemoryScheme};
+        let mut ok = true;
+
+        for (label, perms, expect_write) in [
+            ("read-only", Permissions::read_only(), false),
+            ("read-write", Permissions::read_write(), true),
+        ] {
+            let pid = match SCHEDULER.spawn(
+                AbiKind::ZiqaNative,
+                VirtAddr::new(0x1000),
+                VirtAddr::new(0x7FFF_FFFF_000),
+            ) {
+                Some(p) => p,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            with_process_mut(pid, |proc| {
+                proc.capabilities
+                    .grant(ResourceKind::Memory, perms, 0, None);
+            });
+
+            let prev = SCHEDULER.current_pid();
+            SCHEDULER.set_current_pid(Some(pid));
+
+            let scheme = MemoryScheme::new();
+            let opened = scheme.open("physical", 0);
+            let write_result = match &opened {
+                Ok(id) => scheme.write(*id, &[]),
+                Err(_) => Err(crate::abi::AbiError::Other("open failed")),
+            };
+            let wrote = write_result.is_ok();
+
+            SCHEDULER.set_current_pid(prev);
+            SCHEDULER.exit_process(pid, 0);
+            SCHEDULER.waitpid(Pid(0), pid.0 as i64, 0);
+
+            if opened.is_err() || wrote != expect_write {
+                crate::println!(
+                    "[TEST]   memory scheme write gate: '{}' expected write={} got open_err={} write={}",
+                    label,
+                    expect_write,
+                    opened.is_err(),
+                    wrote
+                );
+                ok = false;
+            }
+        }
+        ok
+    });
+
+    test!("keyboard scheme: write needs a DeviceIo cap", {
+        // Regression: `keyboard:` accepted any process's open()/write() and
+        // pushed the bytes straight into the shared input stream, so an
+        // unprivileged process could forge keystrokes for every reader.
+        use crate::capability::{Permissions, ResourceKind};
+        use crate::process::scheduler::{SCHEDULER, with_process_mut};
+        use crate::process::{AbiKind, Pid};
+        use crate::scheme::{Scheme, keyboard::KeyboardScheme};
+        let mut ok = true;
+
+        for (label, perms, expect_write) in [
+            ("no DeviceIo", None, false),
+            ("DeviceIo", Some(Permissions::read_only()), true),
+        ] {
+            let pid = match SCHEDULER.spawn(
+                AbiKind::ZiqaNative,
+                VirtAddr::new(0x1000),
+                VirtAddr::new(0x7FFF_FFFF_000),
+            ) {
+                Some(p) => p,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            if let Some(perms) = perms {
+                with_process_mut(pid, |proc| {
+                    proc.capabilities
+                        .grant(ResourceKind::DeviceIo, perms, 0, None);
+                });
+            }
+
+            let prev = SCHEDULER.current_pid();
+            SCHEDULER.set_current_pid(Some(pid));
+
+            let scheme = KeyboardScheme::new();
+            let opened = scheme.open("kbd", 0);
+            // Empty buffer: proves the gate is reached without injecting bytes.
+            let write_result = match opened {
+                Ok(id) => scheme.write(id, &[]),
+                Err(_) => Err(crate::abi::AbiError::Other("open failed")),
+            };
+            let wrote = write_result.is_ok();
+
+            SCHEDULER.set_current_pid(prev);
+            SCHEDULER.exit_process(pid, 0);
+            SCHEDULER.waitpid(Pid(0), pid.0 as i64, 0);
+
+            if opened.is_ok() != expect_write || wrote != expect_write {
+                crate::println!(
+                    "[TEST]   keyboard scheme gate: '{}' expected={} open_ok={} write_ok={}",
+                    label,
+                    expect_write,
+                    opened.is_ok(),
+                    wrote
+                );
+                ok = false;
+            }
+        }
+        ok
+    });
+
+    test!("serio scheme: write needs a DeviceIo cap", {
+        // Regression: `serio:1` write() reached raw PS/2 command ports
+        // (mouse_write → 0x60/0x64) behind only an owner check.
+        use crate::capability::{Permissions, ResourceKind};
+        use crate::process::scheduler::{SCHEDULER, with_process_mut};
+        use crate::process::{AbiKind, Pid};
+        use crate::scheme::{Scheme, serio::SerioScheme};
+        let mut ok = true;
+
+        for (label, perms, expect_write) in [
+            ("no DeviceIo", None, false),
+            ("DeviceIo", Some(Permissions::read_only()), true),
+        ] {
+            let pid = match SCHEDULER.spawn(
+                AbiKind::ZiqaNative,
+                VirtAddr::new(0x1000),
+                VirtAddr::new(0x7FFF_FFFF_000),
+            ) {
+                Some(p) => p,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            if let Some(perms) = perms {
+                with_process_mut(pid, |proc| {
+                    proc.capabilities
+                        .grant(ResourceKind::DeviceIo, perms, 0, None);
+                });
+            }
+
+            let prev = SCHEDULER.current_pid();
+            SCHEDULER.set_current_pid(Some(pid));
+
+            let scheme = SerioScheme::new();
+            let opened = scheme.open("1", 0);
+            // Empty buffer: exercises the gate without emitting device bytes.
+            let wrote = match opened {
+                Ok(id) => scheme.write(id, &[]).is_ok(),
+                Err(_) => false,
+            };
+
+            SCHEDULER.set_current_pid(prev);
+            SCHEDULER.exit_process(pid, 0);
+            SCHEDULER.waitpid(Pid(0), pid.0 as i64, 0);
+
+            if opened.is_err() || wrote != expect_write {
+                crate::println!(
+                    "[TEST]   serio scheme gate: '{}' expected={} open_ok={} write_ok={}",
+                    label,
+                    expect_write,
+                    opened.is_ok(),
+                    wrote
+                );
+                ok = false;
+            }
+        }
+        ok
+    });
+
+    test!("event scheme: write needs the queue owner", {
+        // Regression: `event:` write() only checked that the queue existed, so
+        // any process that guessed an id could register watchers on another
+        // process's queue. close() already checked the owner; write() must too.
+        use crate::process::scheduler::SCHEDULER;
+        use crate::process::{AbiKind, Pid};
+        use crate::scheme::{Scheme, event::EventScheme};
+
+        // Closure so early-out cannot escape the macro body.
+        let mut run = || -> Option<()> {
+            let owner = SCHEDULER.spawn(
+                AbiKind::ZiqaNative,
+                VirtAddr::new(0x1000),
+                VirtAddr::new(0x7FFF_FFFF_000),
+            )?;
+            let other = SCHEDULER.spawn(
+                AbiKind::ZiqaNative,
+                VirtAddr::new(0x1000),
+                VirtAddr::new(0x7FFF_FFFF_000),
+            )?;
+
+            let prev = SCHEDULER.current_pid();
+            let scheme = EventScheme::new();
+
+            SCHEDULER.set_current_pid(Some(owner));
+            let queue_id = scheme.open("", 0).ok();
+            // Empty buffer: an ungated write returns Ok(0), so this isolates
+            // the ownership gate from the payload parser.
+            let owner_write = match queue_id {
+                Some(id) => scheme.write(id, &[]).is_ok(),
+                None => false,
+            };
+
+            let other_write = match queue_id {
+                Some(id) => {
+                    SCHEDULER.set_current_pid(Some(other));
+                    scheme.write(id, &[]).is_ok()
+                }
+                None => false,
+            };
+
+            SCHEDULER.set_current_pid(prev);
+            for pid in [other, owner] {
+                SCHEDULER.exit_process(pid, 0);
+                SCHEDULER.waitpid(Pid(0), pid.0 as i64, 0);
+            }
+
+            if !owner_write || other_write {
+                crate::println!(
+                    "[TEST]   event scheme owner gate: owner_write_ok={} other_write_ok={}",
+                    owner_write,
+                    other_write
+                );
+                return None;
+            }
+            Some(())
+        };
+        run().is_some()
+    });
+
+    test!(
+        "namespace scheme: registry write needs a ZiqaFsMount cap",
+        {
+            // Regression: `namespace:` write() registered a service into the GLOBAL
+            // registry with no capability check, so any process could advertise an
+            // arbitrary scheme name to every other process.
+            use crate::capability::{Permissions, ResourceKind};
+            use crate::process::scheduler::{SCHEDULER, with_process_mut};
+            use crate::process::{AbiKind, Pid};
+            use crate::scheme::{Scheme, namespace::NamespaceScheme};
+
+            // Closure so early-out cannot escape the macro body.
+            let mut run = || -> Option<()> {
+                let mut results = [false; 2];
+                for (i, grant) in [false, true].into_iter().enumerate() {
+                    let pid = SCHEDULER.spawn(
+                        AbiKind::ZiqaNative,
+                        VirtAddr::new(0x1000),
+                        VirtAddr::new(0x7FFF_FFFF_000),
+                    )?;
+                    if grant {
+                        with_process_mut(pid, |proc| {
+                            proc.capabilities.grant(
+                                ResourceKind::ZiqaFsMount,
+                                Permissions::full(),
+                                0,
+                                None,
+                            );
+                        });
+                    }
+
+                    let prev = SCHEDULER.current_pid();
+                    SCHEDULER.set_current_pid(Some(pid));
+
+                    let scheme = NamespaceScheme::new();
+                    // "orbital" is a default entry, so the creation handle opens
+                    // for either process; only the gate distinguishes them.
+                    let opened = scheme.open("/orbital/scheme-creation-cap", 0);
+                    let wrote = match opened {
+                        Ok(id) => scheme.write(id, b"probe-scheme\0/probe/path").is_ok(),
+                        Err(_) => false,
+                    };
+
+                    SCHEDULER.set_current_pid(prev);
+                    SCHEDULER.exit_process(pid, 0);
+                    SCHEDULER.waitpid(Pid(0), pid.0 as i64, 0);
+
+                    results[i] = wrote;
+                }
+
+                if results[1] != results[0] && results[0] == false && results[1] == true {
+                    return Some(());
+                }
+                crate::println!(
+                    "[TEST]   namespace gate: ungranted_write_ok={} granted_write_ok={}",
+                    results[0],
+                    results[1]
+                );
+                None
+            };
+            run().is_some()
+        }
+    );
+
     // ── eBPF Refinement tests ────────────────────────────────────────────────
     #[cfg(feature = "ebpf")]
     {

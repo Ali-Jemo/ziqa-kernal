@@ -37,15 +37,16 @@ impl EventScheme {
 impl Scheme for EventScheme {
     fn open(&self, _path: &str, _flags: usize) -> SchemeResult<usize> {
         let id = event::next_queue_id();
-        let owner = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let owner = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
         let queue = Arc::new(EventQueue::new(id, owner));
         event::insert_queue(id, queue);
         Ok(id as usize)
     }
 
     fn read(&self, id: usize, buf: &mut [u8]) -> SchemeResult<usize> {
-        let queue = event::get_queue(id as u64)
-            .ok_or(AbiError::Other("EBADF"))?;
+        let queue = event::get_queue(id as u64).ok_or(AbiError::Other("EBADF"))?;
 
         let event = queue.receive();
         // Safety: IoEvent is packed POD; transmuting to &[u8] is safe.
@@ -63,8 +64,16 @@ impl Scheme for EventScheme {
 
     fn write(&self, id: usize, buf: &[u8]) -> SchemeResult<usize> {
         // Verify the queue exists (prevents orphan registries).
-        let _queue = event::get_queue(id as u64)
-            .ok_or(AbiError::Other("EBADF"))?;
+        let queue = event::get_queue(id as u64).ok_or(AbiError::Other("EBADF"))?;
+        // Only the queue's owner may register watchers on it, matching the
+        // owner check close() already enforces; otherwise any process that
+        // guessed the id could hijack another process's event routing.
+        let cur = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
+        if queue.owner() != cur && cur.0 != 0 {
+            return Err(AbiError::PermissionDenied);
+        }
 
         let mut off = 0;
         while off < buf.len() {
@@ -106,9 +115,13 @@ impl Scheme for EventScheme {
     }
 
     fn close(&self, id: usize) -> SchemeResult<()> {
-        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let cur = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
         if let Some(q) = event::get_queue(id as u64) {
-            if q.owner() != cur && cur.0 != 0 { return Err(AbiError::PermissionDenied); }
+            if q.owner() != cur && cur.0 != 0 {
+                return Err(AbiError::PermissionDenied);
+            }
         }
         event::remove_queue(id as u64);
         Ok(())

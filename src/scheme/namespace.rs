@@ -31,26 +31,41 @@ static REGISTERED_APPS: Mutex<BTreeMap<String, AppEntry>> = Mutex::new(BTreeMap:
 /// Initialize the namespace with default entries.
 pub fn init() {
     let mut apps = REGISTERED_APPS.lock();
-    apps.insert("orbital".into(), AppEntry {
-        path: "/bin/orbital".into(),
-        scheme: Some("orbital".into()),
-    });
-    apps.insert("input".into(), AppEntry {
-        path: "".into(),
-        scheme: Some("input".into()),
-    });
-    apps.insert("terminal".into(), AppEntry {
-        path: "/bin/terminal".into(),
-        scheme: None,
-    });
-    apps.insert("orblauncher".into(), AppEntry {
-        path: "/bin/orblauncher".into(),
-        scheme: None,
-    });
-    apps.insert("file-manager".into(), AppEntry {
-        path: "/bin/file-manager".into(),
-        scheme: None,
-    });
+    apps.insert(
+        "orbital".into(),
+        AppEntry {
+            path: "/bin/orbital".into(),
+            scheme: Some("orbital".into()),
+        },
+    );
+    apps.insert(
+        "input".into(),
+        AppEntry {
+            path: "".into(),
+            scheme: Some("input".into()),
+        },
+    );
+    apps.insert(
+        "terminal".into(),
+        AppEntry {
+            path: "/bin/terminal".into(),
+            scheme: None,
+        },
+    );
+    apps.insert(
+        "orblauncher".into(),
+        AppEntry {
+            path: "/bin/orblauncher".into(),
+            scheme: None,
+        },
+    );
+    apps.insert(
+        "file-manager".into(),
+        AppEntry {
+            path: "/bin/file-manager".into(),
+            scheme: None,
+        },
+    );
 }
 
 pub struct NamespaceScheme {
@@ -61,25 +76,13 @@ pub struct NamespaceScheme {
 
 enum NamespaceHandle {
     /// Listing of all services (for bare "/" open)
-    List {
-        data: Vec<u8>,
-        offset: usize,
-    },
+    List { data: Vec<u8>, offset: usize },
     /// Single service info (for "/<name>" open)
-    ServiceInfo {
-        data: Vec<u8>,
-        offset: usize,
-    },
+    ServiceInfo { data: Vec<u8>, offset: usize },
     /// Service path file (for "/<name>/path" open) — pre-computed text output
-    ServicePath {
-        data: Vec<u8>,
-        offset: usize,
-    },
+    ServicePath { data: Vec<u8>, offset: usize },
     /// Scheme-creation capability handle — writes register new schemes
-    SchemeCreation {
-        name: String,
-        buf: Vec<u8>,
-    },
+    SchemeCreation { name: String, buf: Vec<u8> },
 }
 
 impl NamespaceScheme {
@@ -123,9 +126,7 @@ impl NamespaceScheme {
         let entry = apps.get(name)?;
         let mut s = String::new();
         s.push_str(&alloc::format!("path: {}\n", entry.path));
-        s.push_str(&alloc::format!(
-            "scheme-creation-cap: /scheme/{}\n", name
-        ));
+        s.push_str(&alloc::format!("scheme-creation-cap: /scheme/{}\n", name));
         Some(s.into_bytes())
     }
 }
@@ -161,12 +162,10 @@ impl Scheme for NamespaceScheme {
                         let data = alloc::format!("{}\n[not mounted]\n", entry.path).into_bytes();
                         NamespaceHandle::ServicePath { data, offset: 0 }
                     }
-                    "scheme-creation-cap" => {
-                        NamespaceHandle::SchemeCreation {
-                            name: name.to_string(),
-                            buf: Vec::new(),
-                        }
-                    }
+                    "scheme-creation-cap" => NamespaceHandle::SchemeCreation {
+                        name: name.to_string(),
+                        buf: Vec::new(),
+                    },
                     _ => return Err(AbiError::Other("No such file or directory")),
                 }
             }
@@ -180,7 +179,9 @@ impl Scheme for NamespaceScheme {
     fn read(&self, id: usize, buf: &mut [u8]) -> SchemeResult<usize> {
         let mut handles = self.handles.lock();
         // Borrow with &mut to use match ergonomics
-        let handle = handles.get_mut(&id).ok_or(AbiError::Other("Bad file descriptor"))?;
+        let handle = handles
+            .get_mut(&id)
+            .ok_or(AbiError::Other("Bad file descriptor"))?;
 
         match handle {
             NamespaceHandle::List { data, offset }
@@ -208,8 +209,23 @@ impl Scheme for NamespaceScheme {
     }
 
     fn write(&self, id: usize, buf: &[u8]) -> SchemeResult<usize> {
+        // Registering a service mutates the GLOBAL registry every process
+        // discovers services through, so it needs namespace-shaping authority
+        // (ZiqaFsMount), not merely a writable fd. Checked before the handle
+        // lookup so a denied caller never touches shared state.
+        let permitted = crate::process::scheduler::with_current_task(|p| {
+            p.capabilities
+                .has_permission(crate::capability::ResourceKind::ZiqaFsMount, true, false)
+        })
+        .unwrap_or(false);
+        if !permitted {
+            return Err(AbiError::PermissionDenied);
+        }
+
         let mut handles = self.handles.lock();
-        let handle = handles.get_mut(&id).ok_or(AbiError::Other("Bad file descriptor"))?;
+        let handle = handles
+            .get_mut(&id)
+            .ok_or(AbiError::Other("Bad file descriptor"))?;
 
         match handle {
             NamespaceHandle::SchemeCreation { name, buf: storage } => {
@@ -221,13 +237,17 @@ impl Scheme for NamespaceScheme {
                         .map_err(|_| AbiError::Other("Invalid UTF-8"))?;
 
                     let mut apps = REGISTERED_APPS.lock();
-                    apps.insert(cap_name.to_string(), AppEntry {
-                        path: cap_path.to_string(),
-                        scheme: None,
-                    });
+                    apps.insert(
+                        cap_name.to_string(),
+                        AppEntry {
+                            path: cap_path.to_string(),
+                            scheme: None,
+                        },
+                    );
                     crate::println!(
                         "[namespace] registered scheme '{}' for service '{}'",
-                        cap_name, name
+                        cap_name,
+                        name
                     );
                     storage.extend_from_slice(buf);
                 } else {

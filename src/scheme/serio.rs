@@ -1,15 +1,12 @@
-use spin::Mutex;
-use crate::scheme::{Scheme, SchemeResult};
 use crate::abi::AbiError;
+use crate::scheme::{Scheme, SchemeResult};
 use crate::sync::wait_queue::WaitQueue;
+use spin::Mutex;
 /// Maximum number of PS/2 devices (keyboard + mouse)
 const SERIO_DEVICES: usize = 2;
 
 /// Input queue for each device (keyboard=0, mouse=1)
-static INPUT_QUEUES: [WaitQueue<u8>; SERIO_DEVICES] = [
-    WaitQueue::new(),
-    WaitQueue::new(),
-];
+static INPUT_QUEUES: [WaitQueue<u8>; SERIO_DEVICES] = [WaitQueue::new(), WaitQueue::new()];
 
 /// Maximum queue size per device
 const MAX_QUEUE_SIZE: usize = 256;
@@ -67,7 +64,9 @@ impl Scheme for SerioScheme {
             return Err(AbiError::Other("InvalidPath"));
         };
 
-        let owner = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let owner = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
         let mut handles = HANDLES.lock();
         let mut next_handle = NEXT_HANDLE.lock();
         let handle = *next_handle;
@@ -77,10 +76,14 @@ impl Scheme for SerioScheme {
     }
 
     fn read(&self, id: usize, buf: &mut [u8]) -> SchemeResult<usize> {
-        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let cur = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
         let handle = {
             let handles = HANDLES.lock();
-            *handles.get(&id).ok_or(AbiError::Other("BadFileDescriptor"))?
+            *handles
+                .get(&id)
+                .ok_or(AbiError::Other("BadFileDescriptor"))?
         };
         if handle.owner != cur && cur.0 != 0 {
             return Err(AbiError::PermissionDenied);
@@ -116,10 +119,29 @@ impl Scheme for SerioScheme {
     }
 
     fn write(&self, id: usize, buf: &[u8]) -> SchemeResult<usize> {
-        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        // Device-level operation: bytes here reach raw PS/2 command ports
+        // (mouse_write writes 0x60/0x64) or the shared input stream. Gate on
+        // DeviceIo, matching `irq:`; an owner check alone is not authority.
+        let has_cap = crate::process::scheduler::with_current_task(|proc| {
+            proc.capabilities.has_permission(
+                crate::capability::ResourceKind::DeviceIo,
+                false,
+                false,
+            )
+        })
+        .unwrap_or(false);
+        if !has_cap {
+            return Err(AbiError::PermissionDenied);
+        }
+
+        let cur = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
         let handle = {
             let handles = HANDLES.lock();
-            *handles.get(&id).ok_or(AbiError::Other("BadFileDescriptor"))?
+            *handles
+                .get(&id)
+                .ok_or(AbiError::Other("BadFileDescriptor"))?
         };
         if handle.owner != cur && cur.0 != 0 {
             return Err(AbiError::PermissionDenied);
@@ -145,10 +167,14 @@ impl Scheme for SerioScheme {
     }
 
     fn close(&self, id: usize) -> SchemeResult<()> {
-        let cur = crate::process::scheduler::SCHEDULER.current_pid().unwrap_or(crate::process::Pid(0));
+        let cur = crate::process::scheduler::SCHEDULER
+            .current_pid()
+            .unwrap_or(crate::process::Pid(0));
         let mut handles = HANDLES.lock();
         if let Some(h) = handles.get(&id) {
-            if h.owner != cur && cur.0 != 0 { return Err(AbiError::PermissionDenied); }
+            if h.owner != cur && cur.0 != 0 {
+                return Err(AbiError::PermissionDenied);
+            }
         }
         handles.remove(&id);
         Ok(())
