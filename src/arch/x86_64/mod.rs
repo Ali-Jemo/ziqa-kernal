@@ -171,6 +171,17 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
                 0u64
             };
 
+            // AT_PLATFORM string ("x86_64\0") pushed to the user stack.
+            let platform_bytes: &[u8] = b"x86_64\0";
+            sp = sp.saturating_sub(platform_bytes.len() as u64);
+            let platform_dst = (po + stack_frame_phys + (sp - page_addr)).as_mut_ptr::<u8>();
+            core::ptr::copy_nonoverlapping(
+                platform_bytes.as_ptr(),
+                platform_dst,
+                platform_bytes.len(),
+            );
+            let platform_ptr = sp;
+
             // Align stack pointer to 16 bytes
             sp &= !0xFu64;
 
@@ -184,9 +195,9 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             //   - AT_BASE, AT_ENTRY (dynamic loader)
             //   - AT_UID/EUID/GID/EGID, AT_SECURE, AT_HWCAP, AT_CLKTCK
             //   - AT_RANDOM, AT_EXECFN, AT_MINSIGSTKSZ
-            //   - Redox proc/thread/namespace FDs
+            //   - Redox proc/thread/namespace/filetable FDs
             //   - AT_NULL
-            let ptrs_count = 1 + argv_ptrs.len() + 1 + envp_ptrs.len() + 1 + (20 * 2);
+            let ptrs_count = 1 + argv_ptrs.len() + 1 + envp_ptrs.len() + 1 + (23 * 2);
             user_rsp = sp.saturating_sub((ptrs_count * 8) as u64) & !0xFu64;
 
             // Only the top 4KB stack page is mapped here; guard against underflow/corruption.
@@ -270,9 +281,28 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
                     ptr = ptr.add(2);
                 }
 
-                // AT_HWCAP (16)
+                // AT_HWCAP (16): CPUID leaf 1 EDX feature bits.
+                let hwcap = unsafe { core::arch::x86_64::__cpuid_count(1, 0).edx as u64 };
                 ptr.write(16);
-                ptr.add(1).write(0);
+                ptr.add(1).write(hwcap);
+                ptr = ptr.add(2);
+
+                // AT_HWCAP2 (26): CPUID leaf 7 sub-leaf 0 EBX/ECX capability bits.
+                // Linux HWCAP2 uses EBX and ECX; EDX is reserved for future use.
+                let max_basic = unsafe { core::arch::x86_64::__cpuid(0).eax };
+                let hwcap2 = if max_basic >= 7 {
+                    let r = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+                    ((r.ebx as u64) << 32) | ((r.ecx as u64) << 0)
+                } else {
+                    0
+                };
+                ptr.write(26);
+                ptr.add(1).write(hwcap2);
+                ptr = ptr.add(2);
+
+                // AT_PLATFORM (15): pointer to "x86_64" string on user stack.
+                ptr.write(15);
+                ptr.add(1).write(platform_ptr);
                 ptr = ptr.add(2);
 
                 // AT_CLKTCK (17)
@@ -295,16 +325,24 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
                 ptr.add(1).write(2048);
                 ptr = ptr.add(2);
 
-                // Redox runtime FDs: AT_REDOX_PROC_FD=41, THR_FD=42, NS_FD=43.
-                // ponytail: one pseudo FD is enough for early Orbital runtime calls.
+                // Redox runtime FDs: AT_REDOX_PROC_FD=41, THR_FD=42, NS_FD=43,
+                // FILETABLE_FD=45. Tag them as upper fds so relibc's
+                // FdGuard::to_upper() does not issue a filetable Move call.
+                let upper = crate::abi::redox::REDOX_UPPER_FDTBL_TAG as u64;
                 ptr.write(41);
-                ptr.add(1).write(0x7a69);
+                ptr.add(1)
+                    .write(upper | crate::abi::redox::ZIQA_PROC_FD as u64);
                 ptr = ptr.add(2);
                 ptr.write(42);
-                ptr.add(1).write(0x7a69);
+                ptr.add(1)
+                    .write(upper | crate::abi::redox::ZIQA_THR_FD as u64);
                 ptr = ptr.add(2);
                 ptr.write(43);
                 ptr.add(1).write(usize::MAX as u64);
+                ptr = ptr.add(2);
+                ptr.write(45);
+                ptr.add(1)
+                    .write(upper | crate::abi::redox::ZIQA_FILETABLE_FD as u64);
                 ptr = ptr.add(2);
 
                 // AT_NULL (0)

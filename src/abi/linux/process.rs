@@ -1,6 +1,6 @@
 //! Linux process, identity, signal, and scheduler syscall dispatch family.
 
-use super::{nr, SyscallContext, AbiError};
+use super::{AbiError, SyscallContext, nr};
 
 pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> {
     Some(match ctx.number {
@@ -35,6 +35,18 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_SCHED_RR_GET_INTERVAL => Ok(0),
         nr::SYS_PRCTL => super::sys_prctl(ctx),
         nr::SYS_PIDFD_OPEN => super::sys_pidfd_open(ctx),
+        nr::SYS_WAITID => super::sys_waitid(ctx),
+        nr::SYS_TKILL => super::sys_tkill(ctx),
+        nr::SYS_SIGQUEUEINFO => super::sys_sigqueueinfo(ctx),
+        nr::SYS_RT_SIGSUSPEND => super::sys_rt_sigsuspend(ctx),
+        nr::SYS_RT_SIGTIMEDWAIT => super::sys_rt_sigtimedwait(ctx),
+        nr::SYS_SCHED_YIELD => super::sys_sched_yield(ctx),
+        nr::SYS_SCHED_GETAFFINITY => super::sys_sched_getaffinity(ctx),
+        nr::SYS_SETAFFINITY => super::sys_sched_setaffinity(ctx),
+        nr::SYS_CLONE3 => super::sys_clone3(ctx),
+        nr::SYS_GETRESUID => super::sys_getresuid(ctx),
+        nr::SYS_GETRESGID => super::sys_getresgid(ctx),
+        nr::SYS_SETRESUID | nr::SYS_SETRESGID => Ok(0),
         _ => return None,
     })
 }

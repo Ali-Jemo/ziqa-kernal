@@ -3,8 +3,112 @@ use crate::println;
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
 use spin::Mutex;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::VirtAddr;
+use x86_64::structures::idt::{
+    InterruptDescriptorTable, InterruptStackFrame, InterruptStackFrameValue, PageFaultErrorCode,
+};
 use x86_64::structures::paging::PageTableFlags;
+
+// ── Register-dumping page-fault entry ──
+// Saves all GP regs to the kernel stack, calls pf_shim (which prints them and
+// delegates to page_fault_handler), restores regs, irets. #PF stack at entry:
+// [errcode][rip][cs][rflags][rsp][ss]  (errcode lowest).
+core::arch::global_asm!(
+    r#"
+    .global pf_dump_entry
+    pf_dump_entry:
+        push rax
+        push rcx
+        push rdx
+        push rbx
+        push rbp
+        push rsi
+        push rdi
+        push r8
+        push r9
+        push r10
+        push r11
+        push r12
+        push r13
+        push r14
+        push r15
+        # 15 pushes=0x78 ; saved regs at rsp+0x00..0x70 (r15 lowest, rax highest)
+        # errcode at rsp+0x78 ; frame(rip..) at rsp+0x80
+        mov rdi, rsp
+        lea rsi, [rsp+0x78]
+        call pf_shim
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop r11
+        pop r10
+        pop r9
+        pop r8
+        pop rdi
+        pop rsi
+        pop rbp
+        pop rbx
+        pop rdx
+        pop rcx
+        pop rax
+        add rsp, 8
+        iretq
+    "#
+);
+
+unsafe extern "C" {
+    fn pf_dump_entry();
+}
+
+/// Runs on every #PF (wired via `pf_dump_entry`). Dumps the user GP registers,
+/// rebuilds the InterruptStackFrame from the stack, then delegates to `pf_body`
+/// so normal demand-paging / fatal handling still occurs.
+#[unsafe(no_mangle)]
+pub extern "C" fn pf_shim(regs: *const u64, errcode_ptr: *const u64) {
+    unsafe {
+        // regs[] push order: r15,r14,r13,r12,r11,r10,r9,r8,rdi,rsi,rbp,rbx,rdx,rcx,rax
+        let r = core::slice::from_raw_parts(regs, 15);
+        let err = *errcode_ptr;
+        // interrupt frame above errcode: rip,cs,rflags,rsp,ss
+        let rip = *errcode_ptr.add(1);
+        let cs = *errcode_ptr.add(2);
+        let rflags = *errcode_ptr.add(3);
+        let ursp = *errcode_ptr.add(4);
+        let ss = *errcode_ptr.add(5);
+        crate::println!(
+            "[PFREGS] rip={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} err={:#x}",
+            rip,
+            r[14],
+            r[11],
+            r[13],
+            r[12],
+            r[9],
+            r[8],
+            r[10],
+            ursp,
+            r[7],
+            r[6],
+            r[5],
+            r[4],
+            r[3],
+            r[2],
+            r[1],
+            r[0],
+            err
+        );
+        let fval = InterruptStackFrameValue {
+            instruction_pointer: VirtAddr::new(rip),
+            code_segment: cs,
+            cpu_flags: rflags,
+            stack_pointer: VirtAddr::new(ursp),
+            stack_segment: ss,
+        };
+        let frame: InterruptStackFrame = core::mem::transmute(fval);
+        let errc = PageFaultErrorCode::from_bits_truncate(err);
+        pf_body(&frame, errc);
+    }
+}
 
 pub const PIC_1_OFFSET: u8 = 32;
 pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
@@ -57,7 +161,12 @@ lazy_static! {
         idt.segment_not_present.set_handler_fn(segment_not_present_handler);
         idt.breakpoint.set_handler_fn(breakpoint_handler);
         idt.general_protection_fault.set_handler_fn(gpf_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
+        // Route #PF through the register-dumping entry (saves GP regs, calls
+        // pf_shim -> pf_body). TEMP DEBUG for userspace fault triage.
+        unsafe {
+            idt.page_fault
+                .set_handler_addr(x86_64::VirtAddr::new(pf_dump_entry as usize as u64));
+        }
         unsafe {
             idt.double_fault
                 .set_handler_fn(double_fault_handler)
@@ -144,7 +253,20 @@ fn terminate_current_user_process(code: i64) -> ! {
 }
 
 extern "x86-interrupt" fn divide_by_zero_handler(frame: InterruptStackFrame) {
-    println!("EXCEPTION: DIVIDE BY ZERO\n{:#?}", frame);
+    // A user-mode #DE must kill only the offending process (SIGFPE, signal 8),
+    // exactly as gpf/invalid-opcode do. Halting here stops the whole machine on
+    // one bad user instruction — with IRQs off and no timer, every other task
+    // and the timer tick freeze with it. Kernel-mode #DE is a real bug: report
+    // and halt.
+    if is_user_frame(&frame) {
+        println!(
+            "USER FAULT pid={:?} SIGFPE at rip={:?}",
+            crate::process::scheduler::SCHEDULER.current_pid(),
+            frame.instruction_pointer
+        );
+        terminate_current_user_process(-8);
+    }
+    println!("EXCEPTION: DIVIDE BY ZERO (kernel mode)\n{:#?}", frame);
     loop {
         x86_64::instructions::hlt();
     }
@@ -261,6 +383,50 @@ extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, error_code: u6
     // offending process — never halt the kernel. Kernel-mode GP faults are
     // fatal.
     if is_user_frame(&frame) {
+        // Same diagnostic as the page-fault path: which VMA holds RIP, and
+        // the top user-stack qwords resolved to VMAs — identifies the
+        // caller chain without user-space symbols.
+        let raw = crate::arch::x86_64::per_cpu::current_cpu()
+            .current_process_raw
+            .load(core::sync::atomic::Ordering::Acquire);
+        let rip = frame.instruction_pointer.as_u64();
+        if raw != 0 {
+            let proc = unsafe { &*(raw as *const crate::process::Process) };
+            if let Some(v) = proc
+                .vmas
+                .iter()
+                .find(|v| rip >= v.start.as_u64() && rip < v.end.as_u64())
+            {
+                let off = rip - v.start.as_u64();
+                match &v.file_path {
+                    Some(p) => println!("  [gpf] rip in {}+{:#x}", p, off),
+                    None => println!("  [gpf] rip in [anon]+{:#x}", off),
+                }
+            } else {
+                println!("  [gpf] rip {:#x} in NO vma", rip);
+            }
+            let rsp = frame.stack_pointer.as_u64();
+            for off in (0u64..0x40).step_by(8) {
+                let val = unsafe { core::ptr::read_volatile((rsp + off) as *const u64) };
+                let desc = proc
+                    .vmas
+                    .iter()
+                    .find(|v| val >= v.start.as_u64() && val < v.end.as_u64())
+                    .map(|v| {
+                        let o = val - v.start.as_u64();
+                        match &v.file_path {
+                            Some(p) => alloc::format!("{}+0x{:x}", p, o),
+                            None => alloc::format!("[anon]+0x{:x}", o),
+                        }
+                    })
+                    .unwrap_or_else(|| alloc::format!("{:#x}", val));
+                println!("  [gusp+{:#x}] = {}", off, desc);
+            }
+            // Dump the faulting instruction bytes — JIT/anon code has no
+            // file to compare against, so the bytes are the only oracle.
+            let bytes = unsafe { core::ptr::read_volatile(rip as *const [u8; 16]) };
+            println!("  [gpf] bytes@rip = {:02x?}", bytes);
+        }
         terminate_current_user_process(-13); // SIGKILL-ish exit code
     }
     // In a real kernel we'd kill the offending process; for now halt.
@@ -273,6 +439,12 @@ extern "x86-interrupt" fn page_fault_handler(
     frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
+    pf_body(&frame, error_code);
+}
+
+/// Shared page-fault body. Called by the IDT `extern "x86-interrupt"` wrapper
+/// above AND by `pf_shim` (the register-dumping entry that runs first on #PF).
+fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
     use x86_64::registers::control::Cr2;
     let fault_addr = Cr2::read();
 
@@ -321,16 +493,45 @@ extern "x86-interrupt" fn page_fault_handler(
         let mut temp_buf = [0u8; 4096];
         let mut init_data = None;
 
+        if let Some(memfd_id) = vma.memfd {
+            // MAP_SHARED memfd: map the object's own page, writable if the
+            // mapping requested it. No copy is made; all mappers see writes.
+            let file_offset = vma.file_offset.saturating_add(page_offset_in_vma) as usize;
+            return match crate::ipc::memfd::frame_at(memfd_id, file_offset) {
+                Some(frame) => crate::memory::paging::map_frame_at(
+                    proc.page_table_frame,
+                    page_addr,
+                    frame,
+                    page_flags,
+                ),
+                None => false, // beyond EOF: SIGBUS-like failure
+            };
+        }
+
         if let Some(path) = &vma.file_path {
             // mmap(file): fault the page in from the VFS at the VMA's offset.
             let file_offset = vma.file_offset.saturating_add(page_offset_in_vma);
             if file_offset < vma.file_size {
                 let want = ((vma.file_size - file_offset).min(4096)) as usize;
                 let vfs = crate::fs::vfs::VFS.read();
-                if let Ok(n) = vfs.read_raw(path, &mut temp_buf[..want], file_offset as usize) {
-                    // temp_buf is zero-initialised: short reads leave zeros.
-                    let filled = n.min(want);
-                    init_data = Some(&temp_buf[..filled.max(1)]);
+                match vfs.read_raw(path, &mut temp_buf[..want], file_offset as usize) {
+                    Ok(n) => {
+                        // temp_buf is zero-initialised: short reads leave zeros.
+                        let filled = n.min(want);
+                        init_data = Some(&temp_buf[..filled.max(1)]);
+                        if n < want {
+                            println!(
+                                "[PF] short read {} off={} want={} got={}",
+                                path, file_offset, want, n
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        println!(
+                            "[PF] read FAIL {} off={} want={} err={:?}",
+                            path, file_offset, want, e
+                        );
+                    }
                 }
             }
         } else if !proc.binary_data.is_empty() && page_offset_in_vma < vma.file_size {
@@ -367,14 +568,118 @@ extern "x86-interrupt" fn page_fault_handler(
         return;
     }
 
-    if is_user_frame(&frame) {
+    if is_user_frame(frame) {
+        // Diagnostic: which VMA contains the faulting RIP? Identifies the
+        // library/executable without needing user-space symbols.
+        let rip = frame.instruction_pointer.as_u64();
+        let vma_path = if raw != 0 {
+            let proc = unsafe { &*(raw as *const crate::process::Process) };
+            proc.vmas
+                .iter()
+                .find(|v| rip >= v.start.as_u64() && rip < v.end.as_u64())
+                .map(|v| {
+                    let off = rip - v.start.as_u64();
+                    match &v.file_path {
+                        Some(p) => alloc::format!("{}+0x{:x}", p, off),
+                        None => alloc::format!("[anon/main]+0x{:x}", off),
+                    }
+                })
+        } else {
+            None
+        };
         println!(
-            "USER FAULT pid={:?} addr={:?} code={:?} rip={:?}",
+            "USER FAULT pid={:?} addr={:?} code={:?} rip={:?} vma={:?}",
             crate::process::scheduler::SCHEDULER.current_pid(),
             fault_addr,
             error_code,
-            frame.instruction_pointer
+            frame.instruction_pointer,
+            vma_path
         );
+        // Diagnostic: dump the top user stack qwords with their VMA so the
+        // caller chain can be symbolized offline.
+        if raw != 0 {
+            let proc = unsafe { &*(raw as *const crate::process::Process) };
+            let rsp = frame.stack_pointer.as_u64();
+            // Scan deep enough to pass vfscanf's ~0x6e8 frame and surface the
+            // caller chain; print only file-backed VMA hits (return addresses
+            // into mapped libs/binaries), skipping [anon] heap/stack noise.
+            for off in (0u64..0x8000).step_by(8) {
+                let val = unsafe { core::ptr::read_volatile((rsp + off) as *const u64) };
+                // Only executable, file-backed VMAs: these are code pointers
+                // (return addresses), not data/vtable pointers into .rodata.
+                let hit = proc.vmas.iter().find(|v| {
+                    val >= v.start.as_u64()
+                        && val < v.end.as_u64()
+                        && v.file_path.is_some()
+                        && v.flags.executable
+                });
+                if let Some(v) = hit {
+                    let o = val - v.start.as_u64();
+                    if let Some(p) = &v.file_path {
+                        println!("  [stk+{:#x}] = {}+0x{:x}", off, p, o);
+                    }
+                }
+            }
+            // Focused dump around vfscanf's caller frame (~rsp+0x6e0..0x7c0):
+            // rbp+8 holds the return address into the scanf wrapper (sscanf/
+            // fscanf/vsscanf), identifying which libc entry led here.
+            for off in (0x680u64..0x7c0).step_by(8) {
+                let val = unsafe { core::ptr::read_volatile((rsp + off) as *const u64) };
+                let desc = proc
+                    .vmas
+                    .iter()
+                    .find(|v| val >= v.start.as_u64() && val < v.end.as_u64())
+                    .map(|v| {
+                        let o = val - v.start.as_u64();
+                        match &v.file_path {
+                            Some(p) => alloc::format!("{}+0x{:x}", p, o),
+                            None => alloc::format!(
+                                "[anon{}]+0x{:x}",
+                                if v.flags.executable { "-x" } else { "" },
+                                o
+                            ),
+                        }
+                    })
+                    .unwrap_or_else(|| alloc::format!("{:#x}", val));
+                println!("  [fr+{:#x}] = {}", off, desc);
+            }
+        }
+        // Diagnostic: read back the page containing RIP from the VMA file and
+        // print a checksum so we can compare against the host file and detect
+        // mmap/demand-paging corruption vs. an ld.so relocation bug.
+        if raw != 0 {
+            let proc = unsafe { &*(raw as *const crate::process::Process) };
+            if let Some(vma) = proc
+                .vmas
+                .iter()
+                .find(|v| rip >= v.start.as_u64() && rip < v.end.as_u64())
+            {
+                if let Some(path) = &vma.file_path {
+                    let page_off_in_vma = (rip - vma.start.as_u64()) & !0xFFF;
+                    let file_off = vma.file_offset + page_off_in_vma;
+                    let mut buf = [0u8; 4096];
+                    if file_off < vma.file_size {
+                        let want = ((vma.file_size - file_off).min(4096)) as usize;
+                        let vfs = crate::fs::vfs::VFS.read();
+                        if let Ok(n) = vfs.read_raw(path, &mut buf[..want], file_off as usize) {
+                            let filled = n.min(want);
+                            let mut sum: u64 = 0;
+                            for b in &buf[..filled] {
+                                sum = sum.wrapping_add(*b as u64);
+                            }
+                            println!(
+                                "  [pagechk] {} file_off={:#x} n={} sum={:#x} first16={:02x?}",
+                                path,
+                                file_off,
+                                filled,
+                                sum,
+                                &buf[..16.min(filled)]
+                            );
+                        }
+                    }
+                }
+            }
+        }
         terminate_current_user_process(-11);
     }
 
@@ -387,6 +692,16 @@ extern "x86-interrupt" fn page_fault_handler(
         "EXCEPTION: PAGE FAULT (Unresolved)\n  pid={:?} cr3={:#x} addr={:?} code={:?} rip={:?} rsp={:?}",
         pid, cr3, fault_addr, error_code, frame.instruction_pointer, frame.stack_pointer
     );
+    // TEMP DEBUG: dump the top of the faulting kernel stack so the caller
+    // chain can be symbolized offline. The stack words are mapped (not the
+    // faulting page), so reading them is safe.
+    unsafe {
+        let sp = frame.stack_pointer.as_u64();
+        for off in (0u64..0x60).step_by(8) {
+            let val = core::ptr::read_volatile((sp + off) as *const u64);
+            println!("  [rsp+{:#x}] = {:#x}", off, val);
+        }
+    }
 
     loop {
         x86_64::instructions::hlt();
@@ -550,11 +865,26 @@ extern "x86-interrupt" fn syscall_handler(_frame: InterruptStackFrame) {
         (retval, res)
     });
 
-    if let Some(exited_pid) = crate::process::scheduler::with_current_task(|proc| {
+    #[cfg(feature = "syscall-trace")]
+    {
+        let cur = crate::process::scheduler::SCHEDULER.current_pid();
+        if let Some(p) = cur {
+            if p.0 == 2 {
+                if let Some((rv, _)) = &dispatch_result {
+                    if *rv == (-(38_i64) as u64) {
+                        println!("[ENOSYS-HIT-INT80] PID {} number={}", p.0, num);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(exited_pid) = crate::process::scheduler::with_current_task_mut(|proc| {
         if matches!(
             proc.state,
             crate::process::ProcessState::Exited(_) | crate::process::ProcessState::Canceled
         ) {
+            proc.clear_child_tid_on_exit();
             Some(proc.pid)
         } else {
             None

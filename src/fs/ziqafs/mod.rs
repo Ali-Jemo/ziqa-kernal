@@ -25,7 +25,9 @@ pub use types::{
     INODE_MODE_DIR, INODE_MODE_FILE, INODE_TABLE_BLOCK, Inode, JOURNAL_BLOCK, JournalOp, MAGIC,
     ROOT_INODE, SECTOR_SIZE, SECTORS_PER_BLOCK, SUPERBLOCK_BLOCK, StatFs, Superblock,
 };
-pub use vfs::{ZIQAFS, ZiqaFsFile, mount_into_vfs};
+pub use vfs::{
+    ZIQAFS, ZiqaFsFile, create_dir_path, create_handle, mount_into_vfs, remove_path, rename_path,
+};
 
 use crate::abi::AbiError;
 use crate::drivers::block::BlockDevice;

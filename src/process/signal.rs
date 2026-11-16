@@ -47,12 +47,28 @@ pub struct SignalState {
     pub pending: u32,
     /// Bitmask of blocked signals (signal mask)
     pub blocked: u32,
+    /// Mask installed while a handler runs (POSIX `sa_mask`), restored by
+    /// `rt_sigreturn`. 4 bytes hold the 32 signal bits this kernel supports.
+    pub saved_mask: u32,
     /// Per-signal action table
     pub actions: [SignalAction; sig::MAX as usize],
     /// Pending signal number to deliver (when scheduled)
     pub pending_signal: u8,
     /// Signal handler address
     pub handler_addr: u64,
+    /// `sa_restorer` per signal, indexed like `actions`. x86_64 Linux requires
+    /// an explicit restorer because it has no kernel-authored signal
+    /// trampoline (`SA_RESTORER`); without one the handler's `ret` would jump
+    /// to whatever was on the stack.
+    pub restorers: [u64; sig::MAX as usize],
+    /// Per-signal `sa_mask`, applied for the duration of the handler.
+    pub handler_masks: [u32; sig::MAX as usize],
+    pub altstack_ss_sp: u64,
+    pub altstack_ss_size: u64,
+    pub altstack_ss_flags: i32,
+    /// True while a handler is running on the alternate stack (prevents
+    /// unbounded re-entry onto it, as POSIX requires).
+    pub on_altstack: bool,
 }
 
 impl SignalState {
@@ -63,6 +79,13 @@ impl SignalState {
             actions: [SignalAction::Default; sig::MAX as usize],
             pending_signal: 0,
             handler_addr: 0,
+            saved_mask: 0,
+            restorers: [0; sig::MAX as usize],
+            handler_masks: [0; sig::MAX as usize],
+            altstack_ss_sp: 0,
+            altstack_ss_size: 0,
+            altstack_ss_flags: 2, // SS_DISABLE
+            on_altstack: false,
         }
     }
 
@@ -206,9 +229,13 @@ pub struct SignalFrame {
 }
 
 impl SignalFrame {
-    pub const fn new(signal: u8, cpu: &super::CpuState) -> Self {
+    /// `restorer` becomes the handler's return address: x86_64 Linux has no
+    /// kernel-authored signal trampoline, so userspace supplies one via
+    /// `sa_restorer` + `SA_RESTORER`. Leaving this 0 made every handler `ret`
+    /// to address 0.
+    pub const fn new(signal: u8, cpu: &super::CpuState, restorer: u64) -> Self {
         Self {
-            return_ip: 0, // Will be set to sigreturn trampoline
+            return_ip: restorer,
             signal: signal as u64,
             cpu_state: *cpu,
         }
@@ -238,15 +265,20 @@ fn install_signal_frame(p: &mut super::Process, sig: u8, handler: u64) -> bool {
         Some(base) => base.max(4096),
         None => 4096,
     };
-    if rsp < floor + size {
+    if rsp < floor + size + 32 {
         return false;
     }
 
-    let frame = SignalFrame::new(sig, &p.cpu_state);
+    let restorer = p.signals.restorers[(sig - 1) as usize];
+    let frame = SignalFrame::new(sig, &p.cpu_state, restorer);
     let bytes = unsafe {
         core::slice::from_raw_parts(&frame as *const SignalFrame as *const u8, size as usize)
     };
-    let new_rsp = (rsp - size) & !0xF;
+    // The handler is entered as if `call`ed: [rsp]=restorer is its return
+    // address, so RSP must be 8 mod 16 at entry (SysV post-call state). A
+    // 16-aligned RSP makes every `push rbp` leave RBP 8-off and the first
+    // `movaps [rbp-X]` spill #GPs (observed in Hyprland's CrashReporter).
+    let new_rsp = ((rsp - size) & !0xF) - 8;
     if crate::memory::copy_to_user(new_rsp, bytes).is_err() {
         return false;
     }
@@ -254,6 +286,12 @@ fn install_signal_frame(p: &mut super::Process, sig: u8, handler: u64) -> bool {
     // RSP→frame for sigreturn, RDI=signum for the trampoline/dispatch.
     p.cpu_state.rsp = new_rsp;
     p.cpu_state.rdi = sig as u64;
+    // POSIX: the handler runs with `sa_mask` plus its own signal blocked, so a
+    // signal raised inside the handler cannot re-enter it. `rt_sigreturn`
+    // restores the previous mask from `saved_mask`.
+    p.signals.saved_mask = p.signals.blocked;
+    let own = 1u32 << (sig - 1);
+    p.signals.blocked |= own | p.signals.handler_masks[(sig - 1) as usize];
     p.cpu_state.rip = handler;
     p.signals.pending_signal = sig;
     p.signals.handler_addr = handler;

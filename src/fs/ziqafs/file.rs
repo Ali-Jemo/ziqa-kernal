@@ -111,8 +111,15 @@ pub fn truncate(
     if inode.mode == INODE_MODE_DIR {
         return Err(AbiError::Other("Cannot truncate directory"));
     }
+    if new_size > u32::MAX as usize
+        || (new_size != 0
+            && (new_size - 1) / BLOCK_SIZE
+                >= 10 + BLOCK_SIZE / 8 + (BLOCK_SIZE / 8) * (BLOCK_SIZE / 8))
+    {
+        return Err(AbiError::Other("File too large"));
+    }
     if new_size >= inode.size as usize {
-        // Expand/extend is handled by write path; just set size if exact.
+        // Unallocated blocks read as zero.
         inode.size = new_size as u32;
         inode.mtime = crate::timer::TIMER.lock().uptime_secs() as u32;
         write_inode(device, inode_id, &inode)?;
@@ -137,7 +144,9 @@ pub fn truncate(
         }
         let idx = (logical - 10) as usize;
         if idx < ptrs_per_block {
-            if inode.indirect == 0 { continue; }
+            if inode.indirect == 0 {
+                continue;
+            }
             let mut buf = [0u8; BLOCK_SIZE];
             read_block(device, inode.indirect, &mut buf)?;
             let pairs: &mut [(u32, u32)] = unsafe {
@@ -152,16 +161,22 @@ pub fn truncate(
             continue;
         }
         let idx2 = idx - ptrs_per_block;
-        if inode.double_indirect == 0 { continue; }
+        if inode.double_indirect == 0 {
+            continue;
+        }
         let l1_idx = idx2 / ptrs_per_block;
         let l2_idx = idx2 % ptrs_per_block;
-        if l1_idx >= ptrs_per_block { continue; }
+        if l1_idx >= ptrs_per_block {
+            continue;
+        }
         let mut l1_buf = [0u8; BLOCK_SIZE];
         read_block(device, inode.double_indirect, &mut l1_buf)?;
         let l1: &mut [(u32, u32)] = unsafe {
             core::slice::from_raw_parts_mut(l1_buf.as_mut_ptr() as *mut (u32, u32), ptrs_per_block)
         };
-        if l1[l1_idx].0 == 0 { continue; }
+        if l1[l1_idx].0 == 0 {
+            continue;
+        }
         let l2_phys = l1[l1_idx].0;
         let mut l2_buf = [0u8; BLOCK_SIZE];
         read_block(device, l2_phys, &mut l2_buf)?;
@@ -200,7 +215,9 @@ pub fn truncate(
             core::slice::from_raw_parts(l1_buf.as_ptr() as *const (u32, u32), ptrs_per_block)
         };
         for e in l1 {
-            if e.0 != 0 { let _ = free_data_block(device, sb, e.0); }
+            if e.0 != 0 {
+                let _ = free_data_block(device, sb, e.0);
+            }
         }
         let _ = free_data_block(device, sb, inode.double_indirect);
         inode.double_indirect = 0;
@@ -228,9 +245,14 @@ pub fn truncate(
                     let mut buf = [0u8; BLOCK_SIZE];
                     read_block(device, inode.indirect, &mut buf)?;
                     let pairs: &mut [(u32, u32)] = unsafe {
-                        core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut (u32, u32), ptrs_per_block)
+                        core::slice::from_raw_parts_mut(
+                            buf.as_mut_ptr() as *mut (u32, u32),
+                            ptrs_per_block,
+                        )
                     };
-                    if pairs[idx].0 == phys { pairs[idx].1 = zig_kernel_ops::crc32(&block_buf); }
+                    if pairs[idx].0 == phys {
+                        pairs[idx].1 = zig_kernel_ops::crc32(&block_buf);
+                    }
                     write_block(device, inode.indirect, &buf)?;
                     inode.indirect_checksum = zig_kernel_ops::crc32(&buf);
                 }
@@ -350,29 +372,57 @@ pub fn rename(
     dst_parent: u32,
     new_name: &str,
 ) -> Result<(), AbiError> {
-    if new_name.is_empty() || new_name.len() > 252 {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || new_name.is_empty()
+        || new_name.len() > 252
+        || new_name == "."
+        || new_name == ".."
+        || new_name.contains('/')
+    {
         return Err(AbiError::Other("Invalid name"));
     }
     let src_inode_obj = read_inode(device, src_parent)?;
+    let dst_inode_obj = read_inode(device, dst_parent)?;
+    if src_inode_obj.mode != INODE_MODE_DIR || dst_inode_obj.mode != INODE_MODE_DIR {
+        return Err(AbiError::Other("Not a directory"));
+    }
     let target_id =
         lookup_in_dir(device, &src_inode_obj, name)?.ok_or(AbiError::Other("File not found"))?;
+    if src_parent == dst_parent && name == new_name {
+        return Ok(());
+    }
+    if lookup_in_dir(device, &dst_inode_obj, new_name)?.is_some() {
+        return Err(AbiError::Other("File exists"));
+    }
+    if read_inode(device, target_id)?.mode == INODE_MODE_DIR {
+        return Err(AbiError::Other("Directory rename unsupported"));
+    }
     let total_blocks = (src_inode_obj.size as usize + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    let mut source_block = None;
     for logical in 0..total_blocks as u32 {
-        let phys = inode_get_block(device, &src_inode_obj, logical)?;
-        if phys.0 == 0 {
+        let (phys, _) = inode_get_block(device, &src_inode_obj, logical)?;
+        if phys == 0 {
             continue;
         }
         let mut buf = [0u8; BLOCK_SIZE];
-        // ARCH: [file→block] CS-17 rename scans source-parent directory blocks to find and
-        //       remove the old entry before inserting it under the new name/parent.
-        read_block(device, phys.0, &mut buf)?;
-        if super::dir::remove_entry_raw(&mut buf, BLOCK_SIZE as u32, target_id) {
-            write_block(device, phys.0, &buf)?;
+        read_block(device, phys, &mut buf)?;
+        if super::dir::find_entry(&buf, BLOCK_SIZE as u32, name) == Some(target_id) {
+            source_block = Some(phys);
             break;
         }
     }
+    let source_block = source_block.ok_or(AbiError::Other("File not found"))?;
     dir_add_entry(device, sb, dst_parent, target_id, new_name)?;
-    Ok(())
+    let mut buf = [0u8; BLOCK_SIZE];
+    read_block(device, source_block, &mut buf)?;
+    if !super::dir::remove_entry_by_name(&mut buf, name) {
+        return Err(AbiError::Other("File not found"));
+    }
+    write_block(device, source_block, &buf)?;
+    flush_superblock(device, sb)
 }
 
 pub fn link(

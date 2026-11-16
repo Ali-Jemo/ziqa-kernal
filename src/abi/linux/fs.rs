@@ -1,5 +1,5 @@
 /// Linux ABI - Filesystem Syscall Handlers
-use super::{nr, SyscallContext, AbiError};
+use super::{AbiError, SyscallContext, nr};
 
 pub fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> {
     match ctx.number {
@@ -27,16 +27,23 @@ pub fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> {
         nr::SYS_CHMOD => Some(super::sys_chmod(ctx)),
         nr::SYS_UMASK => Some(super::sys_umask(ctx)),
         nr::SYS_STATFS => Some(super::sys_statfs(ctx)),
+        nr::SYS_FSTATFS => Some(super::sys_fstatfs(ctx)),
         nr::SYS_GETDENTS64 => Some(super::sys_getdents64(ctx)),
         nr::SYS_NEWFSTATAT => Some(super::sys_newfstatat(ctx)),
         nr::SYS_PREAD64 => Some(super::sys_pread64(ctx)),
         nr::SYS_READV => Some(super::sys_readv(ctx)),
         nr::SYS_WRITEV => Some(super::sys_writev(ctx)),
         nr::SYS_OPENAT => Some(super::sys_openat(ctx)),
+        nr::SYS_OPENAT2 => Some(super::sys_openat2(ctx)),
         nr::SYS_READLINK => Some(super::sys_readlink(ctx)),
         nr::SYS_ACCESS => Some(super::sys_access(ctx)),
+        nr::SYS_FACCESSAT | nr::SYS_FACCESSAT2 => Some(super::sys_faccessat(ctx)),
         nr::SYS_FCNTL => Some(super::sys_fcntl(ctx)),
+        nr::SYS_FLOCK => Some(super::sys_flock(ctx)),
         nr::SYS_STATX => Some(super::sys_statx(ctx)),
+        nr::SYS_INOTIFY_INIT | nr::SYS_INOTIFY_INIT1 => Some(super::sys_inotify_init(ctx)),
+        nr::SYS_INOTIFY_ADD_WATCH => Some(super::sys_inotify_add_watch(ctx)),
+        nr::SYS_INOTIFY_RM_WATCH => Some(super::sys_inotify_rm_watch(ctx)),
         _ => None,
     }
 }

@@ -2816,11 +2816,16 @@ impl Shell {
                     let leaf_name = name.rsplit('/').next().unwrap_or(name);
                     let mut fsl = fs.lock();
                     match ZiqaFs::create_dir(&mut fsl, parent_id, leaf_name) {
-                        Ok(_) => {
-                            vfs.mkdir(&resolved);
-                            println!("mkdir: created {} (ziqafs)", resolved);
-                            return 0;
-                        }
+                        Ok(_) => match vfs.mkdir(&resolved) {
+                            Ok(()) => {
+                                println!("mkdir: created {} (ziqafs)", resolved);
+                                return 0;
+                            }
+                            Err(e) => {
+                                println!("mkdir: {}: {:?}", resolved, e);
+                                return 1;
+                            }
+                        },
                         Err(e) => {
                             println!("mkdir: {}: {:?}", resolved, e);
                             return 1;
@@ -2834,9 +2839,16 @@ impl Shell {
                 return 1;
             }
         }
-        vfs.mkdir(&resolved);
-        println!("mkdir: created {}", resolved);
-        0
+        match vfs.mkdir(&resolved) {
+            Ok(()) => {
+                println!("mkdir: created {}", resolved);
+                0
+            }
+            Err(e) => {
+                println!("mkdir: {}: {:?}", resolved, e);
+                1
+            }
+        }
     }
 
     fn cmd_dir(&mut self, args: &[String]) -> i32 {
@@ -3087,7 +3099,11 @@ impl Shell {
 
             stack.sockets.remove(handle);
 
-            let loss = if count == 0 { 0 } else { (count - received) * 100 / count };
+            let loss = if count == 0 {
+                0
+            } else {
+                (count - received) * 100 / count
+            };
             println!("\n--- {} ping statistics ---", host);
             println!(
                 "{} packets transmitted, {} received, {}% packet loss",
@@ -3221,7 +3237,9 @@ impl Shell {
             println!("wget: server returned error {}", response.status);
             if let Ok(text) = core::str::from_utf8(&response.body) {
                 let mut end = 256.min(text.len());
-                while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
                 let preview = &text[..end];
                 println!("{}", preview);
             }
@@ -3362,8 +3380,10 @@ impl Shell {
         let resolved = self.resolve_path(p);
         let mut vfs = VFS.write();
         if !vfs.exists(&resolved) {
-            vfs.create(&resolved);
-            println!("touch: created {}", resolved);
+            match vfs.create(&resolved) {
+                Ok(()) => println!("touch: created {}", resolved),
+                Err(e) => println!("touch: {}: {:?}", resolved, e),
+            }
         } else {
             let _ = vfs.write_raw(&resolved, &[], 0);
             println!("touch: updated {}", resolved);
@@ -3387,7 +3407,10 @@ impl Shell {
         let resolved = self.resolve_path(path);
         let mut vfs = VFS.write();
         if !vfs.exists(&resolved) {
-            vfs.create(&resolved);
+            if let Err(e) = vfs.create(&resolved) {
+                println!("writefile: {}: {:?}", resolved, e);
+                return 1;
+            }
         }
         match vfs.write_raw(&resolved, text.as_bytes(), 0) {
             Ok(n) => println!("writefile: wrote {} bytes to {}", n, resolved),

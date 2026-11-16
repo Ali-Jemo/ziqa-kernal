@@ -1,10 +1,14 @@
 pub mod gui;
+/// Anonymous shared-memory file objects backing the Linux `memfd_create`
+/// syscall and Wayland `wl_shm` pools.
+pub mod memfd;
 /// Inter-Process Communication (IPC) for ZiqaKernel
 ///
 /// Simple synchronous message-passing channels.
 /// Each channel has a fixed-size ring buffer; no heap allocation required.
 pub mod shm;
 pub mod signal;
+pub mod zdp;
 
 use crate::process::Pid;
 use alloc::sync::Arc;
@@ -104,28 +108,17 @@ impl Channel {
     }
 }
 
-static CHANNELS: Mutex<[Option<Arc<Channel>>; MAX_CHANNELS]> =
-    Mutex::new([const { None }; MAX_CHANNELS]);
-
 pub fn get_channel(id: usize) -> Result<Arc<Channel>, IpcError> {
-    let channels = CHANNELS.lock();
-    channels
-        .get(id)
-        .ok_or(IpcError::InvalidChannel)?
-        .as_ref()
-        .cloned()
-        .ok_or(IpcError::InvalidChannel)
+    if id == 0 || id > MAX_CHANNELS {
+        return Err(IpcError::InvalidChannel);
+    }
+    IPC.read().get(id as u32).ok_or(IpcError::InvalidChannel)
 }
 
 pub fn register_channel(id: usize, chan: Arc<Channel>) {
-    // Also register in the legacy CHANNELS table for backward compat
-    let mut channels = CHANNELS.lock();
-    channels[id] = Some(chan.clone());
-    // Register in the IPC ChannelTable — this is what send()/recv() actually use.
-    // ChannelTable is 1-indexed: get(id) returns channels[id-1].
+    // Zero is reserved by the GPU-channel ABI; valid IDs are 1..=MAX_CHANNELS.
     if id > 0 && id <= MAX_CHANNELS {
-        let mut table = IPC.write();
-        table.channels[id - 1] = Some(chan);
+        IPC.write().channels[id - 1] = Some(chan);
     }
 }
 
@@ -206,4 +199,23 @@ pub fn channel_is_full(channel_id: u32) -> bool {
         .get(channel_id)
         .map(|c| c.is_full())
         .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_lookup_tracks_dynamic_and_registered_channels() {
+        let id = create_channel().unwrap();
+        let channel = get_channel(id as usize).unwrap();
+        send(id, Pid(1), b"x").unwrap();
+        assert_eq!(channel.recv().unwrap().data[0], b'x');
+        destroy_channel(id);
+        assert!(get_channel(id as usize).is_err());
+        assert!(get_channel(0).is_err());
+        let channel = Arc::new(Channel::new());
+        register_channel(0, channel.clone());
+        register_channel(MAX_CHANNELS + 1, channel);
+    }
 }

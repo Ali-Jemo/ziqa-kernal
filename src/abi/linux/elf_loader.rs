@@ -244,6 +244,13 @@ pub fn load_elf(binary: &[u8], process: &mut Process) -> Result<(), AbiError> {
                 if end_vaddr >= crate::memory::USER_ADDR_MAX {
                     return Err(AbiError::Other("ELF segment overlaps kernel space"));
                 }
+                // The kernel heap lives below USER_ADDR_MAX; a PT_LOAD that
+                // covers it would unmap live kernel pages in this process.
+                let heap_start = crate::memory::heap::HEAP_START as u64;
+                let heap_end = heap_start + crate::memory::heap::HEAP_SIZE as u64;
+                if vaddr < heap_end && end_vaddr > heap_start {
+                    return Err(AbiError::Other("ELF segment overlaps kernel heap"));
+                }
                 let aligned_vaddr = vaddr & !0xFFF;
                 let offset_diff = vaddr.saturating_sub(aligned_vaddr);
                 // ELF requires (p_vaddr % page) == (p_offset % page) for loadable segments.
@@ -417,30 +424,75 @@ fn load_interpreter(process: &mut Process) -> Result<(), AbiError> {
         if phdr.p_type != PT_LOAD {
             continue;
         }
+        if phdr.p_filesz > phdr.p_memsz {
+            return Err(AbiError::Other("interpreter segment p_filesz > p_memsz"));
+        }
 
-        let vaddr = phdr.p_vaddr.saturating_add(base);
+        let vaddr = phdr
+            .p_vaddr
+            .checked_add(base)
+            .ok_or(AbiError::Other("interpreter vaddr overflow"))?;
         let end_vaddr = vaddr
             .checked_add(phdr.p_memsz)
             .ok_or(AbiError::Other("interpreter segment overflow"))?;
-        if end_vaddr > 0x0000_7FFF_FFFF_FFFF {
+        if end_vaddr >= crate::memory::USER_ADDR_MAX {
             return Err(AbiError::Other("interpreter outside user space"));
         }
-
+        let heap_start = crate::memory::heap::HEAP_START as u64;
+        let heap_end = heap_start + crate::memory::heap::HEAP_SIZE as u64;
+        if vaddr < heap_end && end_vaddr > heap_start {
+            return Err(AbiError::Other("interpreter overlaps kernel heap"));
+        }
         let aligned_vaddr = vaddr & !0xFFF;
-        let offset_diff = vaddr - aligned_vaddr;
-        let aligned_size = ((phdr.p_memsz + offset_diff + 0xFFF) & !0xFFF) as usize;
+        let offset_diff = vaddr.saturating_sub(aligned_vaddr);
+        if offset_diff != (phdr.p_offset & 0xFFF) {
+            return Err(AbiError::Other("interpreter segment alignment mismatch"));
+        }
+        let file_off_end = phdr
+            .p_offset
+            .checked_add(phdr.p_filesz)
+            .ok_or(AbiError::Other("interpreter file range overflow"))?;
+        if file_off_end as usize > b.len() {
+            return Err(AbiError::Other("interpreter segment exceeds file"));
+        }
+        let file_offset = phdr
+            .p_offset
+            .checked_sub(offset_diff)
+            .ok_or(AbiError::Other("interpreter file offset underflow"))?;
+        let file_size = phdr
+            .p_filesz
+            .checked_add(offset_diff)
+            .ok_or(AbiError::Other("interpreter file size overflow"))?;
+        let map_msz = phdr
+            .p_memsz
+            .checked_add(offset_diff)
+            .ok_or(AbiError::Other("interpreter mem size overflow"))?;
+        let aligned_size_u64 = (map_msz
+            .checked_add(0xFFF)
+            .ok_or(AbiError::Other("interpreter align overflow"))?)
+            & !0xFFF;
+        let aligned_size = usize::try_from(aligned_size_u64)
+            .map_err(|_| AbiError::Other("interpreter segment too large"))?;
+
         let flags = crate::memory::paging::MemoryRegionFlags {
-            readable: true,
-            writable: phdr.p_flags & PF_W != 0,
-            executable: phdr.p_flags & PF_X != 0,
+            readable: (phdr.p_flags & PF_R) != 0,
+            writable: (phdr.p_flags & PF_W) != 0,
+            executable: (phdr.p_flags & PF_X) != 0,
             user_accessible: true,
             copy_on_write: false,
         };
         let user = VirtAddr::new(aligned_vaddr);
-        process.add_region(Vma::new(user, aligned_size, flags));
-
-        let file_offset = phdr.p_offset.saturating_sub(offset_diff);
-        let file_size = phdr.p_filesz.saturating_add(offset_diff);
+        let region = MemoryRegion {
+            start: user,
+            size: aligned_size,
+            flags,
+            is_file_backed: false,
+            file_path: None,
+            file_offset,
+            file_size,
+            bco_hook: None,
+        };
+        process.add_region(Vma::from(region));
         let page_flags = crate::memory::paging::region_flags_to_page_flags(&flags);
         crate::memory::paging::map_elf_region(
             Some(page_table),

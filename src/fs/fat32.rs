@@ -170,25 +170,6 @@ fn follow_cluster_chain(
     }
 }
 
-/// Collect up to `max_clusters` clusters from a chain starting at `start_cluster`.
-fn collect_cluster_chain_limited(
-    disk: &dyn BlockDevice,
-    bpb: &Fat32Bpb,
-    start_cluster: u32,
-    max_clusters: usize,
-) -> Vec<u32> {
-    let mut chain = Vec::new();
-    let mut cluster = start_cluster;
-    for _ in 0..max_clusters {
-        chain.push(cluster);
-        match follow_cluster_chain(disk, bpb, cluster) {
-            Some(next) => cluster = next,
-            None => break,
-        }
-    }
-    chain
-}
-
 /// Collect all clusters in a chain starting from `start_cluster`.
 fn collect_cluster_chain(disk: &dyn BlockDevice, bpb: &Fat32Bpb, start_cluster: u32) -> Vec<u32> {
     let mut chain = Vec::new();
@@ -425,22 +406,36 @@ impl File for Fat32File {
         }
 
         let bpc = (self.bpb.sectors_per_cluster as usize) * (self.bpb.bytes_per_sector as usize);
-        let mut cluster = self.start_cluster;
-        let mut skip = offset;
-        while skip >= bpc {
-            cluster = follow_cluster_chain(&*self.disk, &self.bpb, cluster)
-                .ok_or_else(|| AbiError::Other("FAT32 chain read error"))?;
-            skip -= bpc;
+        // Populate the cluster-chain cache once; every later read (one per
+        // page fault) then indexes it directly instead of walking the FAT
+        // from cluster 0 — O(file) per read → O(1).
+        let chain = {
+            let mut guard = self.cluster_chain.lock();
+            if guard.is_none() {
+                *guard = Some(collect_cluster_chain(
+                    &*self.disk,
+                    &self.bpb,
+                    self.start_cluster,
+                ));
+            }
+            guard.as_ref().unwrap().clone()
+        };
+        let cluster_idx = offset / bpc;
+        let intra = offset % bpc;
+        if cluster_idx >= chain.len() {
+            return Err(AbiError::Other("FAT32 no clusters"));
         }
-
-        let nclusters = (to_read + bpc - 1) / bpc;
-        let chain = collect_cluster_chain_limited(&*self.disk, &self.bpb, cluster, nclusters);
+        // Clusters spanning [offset, offset+to_read): account for the intra-
+        // cluster start so a read crossing a cluster boundary is not short.
+        let needed = (intra + to_read + bpc - 1) / bpc;
+        let end = (cluster_idx + needed).min(chain.len());
+        let chain = &chain[cluster_idx..end];
         if chain.is_empty() {
             return Err(AbiError::Other("FAT32 no clusters"));
         }
 
         let mut copied = 0;
-        let mut intra = skip;
+        let mut intra = intra;
         let mut i = 0;
         // Batch at most 64 clusters (32 KiB at 512 B/cluster) per transfer:
         // correctness comes from the contiguity check, but an uncapped run
@@ -587,6 +582,86 @@ impl File for Fat32File {
         Ok(bytes_written)
     }
 
+    fn truncate(&mut self, new_size: usize) -> Result<(), AbiError> {
+        // Same FAT/directory/cluster serialization as write().
+        let _fat32_guard = FAT32.lock();
+        let bytes_per_cluster =
+            (self.bpb.sectors_per_cluster as usize) * (self.bpb.bytes_per_sector as usize);
+        let clusters_needed = if new_size == 0 {
+            0
+        } else {
+            (new_size + bytes_per_cluster - 1) / bytes_per_cluster
+        };
+        let mut chain = if self.start_cluster == 0 {
+            Vec::new()
+        } else {
+            collect_cluster_chain(&*self.disk, &self.bpb, self.start_cluster)
+        };
+
+        if clusters_needed < chain.len() {
+            // Shrink: the kept tail becomes the new end-of-chain, excess
+            // clusters are freed in the FAT.
+            if clusters_needed > 0 {
+                write_fat_entry(
+                    &*self.disk,
+                    &self.bpb,
+                    chain[clusters_needed - 1],
+                    0x0FFF_FFFF,
+                )
+                .map_err(|_| AbiError::Other("FAT32 truncate FAT update error"))?;
+            }
+            for &cl in &chain[clusters_needed..] {
+                write_fat_entry(&*self.disk, &self.bpb, cl, 0)
+                    .map_err(|_| AbiError::Other("FAT32 truncate free error"))?;
+            }
+            chain.truncate(clusters_needed);
+            if clusters_needed == 0 {
+                self.start_cluster = 0;
+            }
+        } else if clusters_needed > chain.len() {
+            // Grow: allocate and link clusters exactly like write() does.
+            let mut last_cluster = chain.last().cloned();
+            for _ in 0..(clusters_needed - chain.len()) {
+                let new_cl = allocate_cluster(&*self.disk, &self.bpb, last_cluster)
+                    .ok_or(AbiError::Other("Disk Full"))?;
+                if self.start_cluster == 0 {
+                    self.start_cluster = new_cl;
+                }
+                chain.push(new_cl);
+                last_cluster = Some(new_cl);
+            }
+        }
+
+        // Persist size (and start cluster, which growth from empty can move)
+        // in the directory entry — same layout write() maintains.
+        let dir_sector = self.bpb.cluster_to_sector(self.entry_cluster);
+        let mut dir_buf = vec![0u8; bytes_per_cluster];
+        self.disk
+            .read_sectors(
+                dir_sector,
+                self.bpb.sectors_per_cluster as u32,
+                &mut dir_buf,
+            )
+            .map_err(|_| AbiError::Other("FAT32 truncate directory read error"))?;
+        let entry = &mut dir_buf[self.entry_offset..self.entry_offset + 32];
+        let hi = ((self.start_cluster >> 16) & 0xFFFF) as u16;
+        let lo = (self.start_cluster & 0xFFFF) as u16;
+        entry[20..22].copy_from_slice(&hi.to_le_bytes());
+        entry[26..28].copy_from_slice(&lo.to_le_bytes());
+        entry[28..32].copy_from_slice(&(new_size as u32).to_le_bytes());
+        self.disk
+            .write_sectors(
+                dir_sector,
+                self.bpb.sectors_per_cluster as u32,
+                &mut dir_buf,
+            )
+            .map_err(|_| AbiError::Other("FAT32 truncate directory write error"))?;
+
+        self.file_size = new_size as u32;
+        *self.cluster_chain.lock() = Some(chain);
+        Ok(())
+    }
+
     fn file_type(&self) -> FileType {
         FileType::Regular
     }
@@ -644,6 +719,12 @@ pub fn find_fat32_partition(disk: &dyn BlockDevice) -> Option<(u64, u64)> {
 /// Recursively walk a FAT32 directory and mount each regular file into the VFS.
 fn walk_and_mount(disk: &Arc<dyn BlockDevice>, bpb: &Fat32Bpb, dir_cluster: u32, vfs_prefix: &str) {
     let entries = read_directory(&**disk, bpb, dir_cluster);
+    crate::println!(
+        "[FAT32-WALK] dir_cluster={} prefix={} entries={}",
+        dir_cluster,
+        vfs_prefix,
+        entries.len()
+    );
     let mut vfs = VFS.write();
 
     for entry in &entries {
@@ -657,9 +738,17 @@ fn walk_and_mount(disk: &Arc<dyn BlockDevice>, bpb: &Fat32Bpb, dir_cluster: u32,
         } else {
             alloc::format!("{}/{}", vfs_prefix, entry.name)
         };
+        crate::println!(
+            "[FAT32-WALK]   entry name={} is_dir={} cl={} size={} -> {}",
+            entry.name,
+            entry.is_dir,
+            entry.first_cluster,
+            entry.file_size,
+            path
+        );
 
         if entry.is_dir {
-            vfs.mkdir(&path);
+            vfs.mount_dir(&path);
             drop(vfs);
             walk_and_mount(disk, bpb, entry.first_cluster, &path);
             vfs = VFS.write();
@@ -900,17 +989,23 @@ fn find_or_allocate_dir_slot(
 fn to_short_name(name: &str) -> Option<[u8; 11]> {
     let mut res = [b' '; 11];
 
-    let parts: Vec<&str> = name.split('.').collect();
-    if parts.is_empty() {
+    let mut parts = name.split('.');
+    let base_part = parts.next()?;
+    let ext_part = parts.next();
+    if base_part.is_empty()
+        || base_part.len() > 8
+        || name.bytes().any(|b| b.is_ascii_uppercase())
+        || ext_part.map_or(false, |ext| ext.is_empty() || ext.len() > 3)
+        || parts.next().is_some()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'()-@^_`{}~.".contains(&b))
+    {
         return None;
     }
 
-    let base = parts[0].to_ascii_uppercase();
-    let ext = if parts.len() > 1 {
-        parts[parts.len() - 1].to_ascii_uppercase()
-    } else {
-        String::new()
-    };
+    let base = base_part.to_ascii_uppercase();
+    let ext = ext_part.unwrap_or("").to_ascii_uppercase();
 
     let base_bytes = base.as_bytes();
     let ext_bytes = ext.as_bytes();
@@ -1035,7 +1130,7 @@ fn find_dir_entry<'a>(
                 short_name.to_ascii_lowercase()
             };
 
-            if full_name.eq_ignore_ascii_case(name) {
+            if full_name.eq_ignore_ascii_case(name) || short_name.eq_ignore_ascii_case(name) {
                 let cluster_hi = u16::from_le_bytes([raw[20], raw[21]]);
                 let cluster_lo = u16::from_le_bytes([raw[26], raw[27]]);
                 let first_cluster = ((cluster_hi as u32) << 16) | (cluster_lo as u32);
@@ -1130,11 +1225,8 @@ pub fn create_file_on_disk(path: &str) -> Result<Fat32File, &'static str> {
 
     let short_name = to_short_name(&leaf_name).ok_or("Invalid filename for FAT32")?;
 
-    let entries = read_directory(&*fs.disk, &fs.bpb, parent_cluster);
-    for entry in entries {
-        if entry.name.eq_ignore_ascii_case(&leaf_name) {
-            return Err("File already exists");
-        }
+    if find_dir_entry(&*fs.disk, &fs.bpb, parent_cluster, &leaf_name).is_some() {
+        return Err("File already exists");
     }
 
     let slot = find_or_allocate_dir_slot(&*fs.disk, &fs.bpb, parent_cluster)
@@ -1244,11 +1336,8 @@ pub fn mkdir_on_disk(path: &str) -> Result<(), &'static str> {
 
     let short_name = to_short_name(&leaf_name).ok_or("Invalid directory name for FAT32")?;
 
-    let entries = read_directory(&*fs.disk, &fs.bpb, parent_cluster);
-    for entry in entries {
-        if entry.name.eq_ignore_ascii_case(&leaf_name) {
-            return Err("Directory/file already exists");
-        }
+    if find_dir_entry(&*fs.disk, &fs.bpb, parent_cluster, &leaf_name).is_some() {
+        return Err("Directory/file already exists");
     }
 
     let new_dir_cluster = allocate_cluster(&*fs.disk, &fs.bpb, None).ok_or("Disk full")?;
@@ -1378,6 +1467,9 @@ pub fn rename_on_disk(old: &str, new: &str) -> Result<(), &'static str> {
         find_dir_entry(&*fs.disk, &fs.bpb, old_parent, &old_leaf).ok_or("Old file not found")?;
 
     let new_short_name = to_short_name(&new_leaf).ok_or("Invalid new filename")?;
+    if find_dir_entry(&*fs.disk, &fs.bpb, new_parent, &new_leaf).is_some() {
+        return Err("Destination already exists");
+    }
 
     let sector = fs.bpb.cluster_to_sector(entry_cluster);
     let bytes_per_cluster =
@@ -1388,6 +1480,23 @@ pub fn rename_on_disk(old: &str, new: &str) -> Result<(), &'static str> {
         .read_sectors(sector, fs.bpb.sectors_per_cluster as u32, &mut cluster_buf)
         .map_err(|_| "Failed to read directory sector")?;
 
+    // A preceding LFN would otherwise override the renamed short entry on remount.
+    // Refuse an LFN crossing a cluster boundary, which cannot be removed here.
+    if entry_offset == 0 {
+        return Err("Rename at cluster boundary unsupported");
+    }
+    let mut off = entry_offset;
+    while off >= 32 && cluster_buf[off - 32 + 11] == ATTR_LFN && cluster_buf[off - 32] != 0xE5 {
+        off -= 32;
+        let last = cluster_buf[off] & 0x40 != 0;
+        cluster_buf[off] = 0xE5;
+        if last {
+            break;
+        }
+        if off == 0 {
+            return Err("Rename long name at cluster boundary unsupported");
+        }
+    }
     let entry = &mut cluster_buf[entry_offset..entry_offset + 32];
     entry[0..11].copy_from_slice(&new_short_name);
 

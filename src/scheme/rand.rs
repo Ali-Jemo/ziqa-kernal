@@ -1,29 +1,38 @@
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use crate::scheme::{Scheme, SchemeResult};
 
-pub struct RandScheme {
-    state: AtomicU64,
-}
+pub struct RandScheme;
 
 impl RandScheme {
     pub const fn new() -> Self {
-        Self {
-            state: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
-        }
+        Self
     }
+}
 
-    fn next(&self) -> u64 {
-        // ponytail: timer-mixed PRNG; replace with hardware entropy when rand: becomes security-sensitive.
-        let counter = self
-            .state
-            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-        let mut x = counter ^ (crate::timer::uptime_ms() as u64).rotate_left(17);
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+/// Fill as much as possible using the hardware CSPRNG. No software fallback is
+/// safe without a securely seeded kernel random pool.
+pub(crate) fn fill(buf: &mut [u8]) -> SchemeResult<usize> {
+    let mut written = 0;
+    while written < buf.len() {
+        #[cfg(target_arch = "x86_64")]
+        let word = crate::arch::x86_64::cpu_features::hardware_random();
+        #[cfg(not(target_arch = "x86_64"))]
+        let word: Option<u64> = None;
+
+        let Some(word) = word else {
+            return if written == 0 {
+                Err(crate::abi::AbiError::Other(
+                    "EAGAIN: hardware random unavailable",
+                ))
+            } else {
+                Ok(written)
+            };
+        };
+        let bytes = word.to_ne_bytes();
+        let n = (buf.len() - written).min(bytes.len());
+        buf[written..written + n].copy_from_slice(&bytes[..n]);
+        written += n;
     }
+    Ok(written)
 }
 
 impl Scheme for RandScheme {
@@ -32,17 +41,11 @@ impl Scheme for RandScheme {
     }
 
     fn read(&self, _id: usize, buf: &mut [u8]) -> SchemeResult<usize> {
-        let mut offset = 0;
-        while offset < buf.len() {
-            let bytes = self.next().to_ne_bytes();
-            let len = core::cmp::min(bytes.len(), buf.len() - offset);
-            buf[offset..offset + len].copy_from_slice(&bytes[..len]);
-            offset += len;
-        }
-        Ok(buf.len())
+        fill(buf)
     }
 
     fn write(&self, _id: usize, buf: &[u8]) -> SchemeResult<usize> {
+        // Like Linux random devices, accepting writes does not credit entropy.
         Ok(buf.len())
     }
 

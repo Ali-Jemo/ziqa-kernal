@@ -1,4 +1,5 @@
 use crate::memory::{BootInfoFrameAllocator, FRAME_ALLOCATOR};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use lazy_static::lazy_static;
 use spin::Mutex;
@@ -440,6 +441,10 @@ pub fn make_user_leaf_readonly(root_frame: PhysFrame) {
                 if flags.contains(PageTableFlags::WRITABLE) {
                     let addr = l3[l3_idx].addr();
                     if let Some(pi) = crate::memory::page_info::get_page_info(addr.as_u64()) {
+                        if pi.is_shared() {
+                            // Shared-memory regions stay writable and are not COW.
+                            continue;
+                        }
                         if !pi.is_used() {
                             pi.init_used(crate::memory::page_info::RefKind::Cow);
                             let _ = pi.add_ref();
@@ -448,6 +453,18 @@ pub fn make_user_leaf_readonly(root_frame: PhysFrame) {
                         }
                     }
                     l3[l3_idx].set_addr(addr, flags & !PageTableFlags::WRITABLE);
+                } else if let Some(pi) =
+                    crate::memory::page_info::get_page_info(l3[l3_idx].addr().as_u64())
+                {
+                    // Read-only huge page shared with the child by the clone.
+                    if !pi.is_shared() {
+                        if !pi.is_used() {
+                            pi.init_used(crate::memory::page_info::RefKind::Cow);
+                            let _ = pi.add_ref();
+                        } else {
+                            let _ = pi.add_ref();
+                        }
+                    }
                 }
                 continue;
             }
@@ -476,6 +493,18 @@ pub fn make_user_leaf_readonly(root_frame: PhysFrame) {
                             }
                         }
                         l2[l2_idx].set_addr(addr, flags & !PageTableFlags::WRITABLE);
+                    } else if let Some(pi) =
+                        crate::memory::page_info::get_page_info(l2[l2_idx].addr().as_u64())
+                    {
+                        // Read-only huge page shared with the child by the clone.
+                        if !pi.is_shared() {
+                            if !pi.is_used() {
+                                pi.init_used(crate::memory::page_info::RefKind::Cow);
+                                let _ = pi.add_ref();
+                            } else {
+                                let _ = pi.add_ref();
+                            }
+                        }
                     }
                     continue;
                 }
@@ -496,6 +525,10 @@ pub fn make_user_leaf_readonly(root_frame: PhysFrame) {
                     if flags.contains(PageTableFlags::WRITABLE) {
                         let addr = entry.addr();
                         if let Some(pi) = crate::memory::page_info::get_page_info(addr.as_u64()) {
+                            if pi.is_shared() {
+                                // Region-owned shared mapping: not COW.
+                                continue;
+                            }
                             if !pi.is_used() {
                                 pi.init_used(crate::memory::page_info::RefKind::Cow);
                                 let _ = pi.add_ref();
@@ -504,6 +537,24 @@ pub fn make_user_leaf_readonly(root_frame: PhysFrame) {
                             }
                         }
                         entry.set_addr(addr, flags & !PageTableFlags::WRITABLE);
+                    } else {
+                        // Read-only leaf: parent and child both map this frame
+                        // after the clone, so claim the child's reference here.
+                        // Without it `release_user_leaf_frame` sees an untracked
+                        // frame and frees it on either side's exit (double free).
+                        let addr = entry.addr();
+                        if let Some(pi) = crate::memory::page_info::get_page_info(addr.as_u64()) {
+                            if pi.is_shared() {
+                                // Region-owned shared mapping: not COW.
+                                continue;
+                            }
+                            if !pi.is_used() {
+                                pi.init_used(crate::memory::page_info::RefKind::Cow);
+                                let _ = pi.add_ref();
+                            } else {
+                                let _ = pi.add_ref();
+                            }
+                        }
                     }
                 }
             }
@@ -581,8 +632,8 @@ unsafe fn free_failed_clone(frame: PhysFrame, level: u8) {
             if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
                 continue;
             }
-            // Low-half kernel tree private copy was created by deep_copy_table
-            if level == 4 && entry.addr().as_u64() < 0x0000_8000_0000_0000 {
+            // Kernel tree private copy was created by deep_copy_table
+            if level == 4 && !entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
                 if let Ok(child) = entry.frame() {
                     unsafe { free_failed_deep_copy(child, 3) };
                 }
@@ -619,17 +670,13 @@ pub fn clone_user_table_tree(
         if !src[i].flags().contains(PageTableFlags::PRESENT) {
             continue;
         }
-        // At L4, every kernel-only (non-user-accessible) entry must be shared
-        // with the child by reference — not just the upper half. The kernel is
-        // linked at 0x100000 (lower-half L4[0]), so skipping it leaves the child
-        // CR3 with no kernel code/stack/IDT mappings. Any interrupt or fault in
-        // the child then triple-faults (handler unmapped) → silent reboot loop.
-        // User-accessible L4 entries are the process's own space and are cloned
-        // recursively below.
-        if is_l4 && src[i].addr().as_u64() < 0x0000_8000_0000_0000 {
-            // Low half: private copy of the kernel tree. The ELF loader may
-            // place user segments here (0x1000000); sharing the table pages
-            // would rewrite the kernel's own mappings.
+        // At L4, kernel-only (non-user-accessible) entries must be deep-copied
+        // so the child gets its own kernel tree (the kernel is linked at
+        // 0x100000, lower-half). User-accessible entries go through the COW
+        // path below. The old physical-address check (< 128TB) caught ALL
+        // entries since physical addrs are always small, causing user pages
+        // to be shared WITHOUT COW → child stack writes corrupted parent.
+        if is_l4 && !src[i].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
             if let Ok(child) = src[i].frame() {
                 if let Some(copied) = deep_copy_table(child, 3, fa) {
                     new[i].set_addr(copied.start_address(), src[i].flags());
@@ -639,8 +686,15 @@ pub fn clone_user_table_tree(
                     return None;
                 }
             }
+            // Leaf (huge page) kernel entry: copy as-is.
+            new[i] = src[i].clone();
+            continue;
         }
-        if is_l4 && !src[i].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+        // At non-L4 levels, copy non-USER_ACCESSIBLE entries as-is (shared).
+        // These are kernel mappings reached via a USER_ACCESSIBLE L4 entry
+        // (e.g., kernel low-half under L4[0]). Skipping them leaves the child
+        // unable to execute kernel code after CR3 switch.
+        if !is_l4 && !src[i].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
             new[i] = src[i].clone();
             continue;
         }
@@ -840,13 +894,6 @@ pub fn resolve_cow_fault(root_frame: Option<PhysFrame>, fault_addr: VirtAddr) ->
     };
     if !shared {
         entry.set_addr(old_frame.start_address(), flags | PageTableFlags::WRITABLE);
-        if let Some(pi) =
-            crate::memory::page_info::get_page_info(old_frame.start_address().as_u64())
-        {
-            if pi.is_used() {
-                pi.upgrade_to_shared(); // no longer COW-shared with this mapping
-            }
-        }
         smp_tlb_flush(vaddr);
         return true;
     }
@@ -864,7 +911,7 @@ pub fn resolve_cow_fault(root_frame: Option<PhysFrame>, fault_addr: VirtAddr) ->
         None => return false,
     };
     if let Some(pi) = crate::memory::page_info::get_page_info(new_frame.start_address().as_u64()) {
-        pi.init_used(crate::memory::page_info::RefKind::Shared);
+        pi.init_used(crate::memory::page_info::RefKind::Cow);
     }
 
     let po = phys_offset();
@@ -898,6 +945,10 @@ fn release_user_leaf_frame(frame: PhysFrame) {
     }
     if let Some(pi) = crate::memory::page_info::get_page_info(frame.start_address().as_u64()) {
         if pi.is_used() {
+            if pi.is_shared() {
+                // Owned by a shared-memory region, not this address space.
+                return;
+            }
             if pi.remove_ref() == Some(0) {
                 pi.mark_free();
                 unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
@@ -910,18 +961,44 @@ fn release_user_leaf_frame(frame: PhysFrame) {
     unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
 }
 
+/// Release the physical frame backing an unmapped user page, honoring
+/// PageInfo refcounts (shared/COW). Called by munmap/MAP_FIXED/mremap paths.
+pub fn release_unmapped_frame(frame: PhysFrame) {
+    release_user_leaf_frame(frame);
+}
+
 /// Recursively release user-owned page-table subtrees.
 /// Skips kernel-shared mappings (non-user L4 entries were shared by reference
 /// in `clone_user_table_tree` and must not be freed here).
-fn release_user_page_table(frame: PhysFrame, level: u8, is_root: bool) {
+fn release_user_page_table(frame: PhysFrame, level: u8) {
     let table = unsafe { frame_as_page_table(frame) };
     for i in 0..512 {
         let entry = &table[i];
-        if !entry.flags().contains(PageTableFlags::PRESENT) {
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT) {
+            // Non-present leaves can still own a frame: compressed
+            // tombstones (COMPRESSED_BIT, reused on decompress) and
+            // PROT_NONE pages (PRESENT cleared, frame preserved for a
+            // later mprotect). The present-only walk below skips them, so
+            // free the frame here or it leaks for the life of the kernel.
+            if level == 1
+                && flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                && entry.addr().as_u64() != 0
+            {
+                let frame =
+                    PhysFrame::containing_address(x86_64::PhysAddr::new(entry.addr().as_u64()));
+                release_user_leaf_frame(frame);
+            }
             continue;
         }
-        // L4: kernel-only entries are shared with kernel CR3; never descend/free.
-        if is_root && !entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+        // L4: kernel-only entries are a private deep copy (`deep_copy_table`
+        // in `clone_user_table_tree`), so this tree OWNS them and must free
+        // them. Below L4 the clone copies non-user entries as-is (shared by
+        // reference with the kernel CR3), so those must not be freed here —
+        // descending frees a kernel/shared table once per address space.
+        if level == 4 && !entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+            // fall through: owned private copy, released by the recursion
+        } else if level != 4 && !entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
             continue;
         }
 
@@ -945,7 +1022,7 @@ fn release_user_page_table(frame: PhysFrame, level: u8, is_root: bool) {
         }
 
         if let Ok(child) = entry.frame() {
-            release_user_page_table(child, level - 1, false);
+            release_user_page_table(child, level - 1);
             unsafe { crate::memory::frame_allocator::deallocate_frame(child) };
         }
     }
@@ -959,8 +1036,48 @@ pub fn release_user_address_space(root_frame: PhysFrame) {
     // to be deallocated. Without this, compressed slots for a dead process
     // leak their physical frames and page_map entries forever.
     crate::memory::compression::PAGE_STORE.release_space(root_frame.start_address().as_u64());
-    release_user_page_table(root_frame, 4, true);
+    release_user_page_table(root_frame, 4);
     unsafe { crate::memory::frame_allocator::deallocate_frame(root_frame) };
+}
+
+/// Reference count for shared user address spaces (CLONE_VM threads).
+///
+/// Keyed by the root page-table frame's physical address. A frame absent
+/// from the map is implicitly owned by exactly one process (count 1), so
+/// `mm_release` falls through to `release_user_address_space` directly.
+/// `mm_retain` is called once per additional CLONE_VM sharer; `mm_release`
+/// once per process exit. The address space is torn down only when the
+/// count reaches zero.
+static MM_REFCNT: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+
+/// Register an additional sharer of `frame`'s address space.
+pub fn mm_retain(frame: PhysFrame) {
+    let key = frame.start_address().as_u64();
+    let mut map = MM_REFCNT.lock();
+    *map.entry(key).or_insert(1) += 1;
+}
+
+/// Drop one reference to `frame`'s address space; frees it at zero.
+pub fn mm_release(frame: PhysFrame) {
+    let key = frame.start_address().as_u64();
+    let last = {
+        let mut map = MM_REFCNT.lock();
+        match map.get_mut(&key) {
+            Some(n) => {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&key);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true, // implicit single owner
+        }
+    };
+    if last {
+        release_user_address_space(frame);
+    }
 }
 
 fn fill_frame(frame: PhysFrame, init_data: Option<&[u8]>) {
@@ -1128,7 +1245,7 @@ pub fn map_elf_region(
             if let Some(pi) =
                 crate::memory::page_info::get_page_info(frame.start_address().as_u64())
             {
-                pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+                pi.init_used(crate::memory::page_info::RefKind::Cow); // private mapping, one owner
             }
         }
         fill_frame(frame, init_data);
@@ -1172,7 +1289,7 @@ pub fn demand_page_for_root(
     };
     if page_flags.contains(PageTableFlags::USER_ACCESSIBLE) {
         if let Some(pi) = crate::memory::page_info::get_page_info(frame.start_address().as_u64()) {
-            pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+            pi.init_used(crate::memory::page_info::RefKind::Cow); // private mapping, one owner
         }
     }
 
@@ -1209,6 +1326,24 @@ pub fn demand_page_for_frame(
     init_data: Option<&[u8]>,
 ) -> bool {
     demand_page_for_root(Some(pt_frame), fault_addr, page_flags, init_data)
+}
+
+/// Map an already-allocated backing frame (memfd page) into a user address
+/// space without allocating or re-initialising its PageInfo. The caller owns
+/// the frame lifetime; shared frames are skipped by address-space teardown.
+pub fn map_frame_at(
+    root_frame: Option<PhysFrame>,
+    vaddr: VirtAddr,
+    frame: PhysFrame,
+    page_flags: PageTableFlags,
+) -> bool {
+    map_allocated_frame(
+        root_frame,
+        Page::containing_address(vaddr),
+        frame,
+        page_flags,
+    )
+    .is_ok()
 }
 
 /// Convert MemoryRegionFlags to PageTableFlags
@@ -1258,7 +1393,7 @@ pub fn handle_brk(
             if let Some(pi) =
                 crate::memory::page_info::get_page_info(frame.start_address().as_u64())
             {
-                pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+                pi.init_used(crate::memory::page_info::RefKind::Cow); // private mapping, one owner
             }
             let flags = PageTableFlags::PRESENT
                 | PageTableFlags::WRITABLE
@@ -1282,7 +1417,7 @@ pub fn handle_brk(
             if let Some(pi) =
                 crate::memory::page_info::get_page_info(frame.start_address().as_u64())
             {
-                pi.init_used(crate::memory::page_info::RefKind::Shared); // sole owner ref
+                pi.init_used(crate::memory::page_info::RefKind::Cow); // private mapping, one owner
             }
             let flags = PageTableFlags::PRESENT
                 | PageTableFlags::WRITABLE

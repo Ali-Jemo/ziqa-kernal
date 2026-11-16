@@ -69,6 +69,37 @@ const SMOLTCP_UDP_BUF_SIZE: usize = 4096;
 /// Timeout in milliseconds for TCP connect operations.
 const TCP_CONNECT_TIMEOUT_MS: u64 = 5_000;
 
+/// File descriptor to be passed over a Unix domain socket.
+///
+/// The sender's fd table cannot be consulted later (the fd may be closed and
+/// reused, and the receiver has a different table), so the transferable state
+/// is snapshotted at sendmsg(2) time. memfd objects additionally take a
+/// queue reference that the receiver consumes or releases.
+#[derive(Debug, Clone)]
+pub struct PassedFd {
+    pub owner: u64,
+    pub fd: usize,
+    pub target: crate::process::FdTarget,
+    pub path: [u8; 64],
+    pub path_len: usize,
+    pub flags: u32,
+}
+
+impl PassedFd {
+    /// Drop the queue reference held by an unconsumed SCM_RIGHTS entry.
+    pub fn release_queue_ref(&self) {
+        if let crate::process::FdTarget::MemFd(id) = self.target {
+            crate::ipc::memfd::release_fd(id);
+        }
+    }
+}
+
+fn release_queued_fds(entry: &mut SocketEntry) {
+    for passed in entry.rx_fds.drain(..) {
+        passed.release_queue_ref();
+    }
+}
+
 pub struct SocketEntry {
     pub domain: SockDomain,
     pub socktype: SockType,
@@ -84,6 +115,11 @@ pub struct SocketEntry {
     /// smoltcp socket handle (for AF_INET sockets that are backed by the
     /// TCP/IP stack).  `None` for Unix-domain or loopback-only sockets.
     pub smoltcp_handle: Option<SocketHandle>,
+    /// AF_UNIX filesystem path this socket is bound to (`sun_path`).
+    pub unix_path: Option<Vec<u8>>,
+    /// File descriptors passed via SCM_RIGHTS (queued for receiver)
+    pub rx_fds: alloc::vec::Vec<PassedFd>,
+    pub tx_fds: alloc::vec::Vec<PassedFd>,
 }
 
 impl SocketEntry {
@@ -102,6 +138,9 @@ impl SocketEntry {
             rx_buf: Vec::new(),
             rx_pos: 0,
             smoltcp_handle: None,
+            unix_path: None,
+            rx_fds: alloc::vec::Vec::new(),
+            tx_fds: alloc::vec::Vec::new(),
         }
     }
 }
@@ -126,12 +165,17 @@ impl SocketManager {
 
     pub fn remove(&mut self, pid: u64, fd: usize) {
         let key = (pid, fd);
-        if let Some(entry) = self.sockets.get(&key) {
-            if let Some(paired_key) = entry.paired {
-                if let Some(p) = self.sockets.get_mut(&paired_key) {
-                    p.state = SocketState::Closed;
-                    p.paired = None;
-                }
+        let paired = if let Some(entry) = self.sockets.get_mut(&key) {
+            release_queued_fds(entry);
+            entry.paired
+        } else {
+            None
+        };
+        if let Some(paired_key) = paired {
+            if let Some(p) = self.sockets.get_mut(&paired_key) {
+                p.state = SocketState::Closed;
+                p.paired = None;
+                release_queued_fds(p);
             }
         }
         self.sockets.remove(&key);
@@ -164,6 +208,32 @@ impl SocketManager {
         None
     }
 
+    /// Bytes waiting to be read on this socket, and whether the write side is
+    /// still connected. Returns `None` when the fd is not a socket.
+    pub fn socket_readiness(&self, pid: u64, fd: usize) -> Option<(usize, bool)> {
+        let entry = self.sockets.get(&(pid, fd))?;
+        let buffered = entry.rx_buf.len().saturating_sub(entry.rx_pos);
+        let peer_open = match entry.paired {
+            Some(key) => self
+                .sockets
+                .get(&key)
+                .map(|p| p.state != SocketState::Closed)
+                .unwrap_or(false),
+            None => entry.state != SocketState::Closed,
+        };
+        Some((buffered, peer_open))
+    }
+
+    /// Find the AF_UNIX listener bound to `path`.
+    pub fn find_unix_listener(&self, path: &[u8]) -> Option<SocketKey> {
+        for (key, entry) in &self.sockets {
+            if entry.state == SocketState::Listening && entry.unix_path.as_deref() == Some(path) {
+                return Some(*key);
+            }
+        }
+        None
+    }
+
     /// Find any listening socket (fallback when no port match).
     pub fn find_any_listener(&self) -> Option<SocketKey> {
         for (key, entry) in &self.sockets {
@@ -172,6 +242,67 @@ impl SocketManager {
             }
         }
         None
+    }
+
+    /// Register a filesystem-bound AF_UNIX listening socket without going
+    /// through a process fd table. Used by the in-kernel Wayland server.
+    pub fn create_unix_listener(
+        &mut self,
+        pid: u64,
+        slot: usize,
+        path: &[u8],
+    ) -> Option<SocketKey> {
+        if self
+            .sockets
+            .values()
+            .any(|e| e.state == SocketState::Listening && e.unix_path.as_deref() == Some(path))
+        {
+            return None;
+        }
+        self.create(pid, slot, 1, 1, 0);
+        let entry = self.get_mut(pid, slot)?;
+        entry.unix_path = Some(path.to_vec());
+        entry.state = SocketState::Listening;
+        Some((pid, slot))
+    }
+
+    /// Accept a pending AF_UNIX client. Returns `(accepted_key, client_key)`.
+    /// The accepted key is server-internal and does not need a process fd.
+    pub fn accept_unix(
+        &mut self,
+        listener: SocketKey,
+        server_pid: u64,
+        slot: usize,
+    ) -> Option<(SocketKey, SocketKey)> {
+        loop {
+            let client = self.get_mut(listener.0, listener.1)?.pending.pop()?;
+            // Client may have exited/closed while queued.
+            if self.sockets.get(&client).is_none() {
+                continue;
+            }
+            let accepted = (server_pid, slot);
+            self.create(server_pid, slot, 1, 1, 0);
+            {
+                let acc = self.get_mut(server_pid, slot)?;
+                acc.state = SocketState::Connected;
+                acc.paired = Some(client);
+            }
+            if let Some(c) = self.get_mut(client.0, client.1) {
+                c.state = SocketState::Connected;
+                c.paired = Some(accepted);
+                // Drain bytes the client wrote between connect() and accept():
+                // those were buffered on its tx_buf, and Linux delivers them to
+                // the accepted socket. Dropping them loses the first Wayland
+                // request.
+                let early = core::mem::take(&mut c.tx_buf);
+                if !early.is_empty() {
+                    if let Some(acc) = self.get_mut(server_pid, slot) {
+                        acc.rx_buf.extend_from_slice(&early);
+                    }
+                }
+            }
+            return Some((accepted, client));
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -229,7 +360,10 @@ impl SocketManager {
         new_fd: usize,
     ) -> Result<([u8; 4], u16), &'static str> {
         let (handle, port, local_addr) = {
-            let entry = self.sockets.get(&(pid, listen_fd)).ok_or("socket: bad fd")?;
+            let entry = self
+                .sockets
+                .get(&(pid, listen_fd))
+                .ok_or("socket: bad fd")?;
             if entry.state != SocketState::Listening {
                 return Err("EAGAIN");
             }
@@ -250,7 +384,9 @@ impl SocketManager {
             if !socket.is_active() || socket.state() != tcp::State::Established {
                 return Err("EAGAIN");
             }
-            let remote = socket.remote_endpoint().ok_or("socket: no remote endpoint")?;
+            let remote = socket
+                .remote_endpoint()
+                .ok_or("socket: no remote endpoint")?;
             let addr = match remote.addr {
                 IpAddress::Ipv4(ip) => ip.0,
             };
@@ -271,7 +407,10 @@ impl SocketManager {
         // 2. Update SocketEntries
         // Note: The new_fd was already created by the ABI layer calling create().
         // We just need to update it with the established handle and remote info.
-        let new_entry = self.sockets.get_mut(&(pid, new_fd)).ok_or("socket: bad new_fd")?;
+        let new_entry = self
+            .sockets
+            .get_mut(&(pid, new_fd))
+            .ok_or("socket: bad new_fd")?;
         new_entry.smoltcp_handle = Some(handle);
         new_entry.state = SocketState::Connected;
         new_entry.local_addr = Some(local_addr);
@@ -424,9 +563,7 @@ impl SocketManager {
             let handle = stack.add_udp_socket(SMOLTCP_UDP_BUF_SIZE, SMOLTCP_UDP_BUF_SIZE);
             {
                 let socket = stack.sockets.get_mut::<udp::Socket>(handle);
-                socket
-                    .bind(port)
-                    .map_err(|_| "socket: UDP bind failed")?;
+                socket.bind(port).map_err(|_| "socket: UDP bind failed")?;
             }
 
             drop(stack_guard);
@@ -456,9 +593,7 @@ impl SocketManager {
         if entry.state != SocketState::Connected {
             return Err("socket: not connected");
         }
-        let handle = entry
-            .smoltcp_handle
-            .ok_or("socket: no smoltcp handle")?;
+        let handle = entry.smoltcp_handle.ok_or("socket: no smoltcp handle")?;
 
         let mut stack_guard = super::stack::TCPIP.lock();
         let stack = stack_guard
@@ -481,20 +616,13 @@ impl SocketManager {
     ///
     /// Returns the number of bytes read into `buf`.  Returns 0 when the
     /// remote end has closed the connection gracefully.
-    pub fn tcp_recv(
-        &mut self,
-        pid: u64,
-        fd: usize,
-        buf: &mut [u8],
-    ) -> Result<usize, &'static str> {
+    pub fn tcp_recv(&mut self, pid: u64, fd: usize, buf: &mut [u8]) -> Result<usize, &'static str> {
         let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
 
         if entry.state != SocketState::Connected {
             return Err("socket: not connected");
         }
-        let handle = entry
-            .smoltcp_handle
-            .ok_or("socket: no smoltcp handle")?;
+        let handle = entry.smoltcp_handle.ok_or("socket: no smoltcp handle")?;
 
         let mut stack_guard = super::stack::TCPIP.lock();
         let stack = stack_guard
@@ -618,9 +746,7 @@ impl SocketManager {
         if entry.socktype != SockType::Dgram {
             return Err("socket: not SOCK_DGRAM");
         }
-        let handle = entry
-            .smoltcp_handle
-            .ok_or("socket: UDP socket not bound")?;
+        let handle = entry.smoltcp_handle.ok_or("socket: UDP socket not bound")?;
 
         let mut stack_guard = super::stack::TCPIP.lock();
         let stack = stack_guard
@@ -684,10 +810,15 @@ impl SocketManager {
         }
 
         // Handle loopback socket pair clean-up (existing behaviour).
-        if let Some(paired) = entry.paired {
+        let paired = {
+            release_queued_fds(entry);
+            entry.paired
+        };
+        if let Some(paired) = paired {
             if let Some(p) = self.sockets.get_mut(&paired) {
                 p.state = SocketState::Closed;
                 p.paired = None;
+                release_queued_fds(p);
             }
         }
 

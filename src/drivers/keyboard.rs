@@ -1,11 +1,11 @@
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use lazy_static::lazy_static;
-use pc_keyboard::{layouts, DecodedKey, HandleControl, KeyCode, Keyboard, ScancodeSet1};
+use pc_keyboard::{DecodedKey, HandleControl, KeyCode, Keyboard, ScancodeSet1, layouts};
 /// Keyboard input ring buffer for ZiqaKernel
 ///
 /// The keyboard ISR pushes raw scancodes here.
 /// sys_read(stdin) drains decoded characters from this buffer.
 use spin::Mutex;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 const BUF_CAP: usize = 256;
 
@@ -55,7 +55,8 @@ static ECHO_ENABLED: Mutex<bool> = Mutex::new(true);
 
 /// Global flag for Ctrl+C interruption.
 /// Set when 0x03 is received, cleared by the consumer.
-pub static CTRL_C_PRESSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static CTRL_C_PRESSED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Packed key event for compositor polling.
 /// Bits 0-7:   KeyCode variant as u8 (0 = no pending event)
@@ -64,8 +65,8 @@ pub static CTRL_C_PRESSED: core::sync::atomic::AtomicBool = core::sync::atomic::
 pub static COMPOSITOR_KEY_EVENT: AtomicU32 = AtomicU32::new(0);
 
 pub const MOD_SHIFT: u8 = 1;
-pub const MOD_CTRL:  u8 = 2;
-pub const MOD_ALT:   u8 = 4;
+pub const MOD_CTRL: u8 = 2;
+pub const MOD_ALT: u8 = 4;
 pub const MOD_SUPER: u8 = 8;
 
 /// Current modifier state — updated by ISR, peeked (not consumed) by compositor.
@@ -166,7 +167,7 @@ pub fn init() {
     };
     if cfg!(feature = "orbital") || cfg!(feature = "you-shell-checkpoint") {
         config |= 0x01; // IRQ1 enabled: PS/2 keys delivered via IRQ1 (Orbital
-                         // compositor, or the you-shell checkpoint's IRQ-driven loop).
+    // compositor, or the you-shell checkpoint's IRQ-driven loop).
     } else {
         config &= !0x01; // Text shell path polls PS/2 from read_stdin().
     }
@@ -183,7 +184,7 @@ pub fn init() {
 
     // Enable keyboard scanning
     write_controller_data(0xF4);
-    
+
     // Poll the output-buffer bit directly here. Calling read_controller_data()
     // in this loop would perform a full timeout wait on every iteration when
     // no ACK arrives, stretching boot into a long apparent hang.
@@ -249,6 +250,10 @@ pub fn push_scancode(scancode: u8) {
 
         // For orbclient format, scancode is always the make scancode (bit 7 = release flag)
         let make_scancode = scancode & 0x7F;
+        // Feed the evdev node for Linux userspace (libinput/Hyprland).
+        // Fires for every transition, including releases that
+        // process_keyevent decodes to None.
+        crate::drivers::evdev::keyboard_keycode(key_code, make_scancode as u16, pressed);
         if let Some(key) = kb.process_keyevent(key_event) {
             match key {
                 DecodedKey::Unicode(c) => {
@@ -279,7 +284,11 @@ pub fn push_scancode(scancode: u8) {
                             if route_ps2_to_kernel_shell() {
                                 store_compositor_key(key_code as u8, 0);
                             }
-                            crate::scheme::input_bridge::push_key_event(make_scancode, '\0', pressed);
+                            crate::scheme::input_bridge::push_key_event(
+                                make_scancode,
+                                '\0',
+                                pressed,
+                            );
                             return;
                         }
                     };
@@ -293,6 +302,12 @@ pub fn push_scancode(scancode: u8) {
                     crate::scheme::input_bridge::push_key_event(make_scancode, '\0', pressed);
                 }
             }
+        } else {
+            // pc-keyboard's process_keyevent decodes to None for every
+            // KeyState::Up (and SingleShot) — but consumers still need the
+            // release: Orbital clears Super/overlays and modifier state on
+            // key-up, so dropping it leaves the shortcuts OSD stuck on.
+            crate::scheme::input_bridge::push_key_event(make_scancode, '\0', pressed);
         }
     }
 }

@@ -119,7 +119,9 @@ impl EventQueue {
             queue: WaitQueue::new(),
         }
     }
-    pub fn owner(&self) -> Pid { self.owner }
+    pub fn owner(&self) -> Pid {
+        self.owner
+    }
 
     /// Push an event into the queue, waking any blocked reader.
     pub fn trigger(&self, event: IoEvent) {
@@ -179,13 +181,7 @@ pub fn get_queue(id: u64) -> Option<Arc<EventQueue>> {
 
 /// Register interest: when `scheme:number` produces events matching `flags`,
 /// deliver an [`IoEvent`] into queue `queue_id` with the given `data` cookie.
-pub fn register(
-    scheme: &str,
-    number: u64,
-    queue_id: u64,
-    flags: u64,
-    data: u64,
-) {
+pub fn register(scheme: &str, number: u64, queue_id: u64, flags: u64, data: u64) {
     let key = (String::from(scheme), number);
     let entry = RegEntry {
         queue_id,
@@ -193,17 +189,13 @@ pub fn register(
         data,
     };
     REGISTRY.lock().entry(key.clone()).or_default().push(entry);
-    
+
     // Sync with the scheme to trigger immediately if already ready
-    let ready_flags = {
-        let registry = crate::scheme::SCHEME_REGISTRY.lock();
-        if let Some(s) = registry.get(scheme) {
-            s.fevent(number as usize, flags as usize).unwrap_or(0) as u64
-        } else {
-            0
-        }
-    };
-    
+    let source = crate::scheme::SCHEME_REGISTRY.lock().get(scheme);
+    let ready_flags = source
+        .map(|s| s.fevent(number as usize, flags as usize).unwrap_or(0) as u64)
+        .unwrap_or(0);
+
     if ready_flags > 0 {
         trigger(scheme, number, ready_flags);
     }

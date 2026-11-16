@@ -15,8 +15,12 @@
 
 use crate::abi::syscall::SyscallContext;
 use crate::abi::{AbiError, AbiPlugin};
+use crate::fs::vfs::VfsHandle;
 use crate::println;
 use crate::process::{AbiKind, Process};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Redox syscall numbers (from Redox kernel syscall crate)
 mod nr {
@@ -27,7 +31,9 @@ mod nr {
     pub const SYS_READ: u64 = 0x2200_0003;
     pub const SYS_WRITE: u64 = 0x2100_0004;
     pub const SYS_OPENAT: u64 = 0x1010_0007;
+    pub const SYS_OPENAT_INTO2: u64 = 0x1010_03da;
     pub const SYS_DUP: u64 = 0x2010_0029;
+    pub const SYS_DUP_INTO: u64 = 0x2010_03dc;
     pub const SYS_FCNTL: u64 = 0x2000_0037;
     pub const SYS_FUNMAP: u64 = 0x2000_005c;
     pub const SYS_CALL: u64 = 0x2300_ca11;
@@ -75,10 +81,9 @@ impl AbiPlugin for RedoxAbiPlugin {
             let buf_addr = ctx.args[1];
             let buf_len = ctx.args[2] as usize;
 
-            let path = ctx.process.fds.path_of(fd);
+            let path = fd_path(ctx, fd);
             match path {
-                Some(p) => {
-                    let path_str = core::str::from_utf8(p).unwrap_or("");
+                Some(path_str) => {
                     let display_path = b"orbital:/1280/960";
                     let bytes = if path_str == "orbital:99.0" {
                         display_path.as_slice()
@@ -94,16 +99,15 @@ impl AbiPlugin for RedoxAbiPlugin {
             }
         }
         match ctx.number {
-            nr::SYS_CLOSE if is_ziqa_pseudo_fd(ctx.args[0] as usize) => return Ok(0),
-            nr::SYS_CLOSE => return delegate_linux_number(ctx, crate::abi::linux::nr::SYS_CLOSE),
-            nr::SYS_READ if is_ziqa_pseudo_fd(ctx.args[0] as usize) => return Ok(0),
-            nr::SYS_READ => return delegate_linux_number(ctx, crate::abi::linux::nr::SYS_READ),
+            nr::SYS_CLOSE => return handle_close(ctx),
+            nr::SYS_READ => return handle_read(ctx),
             nr::SYS_WRITE => return handle_write(ctx),
             nr::SYS_FUNMAP => return delegate_linux_number(ctx, crate::abi::linux::nr::SYS_MUNMAP),
             nr::SYS_DUP => return handle_dup(ctx),
+            nr::SYS_DUP_INTO => return handle_dup_into(ctx),
             nr::SYS_FCNTL => return handle_fcntl(ctx),
             nr::SYS_CALL => return handle_sys_call(ctx),
-            nr::SYS_OPENAT => return handle_openat(ctx),
+            nr::SYS_OPENAT | nr::SYS_OPENAT_INTO2 => return handle_openat(ctx),
             240 => return delegate_linux_number(ctx, crate::abi::linux::nr::SYS_FUTEX),
             162 => return delegate_linux_number(ctx, crate::abi::linux::nr::SYS_NANOSLEEP),
             265 => return delegate_linux_number(ctx, crate::abi::linux::nr::SYS_CLOCK_GETTIME),
@@ -169,6 +173,7 @@ fn delegate_linux_number(ctx: &mut SyscallContext, linux_number: u64) -> Result<
 }
 
 const ERR_EBADF: i64 = 9;
+const ERR_ENOENT: i64 = 2;
 const ERR_ENOMEM: i64 = 12;
 const ERR_EFAULT: i64 = 14;
 const ERR_EEXIST: i64 = 17;
@@ -185,11 +190,97 @@ const F_DUPFD_CLOEXEC: usize = 1030;
 const REDOX_MAP_PROT_EXEC: usize = 0x0001_0000;
 const REDOX_MAP_PROT_WRITE: usize = 0x0002_0000;
 const REDOX_MAP_PROT_READ: usize = 0x0004_0000;
-const ZIQA_MAGIC_FD: usize = 0x7a69;
+
+/// Redox upper-fd table tag (redox_syscall `UPPER_FDTBL_TAG`).
+pub(crate) const REDOX_UPPER_FDTBL_TAG: usize = 1usize << (usize::BITS - 2);
+pub(crate) const ZIQA_PROC_FD: usize = 0x7a69;
+pub(crate) const ZIQA_THR_FD: usize = 0x7a6a;
+pub(crate) const ZIQA_FILETABLE_FD: usize = 0x7a72;
 const ZIQA_REGS_ENV_FD: usize = 0x7a70;
 const ZIQA_SIGACTIONS_FD: usize = 0x7a71;
 const REDOX_MAP_FIXED: usize = 0x0004;
 const REDOX_MAP_SIZE: usize = core::mem::size_of::<usize>() * 4;
+
+#[derive(Clone)]
+enum UpperFdKind {
+    /// Behaves like another (untagged) fd: pseudo fd or posix fd alias.
+    Alias(usize),
+    /// Owned VFS handle opened through `openat_into_upper`.
+    Vfs(VfsHandle),
+}
+
+#[derive(Clone)]
+struct UpperFdInfo {
+    kind: UpperFdKind,
+    path: Vec<u8>,
+}
+
+lazy_static::lazy_static! {
+    static ref UPPER_FDS: spin::Mutex<BTreeMap<(u64, usize), UpperFdInfo>> =
+        spin::Mutex::new(BTreeMap::new());
+    static ref FILETABLE_SERVED: spin::Mutex<alloc::collections::BTreeSet<u64>> =
+        spin::Mutex::new(alloc::collections::BTreeSet::new());
+}
+
+#[inline]
+fn is_upper_fd(fd: usize) -> bool {
+    fd & REDOX_UPPER_FDTBL_TAG != 0
+}
+
+#[inline]
+fn strip_upper_tag(fd: usize) -> usize {
+    fd & !REDOX_UPPER_FDTBL_TAG
+}
+
+fn upper_info(pid: u64, fd: usize) -> Option<UpperFdInfo> {
+    UPPER_FDS.lock().get(&(pid, fd)).cloned()
+}
+
+fn remember_upper_fd(pid: u64, fd: usize, kind: UpperFdKind, path: &[u8]) {
+    if is_upper_fd(fd) {
+        UPPER_FDS.lock().insert(
+            (pid, fd),
+            UpperFdInfo {
+                kind,
+                path: path.to_vec(),
+            },
+        );
+    }
+}
+
+fn forget_upper_fd(pid: u64, fd: usize) -> Option<UpperFdInfo> {
+    UPPER_FDS.lock().remove(&(pid, fd))
+}
+
+/// Resolve an fd argument to the kernel-side fd used for normal I/O.
+/// Tagged pseudo auxv fds (proc/thread/filetable) resolve to their pseudo id;
+/// upper fds backed by a VFS handle stay tagged so callers can route them.
+fn effective_fd(pid: u64, fd: usize) -> usize {
+    if !is_upper_fd(fd) {
+        return fd;
+    }
+    match upper_info(pid, fd).map(|info| info.kind) {
+        Some(UpperFdKind::Alias(alias)) => alias,
+        Some(UpperFdKind::Vfs(_)) => fd,
+        None => strip_upper_tag(fd),
+    }
+}
+
+/// Path associated with an fd for `openat` joins and `fpath`.
+fn fd_path(ctx: &SyscallContext, fd: usize) -> Option<String> {
+    let pid = ctx.process.pid.0;
+    if is_upper_fd(fd) {
+        if let Some(info) = upper_info(pid, fd) {
+            return Some(String::from_utf8_lossy(&info.path).into_owned());
+        }
+    }
+    let eff = effective_fd(pid, fd);
+    ctx.process
+        .fds
+        .path_of(eff)
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        .map(String::from)
+}
 
 #[derive(Clone, Copy)]
 struct RedoxMap {
@@ -236,7 +327,73 @@ fn read_user_u64(addr: u64) -> Result<u64, u64> {
     Ok(u64::from_ne_bytes(raw))
 }
 
+fn handle_filetable_call(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    // FileTableVerb: Close=1, Dup2=2, Resize=4, Refresh=5, Move=6, Swap=7.
+    // The kernel fd table is authoritative; the userspace filetable is only a
+    // cache. Refresh/Resize/Swap are no-ops; Dup2/Move alias the source fd.
+    let verb = match read_user_u64(ctx.args[4]) {
+        Ok(verb) => verb,
+        Err(errno) => return Ok(errno),
+    };
+    if verb != 2 && verb != 6 {
+        return Ok(0);
+    }
+
+    let pid = ctx.process.pid.0;
+    let src = match read_user_u64(ctx.args[1]) {
+        Ok(v) => v as usize,
+        Err(errno) => return Ok(errno),
+    };
+    let dst = match read_user_u64(ctx.args[1] + 8) {
+        Ok(v) => v as usize,
+        Err(errno) => return Ok(errno),
+    };
+
+    if is_upper_fd(dst) {
+        if is_upper_fd(src) {
+            if let Some(info) = upper_info(pid, src) {
+                remember_upper_fd(pid, dst, info.kind, &info.path);
+                return Ok(0);
+            }
+        }
+        let eff = effective_fd(pid, src);
+        if is_ziqa_pseudo_fd(eff) {
+            remember_upper_fd(pid, dst, UpperFdKind::Alias(eff), &[]);
+            return Ok(0);
+        }
+        if let Some(handle) = ctx.process.get_vfs_handle(eff) {
+            let path = fd_path(ctx, eff).unwrap_or_default().into_bytes();
+            remember_upper_fd(pid, dst, UpperFdKind::Vfs(handle), &path);
+            if verb == 6 {
+                // Move: the posix source is gone from the userspace table.
+                ctx.process.fds.close(eff);
+            }
+            return Ok(0);
+        }
+        let path = fd_path(ctx, eff).unwrap_or_default().into_bytes();
+        remember_upper_fd(pid, dst, UpperFdKind::Alias(eff), &path);
+        return Ok(0);
+    }
+
+    // dst is a posix fd.
+    if is_ziqa_pseudo_fd(effective_fd(pid, src)) {
+        return Ok(0);
+    }
+    let eff = effective_fd(pid, src);
+    let _ = ctx.process.fds.dup(eff, Some(dst));
+    Ok(0)
+}
+
 fn handle_sys_call(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let call_fd = strip_upper_tag(ctx.args[0] as usize);
+    if call_fd == ZIQA_FILETABLE_FD {
+        return handle_filetable_call(ctx);
+    }
+    if call_fd == ZIQA_THR_FD {
+        // ThreadCall::SyncSigTctl / SignalThread are userspace signal state only.
+        return Ok(0);
+    }
+
     let metadata_count = (ctx.args[3] as usize) & 0xff;
     let metadata_ptr = ctx.args[4];
     if metadata_count == 0 {
@@ -261,10 +418,12 @@ fn handle_sys_call(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
         // ProcCall::Getppid
         12 => Ok(ctx.process.parent),
-        // ProcCall::SetResugid, Setpgid, Getsid, Setsid, DisableSetpgid, priority.
-        // ponytail: Orbital only needs these as successful no-ops until ZiqaKernel
-        // grows a real Redox proc scheme.
-        0 | 4 | 5 | 6 | 7 | 10 | 14 | 16 | 17 => Ok(0),
+        // ProcCall::Setrens, Waitpgid, SetResugid, Setpgid, Getsid, Setsid,
+        // Kill, Sigq, SyncSigPctl, Sigdeq, DisableSetpgid, credentials,
+        // priority, terminal control, rlimit.
+        // ponytail: Orbital only needs these as successful no-ops until
+        // ZiqaKernel grows a real Redox proc scheme.
+        0 | 1 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => Ok(0),
         _ => Ok(neg_errno(ERR_EINVAL)),
     }
 }
@@ -311,10 +470,139 @@ fn redox_map_flags_to_region_flags(flags: usize) -> crate::memory::paging::Memor
 }
 
 fn is_ziqa_pseudo_fd(fd: usize) -> bool {
-    fd == ZIQA_MAGIC_FD || fd == ZIQA_REGS_ENV_FD || fd == ZIQA_SIGACTIONS_FD
+    fd == ZIQA_PROC_FD
+        || fd == ZIQA_THR_FD
+        || fd == ZIQA_FILETABLE_FD
+        || fd == ZIQA_REGS_ENV_FD
+        || fd == ZIQA_SIGACTIONS_FD
+}
+
+fn upper_vfs_handle(pid: u64, fd: usize) -> Option<VfsHandle> {
+    if !is_upper_fd(fd) {
+        return None;
+    }
+    match upper_info(pid, fd).map(|info| info.kind) {
+        Some(UpperFdKind::Vfs(handle)) => Some(handle),
+        _ => None,
+    }
+}
+
+fn handle_upper_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as usize;
+    let handle = match upper_vfs_handle(ctx.process.pid.0, fd) {
+        Some(handle) => handle,
+        None => return Ok(neg_errno(ERR_EBADF)),
+    };
+    let len = ctx.args[2] as usize;
+    let mut buf = alloc::vec![0u8; len];
+    let n = crate::fs::vfs::VFS
+        .read()
+        .read_handle(&handle, &mut buf, 0)
+        .map_err(|e| {
+            AbiError::Other(match e {
+                AbiError::Other(s) => s,
+                _ => "EIO",
+            })
+        })?;
+    crate::abi::usercopy::UserSliceWo::wo(ctx.args[1], n)?.copy_from_slice(&buf[..n])?;
+    Ok(n as u64)
+}
+
+fn handle_upper_write(ctx: &mut SyscallContext, handle: &VfsHandle) -> Result<u64, AbiError> {
+    let len = ctx.args[2] as usize;
+    let mut buf = alloc::vec![0u8; len];
+    crate::abi::usercopy::UserSliceRo::ro(ctx.args[1], len)?.copy_to_slice(&mut buf)?;
+    crate::fs::vfs::VFS
+        .read()
+        .write_handle(handle, &buf, 0)
+        .map(|n| n as u64)
+        .map_err(|e| {
+            AbiError::Other(match e {
+                AbiError::Other(s) => s,
+                _ => "EIO",
+            })
+        })
+}
+
+fn filetable_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let pid = ctx.process.pid.0;
+    {
+        let mut served = FILETABLE_SERVED.lock();
+        if !served.insert(pid) {
+            return Ok(0);
+        }
+    }
+    let len = ((ctx.args[2] as usize).min(24)) / 8 * 8;
+    if len == 0 {
+        return Ok(0);
+    }
+    let mut buf = [0u8; 24];
+    for (i, slot) in buf.chunks_exact_mut(8).enumerate() {
+        slot.copy_from_slice(&(i as u64).to_ne_bytes());
+    }
+    crate::abi::usercopy::UserSliceWo::wo(ctx.args[1], len)?.copy_from_slice(&buf[..len])?;
+    Ok(len as u64)
+}
+
+fn handle_pseudo_read(ctx: &mut SyscallContext, fd: usize) -> Result<u64, AbiError> {
+    if fd == ZIQA_FILETABLE_FD {
+        return filetable_read(ctx);
+    }
+    Ok(0)
+}
+
+fn handle_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let raw_fd = ctx.args[0] as usize;
+    if is_upper_fd(raw_fd) {
+        match upper_info(ctx.process.pid.0, raw_fd).map(|info| info.kind) {
+            Some(UpperFdKind::Alias(alias)) => {
+                ctx.args[0] = alias as u64;
+                return handle_read(ctx);
+            }
+            Some(UpperFdKind::Vfs(_)) => return handle_upper_read(ctx),
+            None => ctx.args[0] = strip_upper_tag(raw_fd) as u64,
+        }
+    }
+    let fd = effective_fd(ctx.process.pid.0, ctx.args[0] as usize);
+    if is_ziqa_pseudo_fd(fd) {
+        return handle_pseudo_read(ctx, fd);
+    }
+    ctx.args[0] = fd as u64;
+    delegate_linux_number(ctx, crate::abi::linux::nr::SYS_READ)
+}
+
+fn handle_close(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let raw_fd = ctx.args[0] as usize;
+    let pid = ctx.process.pid.0;
+    if is_upper_fd(raw_fd) {
+        if let Some(info) = forget_upper_fd(pid, raw_fd) {
+            if let UpperFdKind::Vfs(handle) = info.kind {
+                let _ = crate::fs::vfs::VFS.read().close_handle(&handle);
+            }
+        }
+        return Ok(0);
+    }
+    let fd = effective_fd(pid, raw_fd);
+    if is_ziqa_pseudo_fd(fd) {
+        return Ok(0);
+    }
+    ctx.args[0] = fd as u64;
+    delegate_linux_number(ctx, crate::abi::linux::nr::SYS_CLOSE)
 }
 
 fn handle_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let raw_fd = ctx.args[0] as usize;
+    if is_upper_fd(raw_fd) {
+        let pid = ctx.process.pid.0;
+        match upper_info(pid, raw_fd).map(|info| info.kind) {
+            Some(UpperFdKind::Alias(alias)) => {
+                ctx.args[0] = alias as u64;
+                return handle_write(ctx);
+            }
+            Some(UpperFdKind::Vfs(handle)) => return handle_upper_write(ctx, &handle),
+            None => ctx.args[0] = strip_upper_tag(raw_fd) as u64,
+        }
+    }
     let fd = ctx.args[0] as usize;
     let count = ctx.args[2];
     #[cfg(feature = "redox-debug")]
@@ -341,26 +629,46 @@ fn handle_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
         return Ok(count);
     }
-    if fd <= 2 || fd == ZIQA_MAGIC_FD || fd == ZIQA_REGS_ENV_FD || fd == ZIQA_SIGACTIONS_FD {
+    if fd <= 2 || is_ziqa_pseudo_fd(fd) {
         return Ok(count);
     }
     delegate_linux_number(ctx, crate::abi::linux::nr::SYS_WRITE)
 }
 
+fn dup_buf_alias(buf: &[u8]) -> Option<usize> {
+    if buf == b"regs/env" {
+        Some(ZIQA_REGS_ENV_FD)
+    } else if buf == b"sighandler" || buf == b"sigactions" {
+        Some(ZIQA_SIGACTIONS_FD)
+    } else if buf == b"filetable" || buf == b"current-filetable" {
+        Some(ZIQA_FILETABLE_FD)
+    } else {
+        None
+    }
+}
+
 fn handle_dup(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let raw_fd = ctx.args[0] as usize;
+    if is_upper_fd(raw_fd) {
+        match upper_info(ctx.process.pid.0, raw_fd).map(|info| info.kind) {
+            Some(UpperFdKind::Alias(alias)) => {
+                ctx.args[0] = alias as u64;
+                return handle_dup(ctx);
+            }
+            Some(UpperFdKind::Vfs(_)) => return Ok(neg_errno(ERR_EBADF)),
+            None => ctx.args[0] = strip_upper_tag(raw_fd) as u64,
+        }
+    }
     let fd = ctx.args[0] as usize;
-    if fd == ZIQA_MAGIC_FD || fd == ZIQA_REGS_ENV_FD || fd == ZIQA_SIGACTIONS_FD {
+    if is_ziqa_pseudo_fd(fd) {
         return Ok(fd as u64);
     }
     if fd < 3 && ctx.args[2] != 0 {
         let len = (ctx.args[2] as usize).min(32);
         let mut path = [0u8; 32];
         crate::abi::usercopy::UserSliceRo::ro(ctx.args[1], len)?.copy_to_slice(&mut path[..len])?;
-        if &path[..len] == b"regs/env" {
-            return Ok(ZIQA_REGS_ENV_FD as u64);
-        }
-        if &path[..len] == b"sigactions" {
-            return Ok(ZIQA_SIGACTIONS_FD as u64);
+        if let Some(alias) = dup_buf_alias(&path[..len]) {
+            return Ok(alias as u64);
         }
         return Ok(fd as u64);
     }
@@ -370,10 +678,73 @@ fn handle_dup(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
 }
 
+fn handle_dup_into(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let raw_fd = ctx.args[0] as usize;
+    let out = ctx.args[3] as usize;
+    let pid = ctx.process.pid.0;
+
+    // Duplicating an upper VFS fd into another upper fd clones the handle.
+    if is_upper_fd(raw_fd) {
+        if let Some(UpperFdKind::Vfs(handle)) = upper_info(pid, raw_fd).map(|info| info.kind) {
+            if is_upper_fd(out) {
+                let path = fd_path(ctx, raw_fd).unwrap_or_default().into_bytes();
+                remember_upper_fd(pid, out, UpperFdKind::Vfs(handle), &path);
+                return Ok(out as u64);
+            }
+            return Ok(neg_errno(ERR_EBADF));
+        }
+    }
+
+    let fd = effective_fd(pid, raw_fd);
+    let buf_len = (ctx.args[2] as usize).min(32);
+    let mut buf = [0u8; 32];
+    if buf_len > 0 {
+        crate::abi::usercopy::UserSliceRo::ro(ctx.args[1], buf_len)?
+            .copy_to_slice(&mut buf[..buf_len])?;
+    }
+
+    let pseudo_alias = dup_buf_alias(&buf[..buf_len]).or(if is_ziqa_pseudo_fd(fd) {
+        Some(fd)
+    } else {
+        None
+    });
+
+    if let Some(alias) = pseudo_alias {
+        if is_upper_fd(out) {
+            remember_upper_fd(pid, out, UpperFdKind::Alias(alias), &buf[..buf_len]);
+        }
+        return Ok(out as u64);
+    }
+
+    if is_upper_fd(out) {
+        let path = fd_path(ctx, fd).unwrap_or_default().into_bytes();
+        remember_upper_fd(pid, out, UpperFdKind::Alias(fd), &path);
+        return Ok(out as u64);
+    }
+
+    match ctx.process.fds.dup(fd, Some(out)) {
+        Some(_) => Ok(out as u64),
+        None => Ok(neg_errno(ERR_EBADF)),
+    }
+}
+
 fn handle_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx.args[0] as usize;
+    let raw_fd = ctx.args[0] as usize;
     let cmd = ctx.args[1] as usize;
     let arg = ctx.args[2] as usize;
+
+    if is_upper_fd(raw_fd) {
+        let pid = ctx.process.pid.0;
+        match upper_info(pid, raw_fd).map(|info| info.kind) {
+            Some(UpperFdKind::Alias(alias)) => {
+                ctx.args[0] = alias as u64;
+                return handle_fcntl(ctx);
+            }
+            Some(UpperFdKind::Vfs(_)) => return Ok(0),
+            None => ctx.args[0] = strip_upper_tag(raw_fd) as u64,
+        }
+    }
+    let fd = effective_fd(ctx.process.pid.0, ctx.args[0] as usize);
 
     if is_ziqa_pseudo_fd(fd) {
         return Ok(0);
@@ -445,6 +816,13 @@ fn map_redox_anonymous(ctx: &mut SyscallContext, map: RedoxMap) -> Result<u64, A
         }
     };
 
+    // Kernel heap sits below USER_ADDR_MAX; never let a user VMA claim it.
+    let heap_start = crate::memory::heap::HEAP_START as u64;
+    let heap_end = heap_start + crate::memory::heap::HEAP_SIZE as u64;
+    if (base.as_u64()) < heap_end && (base.as_u64() + size as u64) > heap_start {
+        return Ok(neg_errno(ERR_ENOMEM));
+    }
+
     ctx.process.mmap_bump = core::cmp::max(ctx.process.mmap_bump, base.as_u64() + size as u64);
     let region_flags = redox_map_flags_to_region_flags(map.flags);
     let page_flags = crate::memory::paging::region_flags_to_page_flags(&region_flags);
@@ -468,10 +846,54 @@ fn map_redox_anonymous(ctx: &mut SyscallContext, map: RedoxMap) -> Result<u64, A
         file_path: None,
         file_offset: map.offset as u64,
         file_size: 0,
+        memfd: None,
         bco_hook: None,
     });
 
     Ok(base.as_u64())
+}
+
+fn translate_open_path(ctx: &SyscallContext, dirfd: usize, path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/scheme/") {
+        return match rest.find('/') {
+            Some(pos) => {
+                let mut out = String::from(&rest[..pos]);
+                out.push(':');
+                out.push_str(&rest[pos + 1..]);
+                out
+            }
+            None => {
+                let mut out = String::from(rest);
+                out.push(':');
+                out
+            }
+        };
+    }
+    if path.contains(':') || path.starts_with('/') {
+        return String::from(path);
+    }
+
+    match fd_path(ctx, dirfd) {
+        Some(base) if base.contains(':') => {
+            if base.ends_with(':') {
+                let mut out = base;
+                out.push_str(path);
+                out
+            } else {
+                let mut out = base;
+                out.push('/');
+                out.push_str(path);
+                out
+            }
+        }
+        Some(base) if !base.is_empty() => {
+            let mut out = base;
+            out.push('/');
+            out.push_str(path);
+            out
+        }
+        _ => String::from(path),
+    }
 }
 
 fn handle_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
@@ -483,33 +905,44 @@ fn handle_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         return Err(AbiError::PermissionDenied);
     }
 
+    let into2 = ctx.number == nr::SYS_OPENAT_INTO2;
+    let dirfd = ctx.args[0] as usize;
     let path_ptr = ctx.args[1];
-    let path_len = ctx.args[2] as usize;
+    let raw_len = ctx.args[2] as usize;
+    let path_len = if into2 { raw_len & 0xffff } else { raw_len };
+    let flags = ctx.args[3] as usize;
+    let out = if into2 {
+        Some(ctx.args[4] as usize)
+    } else {
+        None
+    };
     if path_len > 4096 {
         return Err(AbiError::Other("EINVAL"));
     }
-    let flags = ctx.args[3] as usize;
     let mut path_buf = alloc::vec![0u8; path_len];
     crate::abi::usercopy::UserSliceRo::ro(path_ptr, path_len)?.copy_to_slice(&mut path_buf)?;
     let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
+    let translated_path = translate_open_path(ctx, dirfd, path_str);
+    let pid = ctx.process.pid.0;
 
-    let translated_path = if let Some(rest) = path_str.strip_prefix("/scheme/") {
-        match rest.find('/') {
-            Some(pos) => {
-                let mut path = alloc::string::String::from(&rest[..pos]);
-                path.push(':');
-                path.push_str(&rest[pos + 1..]);
-                path
-            }
-            None => {
-                let mut path = alloc::string::String::from(rest);
-                path.push(':');
-                path
-            }
+    // openat_into_upper: keep a VFS handle in the upper-fd map so posix fd
+    // numbering is not disturbed by hidden kernel fds.
+    if let Some(out_fd) = out {
+        if is_upper_fd(out_fd) {
+            return match crate::fs::vfs::VFS.read().open(&translated_path, flags) {
+                Ok(handle) => {
+                    remember_upper_fd(
+                        pid,
+                        out_fd,
+                        UpperFdKind::Vfs(handle),
+                        translated_path.as_bytes(),
+                    );
+                    Ok(out_fd as u64)
+                }
+                Err(_) => Ok(neg_errno(ERR_ENOENT)),
+            };
         }
-    } else {
-        alloc::string::String::from(path_str)
-    };
+    }
 
     if let Some(result) = crate::fs::vfs::VFS
         .read()
@@ -517,12 +950,20 @@ fn handle_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     {
         return match result {
             Ok(id) => {
-                let fd = ctx
-                    .process
-                    .fds
-                    .alloc_scheme(translated_path.as_bytes(), flags as u32, id)
-                    .ok_or(AbiError::Other("EMFILE"))?;
-                Ok(fd as u64)
+                let fd = match out {
+                    Some(out_fd) => ctx.process.fds.alloc_scheme_at(
+                        out_fd,
+                        translated_path.as_bytes(),
+                        flags as u32,
+                        id,
+                    ),
+                    None => {
+                        ctx.process
+                            .fds
+                            .alloc_scheme(translated_path.as_bytes(), flags as u32, id)
+                    }
+                };
+                fd.ok_or(AbiError::Other("EMFILE")).map(|fd| fd as u64)
             }
             Err(err) => Err(err),
         };
@@ -533,21 +974,32 @@ fn handle_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         .read_raw(&translated_path, &mut [0u8; 1], 0)
         .is_ok()
     {
-        let fd = ctx
-            .process
-            .fds
-            .alloc_file(translated_path.as_bytes(), flags as u32)
-            .ok_or(AbiError::Other("EMFILE"))?;
-        return Ok(fd as u64);
+        let fd = match out {
+            Some(out_fd) => {
+                ctx.process
+                    .fds
+                    .alloc_file_at(out_fd, translated_path.as_bytes(), flags as u32)
+            }
+            None => ctx
+                .process
+                .fds
+                .alloc_file(translated_path.as_bytes(), flags as u32),
+        };
+        return fd.ok_or(AbiError::Other("EMFILE")).map(|fd| fd as u64);
     }
 
-    Ok((-2_i64) as u64)
+    Ok(neg_errno(ERR_ENOENT))
 }
 
 /// Handle the Redox SYS_FMAP call: maps the physical framebuffer into the
 /// process address space and returns the user-space virtual address.
 fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx.args[0] as usize;
+    let raw_fd = ctx.args[0] as usize;
+    let fd = if raw_fd == usize::MAX {
+        usize::MAX
+    } else {
+        effective_fd(ctx.process.pid.0, raw_fd)
+    };
     let map = match read_redox_map(ctx) {
         Ok(map) => map,
         Err(errno) => return Ok(errno),
@@ -606,6 +1058,7 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                         file_path: None,
                         file_offset: 0,
                         file_size: 0,
+                        memfd: None,
                         bco_hook: None,
                     });
                     println!(
@@ -760,6 +1213,7 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         file_path: None,
         file_offset: 0,
         file_size: 0,
+        memfd: None,
         bco_hook: None,
     });
 

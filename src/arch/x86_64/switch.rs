@@ -344,6 +344,18 @@ fn should_log_syscall(pid: u64, number: u64) -> bool {
         return true;
     }
 
+    // Bring-up tracing: only syscalls the udev/sd-device enumeration path
+    // can touch, so the log reaches the DRM scan instead of stopping at
+    // the 30-syscall startup budget.
+    const TRACE_SET: &[u64] = &[
+        0, 1, 2, 3, 5, 7, 8, 9, 11, 16, 21, 32, 41, 44, 45, 46, 47, 49, 72, 79, 89, 138, 202, 217,
+        228, 232, 257, 262, 267, 269, 270, 271, 273, 281, 288, 289, 293, 302, 318, 332, 334, 435,
+        437, 439,
+    ];
+    if TRACE_SET.contains(&number) {
+        return true;
+    }
+
     // Hot render-loop syscalls (read / clock / nanosleep) are never logged.
     if matches!(number, 162 | 265 | 570_425_347) {
         return false;
@@ -441,34 +453,55 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
             // point; re-enable normal preemption for it.
             proc.userspace_entered = true;
             let mut ctx = crate::abi::syscall::SyscallContext::new(num, args, proc);
-            let log_syscall = should_log_syscall(pid_val, num);
-            if pid_val == 3 || pid_val == 4 {
-                crate::println!(
-                    "[Syscall Debug] PID {}: number={} args={:x?} rip={:#x} rsp={:#x}",
-                    pid_val,
-                    num,
-                    args,
-                    frame.rip,
-                    frame.rsp
-                );
-            } else if log_syscall {
-                crate::println!(
-                    "[Syscall Debug] PID {}: number={} args={:x?}",
-                    pid_val,
-                    num,
-                    args
-                );
+            let log_syscall = cfg!(feature = "syscall-trace") && should_log_syscall(pid_val, num);
+            let _ = log_syscall;
+            #[cfg(feature = "syscall-trace")]
+            {
+                if pid_val == 3 || pid_val == 4 || num == 202 {
+                    crate::println!(
+                        "[Syscall Debug] PID {}: number={} args={:x?} rip={:#x} rsp={:#x}",
+                        pid_val,
+                        num,
+                        args,
+                        frame.rip,
+                        frame.rsp
+                    );
+                } else if log_syscall {
+                    crate::println!(
+                        "[Syscall Debug] PID {}: number={} args={:x?}",
+                        pid_val,
+                        num,
+                        args
+                    );
+                }
             }
             let res = crate::abi::syscall::dispatch_syscall(&registry, &handler, &mut ctx);
-            if log_syscall {
-                crate::println!("[Syscall Debug] PID {}: res={:?}", pid_val, res);
-            } else if res.is_err() {
-                crate::println!(
-                    "[Syscall Debug] PID {}: number={} res={:?}",
-                    pid_val,
-                    num,
-                    res
-                );
+            #[cfg(feature = "syscall-trace")]
+            {
+                // Catch any hardcoded Ok(-ENOSYS) return that bypasses the
+                // UnsupportedSyscall error path (e.g. rseq, futex ops).
+                if pid_val == 2 {
+                    if let Ok(v) = res {
+                        if v == (-(38_i64) as u64) {
+                            crate::println!(
+                                "[ENOSYS-HIT] PID {}: number={} args={:x?}",
+                                pid_val,
+                                num,
+                                args
+                            );
+                        }
+                    }
+                }
+                if log_syscall {
+                    crate::println!("[Syscall Debug] PID {}: res={:?}", pid_val, res);
+                } else if res.is_err() {
+                    crate::println!(
+                        "[Syscall Debug] PID {}: number={} res={:?}",
+                        pid_val,
+                        num,
+                        res
+                    );
+                }
             }
 
             match res {
@@ -500,6 +533,7 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
             )
         };
 
+        #[cfg(feature = "syscall-trace")]
         if pid.0 == 3 || pid.0 == 4 {
             crate::println!(
                 "[Syscall Debug] PID {}: exit num={} ret_rip={:#x} ret_rax={:#x}",
@@ -513,6 +547,9 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
         *frame = cpu_state;
 
         if is_exited {
+            crate::process::scheduler::with_current_task_mut(|proc| {
+                proc.clear_child_tid_on_exit();
+            });
             crate::process::scheduler::SCHEDULER.notify_exit(pid);
             // Schedule another process instead of returning to user mode.
             crate::process::scheduler::SCHEDULER.schedule();

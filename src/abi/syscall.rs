@@ -50,6 +50,10 @@ pub fn abi_error_to_errno(e: &crate::abi::AbiError) -> u64 {
                 errno::EXDEV
             } else if s.contains("ENODEV") {
                 errno::ENODEV
+            } else if s.contains("ENOTEMPTY") {
+                errno::ENOTEMPTY
+            } else if s.contains("EOPNOTSUPP") {
+                errno::EOPNOTSUPP
             } else if s.contains("ENOTDIR") {
                 errno::ENOTDIR
             } else if s.contains("EISDIR") {
@@ -258,6 +262,8 @@ pub mod errno {
     pub const EMLINK: u64 = 31;
     pub const EPIPE: u64 = 32;
     pub const ENOSYS: u64 = 38;
+    pub const ENOTEMPTY: u64 = 39;
+    pub const EOPNOTSUPP: u64 = 95;
     pub const EAGAIN: u64 = 11;
     pub const ECHILD: u64 = 10;
 }
@@ -384,19 +390,26 @@ pub fn dispatch_syscall(
         }
 
         nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => {
-            // Simplified: arg0 = milliseconds to sleep
+            // Delegate to the Linux ABI handler: on this ABI `arg0` is a
+            // `*timespec`, not a millisecond count, and the sleep must yield
+            // the CPU or a blocking client waits forever.
+            if let Some(result) = crate::abi::linux::time::handle(ctx) {
+                return result;
+            }
+            // Non-Linux ABI: treat arg0 as milliseconds.
             let ms = ctx.args[0];
             let pid = ctx.process.pid;
             klog_syscall("nanosleep", ms);
             crate::timer::sleep_ms(pid, ms);
+            crate::process::scheduler::SCHEDULER.schedule();
             return Ok(0);
         }
 
         nr::SCHED_YIELD => {
-            // Mark as Ready so scheduler picks someone else next tick
-            if ctx.process.state == ProcessState::Running {
-                ctx.process.state = ProcessState::Ready;
-            }
+            // This arm runs before the ABI plugin for every ABI, so the
+            // Linux sys_sched_yield is unreachable — the yield must happen
+            // here or sched_yield(2) never switches.
+            crate::process::scheduler::SCHEDULER.schedule();
             return Ok(0);
         }
 
@@ -428,8 +441,9 @@ pub fn dispatch_syscall(
             {
                 Some((pid, code)) => {
                     if ctx.args[1] != 0 {
-                        // wait status: exit code in bits 8..15
-                        let status = ((code as i32) & 0xFF) << 8;
+                        // wait status: exit code in bits 8..15, or a signal
+                        // death in bits 0..7 so WIFSIGNALED/WTERMSIG work.
+                        let status = crate::abi::encode_wait_status(code);
                         let _ = UserSliceWo::wo(ctx.args[1], 4)
                             .and_then(|s| s.copy_from_slice(&status.to_ne_bytes()));
                     }

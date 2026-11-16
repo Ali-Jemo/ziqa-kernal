@@ -20,6 +20,29 @@ use x86_64::registers::control::{Cr4, Cr4Flags};
 
 static SMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Return one hardware-generated CSPRNG word, or None if RDRAND is absent or
+/// remains unavailable. Virtual machines must expose a trustworthy RDRAND.
+pub(crate) fn hardware_random() -> Option<u64> {
+    // SAFETY: CPUID is available in x86-64, and leaf 1 is checked before use.
+    let supported = unsafe {
+        core::arch::x86_64::__cpuid(0).eax >= 1
+            && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0
+    };
+    if !supported {
+        return None;
+    }
+    // Intel recommends retrying RDRAND up to ten times on a transient failure.
+    for _ in 0..10 {
+        let mut word = 0;
+        // SAFETY: CPUID above confirms that RDRAND is supported on this CPU.
+        if unsafe { core::arch::x86_64::_rdrand64_step(&mut word) } == 1 {
+            return Some(word);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
 // CPUID leaf 7, sub-leaf 0 bits
 const CPUID_LEAF7_EBX_SMEP: u32 = 1 << 7;
 const CPUID_LEAF7_EBX_SMAP: u32 = 1 << 20;

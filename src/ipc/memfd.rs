@@ -1,0 +1,331 @@
+//! Anonymous shared-memory file objects ("memfd") for the Linux ABI.
+//!
+//! `memfd_create(2)` is the allocation primitive Wayland clients use for
+//! `wl_shm` pools. A memfd is a kernel object with a logical size, a lazily
+//! populated list of physical frames, and two independent reference counts:
+//!
+//! * `fd_refs`  — live file descriptors (including SCM_RIGHTS handoff)
+//! * `map_refs` — live VMAs mapping the object
+//!
+//! The object (and its frames) stays alive until both drop to zero, matching
+//! the Linux rule that an `mmap` keeps the underlying file alive after the fd
+//! is closed. Frames are marked `RefKind::Shared` so user address-space
+//! teardown never frees them; only this module releases them.
+//!
+//! This is intentionally small: memfd is anonymous shared memory, not a
+//! general filesystem. No seals, no file offsets, no read/write page cache
+//! beyond the frame list.
+
+use crate::abi::AbiError;
+use crate::memory::page_info::{RefKind, get_page_info};
+use crate::memory::{FRAME_ALLOCATOR, IrqMutex};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use x86_64::structures::paging::{FrameAllocator, PhysFrame, Size4KiB};
+
+pub type MemFdId = u32;
+
+struct MemFd {
+    size: usize,
+    flags: u32,
+    frames: Vec<PhysFrame<Size4KiB>>,
+    fd_refs: usize,
+    map_refs: usize,
+}
+
+struct MemFdTable {
+    map: BTreeMap<MemFdId, MemFd>,
+    next_id: MemFdId,
+}
+
+impl MemFdTable {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            next_id: 1,
+        }
+    }
+}
+
+static MEMFDS: IrqMutex<MemFdTable> = IrqMutex::new(MemFdTable::new());
+
+/// Translate a physical frame into the kernel's direct-map window.
+fn frame_ptr(frame: PhysFrame<Size4KiB>) -> *mut u8 {
+    (crate::memory::paging::phys_offset() + frame.start_address().as_u64()).as_mut_ptr()
+}
+
+/// Allocate one zeroed, shared-marked frame. Caller must be prepared to
+/// release it with `free_frame` if it is not stored in a memfd.
+fn alloc_frame() -> Option<PhysFrame<Size4KiB>> {
+    let frame = {
+        let mut fa_guard = FRAME_ALLOCATOR.lock();
+        let fa = fa_guard.as_mut()?;
+        fa.allocate_frame()?
+    };
+    if let Some(info) = get_page_info(frame.start_address().as_u64()) {
+        info.init_used(RefKind::Shared);
+    }
+    // SAFETY: freshly allocated frame is owned by us and reachable through
+    // the direct physical map.
+    unsafe {
+        core::ptr::write_bytes(frame_ptr(frame), 0, 4096);
+    }
+    Some(frame)
+}
+
+fn free_frame(frame: PhysFrame<Size4KiB>) {
+    if let Some(info) = get_page_info(frame.start_address().as_u64()) {
+        info.mark_free();
+    }
+    // SAFETY: the memfd held the only remaining mapping-independent reference.
+    unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+}
+
+/// Allocate a new memfd. The returned object starts with one fd reference;
+/// the caller owns it and must install it in an fd table or `release_fd` it.
+pub fn create(flags: u32) -> Result<MemFdId, AbiError> {
+    let mut table = MEMFDS.lock();
+    let mut id = table.next_id;
+    for _ in 0..=u32::MAX {
+        if id == 0 {
+            id = 1;
+        }
+        if !table.map.contains_key(&id) {
+            break;
+        }
+        id = id.wrapping_add(1);
+        if id == table.next_id {
+            return Err(AbiError::Other("EMFILE"));
+        }
+    }
+    table.next_id = id.wrapping_add(1);
+    if table.next_id == 0 {
+        table.next_id = 1;
+    }
+    table.map.insert(
+        id,
+        MemFd {
+            size: 0,
+            flags,
+            frames: Vec::new(),
+            fd_refs: 1,
+            map_refs: 0,
+        },
+    );
+    Ok(id)
+}
+
+pub fn size(id: MemFdId) -> Option<usize> {
+    MEMFDS.lock().map.get(&id).map(|m| m.size)
+}
+
+pub fn flags(id: MemFdId) -> Option<u32> {
+    MEMFDS.lock().map.get(&id).map(|m| m.flags)
+}
+
+pub fn exists(id: MemFdId) -> bool {
+    MEMFDS.lock().map.contains_key(&id)
+}
+
+/// Grow or shrink the file. New pages are zero-filled, matching ftruncate(2).
+pub fn truncate(id: MemFdId, new_size: usize) -> Result<(), AbiError> {
+    let mut table = MEMFDS.lock();
+    let m = table.map.get_mut(&id).ok_or(AbiError::Other("EBADF"))?;
+    if new_size == m.size {
+        return Ok(());
+    }
+
+    let new_pages = new_size.div_ceil(4096);
+    if new_pages < m.frames.len() {
+        let removed = m.frames.split_off(new_pages);
+        for f in removed {
+            free_frame(f);
+        }
+    } else if new_pages > m.frames.len() {
+        let old_len = m.frames.len();
+        while m.frames.len() < new_pages {
+            match alloc_frame() {
+                Some(f) => m.frames.push(f),
+                None => {
+                    // Roll back the partial growth so size stays consistent.
+                    let extra = m.frames.split_off(old_len);
+                    for f in extra {
+                        free_frame(f);
+                    }
+                    return Err(AbiError::Other("ENOMEM"));
+                }
+            }
+        }
+    }
+    m.size = new_size;
+    Ok(())
+}
+
+/// Read from the object at `offset`. Reads past EOF return a short count.
+pub fn read(id: MemFdId, offset: usize, buf: &mut [u8]) -> usize {
+    let table = MEMFDS.lock();
+    let Some(m) = table.map.get(&id) else {
+        return 0;
+    };
+    copy_range_to(m, offset, buf)
+}
+
+/// Write into the object at `offset`, extending it zero-filled if necessary.
+pub fn write(id: MemFdId, offset: usize, buf: &[u8]) -> Result<usize, AbiError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let end = offset
+        .checked_add(buf.len())
+        .ok_or(AbiError::Other("EFBIG"))?;
+    let mut table = MEMFDS.lock();
+    let m = table.map.get_mut(&id).ok_or(AbiError::Other("EBADF"))?;
+
+    if end > m.size {
+        let new_pages = end.div_ceil(4096);
+        let old_len = m.frames.len();
+        while m.frames.len() < new_pages {
+            match alloc_frame() {
+                Some(f) => m.frames.push(f),
+                None => {
+                    let extra = m.frames.split_off(old_len);
+                    for f in extra {
+                        free_frame(f);
+                    }
+                    return Err(AbiError::Other("ENOMEM"));
+                }
+            }
+        }
+        m.size = end;
+    }
+
+    let copied = copy_range_from(m, offset, buf);
+    Ok(copied)
+}
+
+/// Copy `buf` out of the object (server-side wl_shm snapshot).
+pub fn copy_out(id: MemFdId, offset: usize, dst: &mut [u8]) -> Result<usize, AbiError> {
+    let table = MEMFDS.lock();
+    let m = table.map.get(&id).ok_or(AbiError::Other("EBADF"))?;
+    Ok(copy_range_to(m, offset, dst))
+}
+
+/// Physical frame backing `offset`, if the page exists in the object.
+pub fn frame_at(id: MemFdId, offset: usize) -> Option<PhysFrame<Size4KiB>> {
+    let table = MEMFDS.lock();
+    let m = table.map.get(&id)?;
+    if offset >= m.size {
+        return None;
+    }
+    m.frames.get(offset / 4096).copied()
+}
+
+/// Whether `offset..offset+len` is fully backed by the object.
+pub fn contains(id: MemFdId, offset: usize, len: usize) -> bool {
+    match MEMFDS.lock().map.get(&id) {
+        Some(m) => offset
+            .checked_add(len)
+            .map(|end| end <= m.size)
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// object → caller.
+fn copy_range_to(m: &MemFd, offset: usize, dst: &mut [u8]) -> usize {
+    if offset >= m.size || dst.is_empty() {
+        return 0;
+    }
+    let n = dst.len().min(m.size - offset);
+    let mut done = 0usize;
+    while done < n {
+        let pos = offset + done;
+        let page = pos / 4096;
+        let in_page = pos % 4096;
+        let chunk = (4096 - in_page).min(n - done);
+        let Some(frame) = m.frames.get(page).copied() else {
+            break;
+        };
+        // SAFETY: frame belongs to this locked memfd and is direct-mapped.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                frame_ptr(frame).add(in_page),
+                dst[done..].as_mut_ptr(),
+                chunk,
+            );
+        }
+        done += chunk;
+    }
+    done
+}
+
+/// caller → object. The caller guarantees `offset + src.len() <= m.size`.
+fn copy_range_from(m: &MemFd, offset: usize, src: &[u8]) -> usize {
+    if offset >= m.size || src.is_empty() {
+        return 0;
+    }
+    let n = src.len().min(m.size - offset);
+    let mut done = 0usize;
+    while done < n {
+        let pos = offset + done;
+        let page = pos / 4096;
+        let in_page = pos % 4096;
+        let chunk = (4096 - in_page).min(n - done);
+        let Some(frame) = m.frames.get(page).copied() else {
+            break;
+        };
+        // SAFETY: frame belongs to this locked memfd and is direct-mapped.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src[done..].as_ptr(),
+                frame_ptr(frame).add(in_page),
+                chunk,
+            );
+        }
+        done += chunk;
+    }
+    done
+}
+
+pub fn add_fd_ref(id: MemFdId) {
+    if let Some(m) = MEMFDS.lock().map.get_mut(&id) {
+        m.fd_refs = m.fd_refs.saturating_add(1);
+    }
+}
+
+pub fn add_map_ref(id: MemFdId) {
+    if let Some(m) = MEMFDS.lock().map.get_mut(&id) {
+        m.map_refs = m.map_refs.saturating_add(1);
+    }
+}
+
+pub fn release_fd(id: MemFdId) {
+    release(id, true);
+}
+
+pub fn release_map(id: MemFdId) {
+    release(id, false);
+}
+
+fn release(id: MemFdId, from_fd: bool) {
+    let mut table = MEMFDS.lock();
+    let drop_now = if let Some(m) = table.map.get_mut(&id) {
+        if from_fd {
+            if m.fd_refs > 0 {
+                m.fd_refs -= 1;
+            }
+        } else if m.map_refs > 0 {
+            m.map_refs -= 1;
+        }
+        m.fd_refs == 0 && m.map_refs == 0
+    } else {
+        false
+    };
+    if drop_now {
+        if let Some(m) = table.map.remove(&id) {
+            for f in m.frames {
+                free_frame(f);
+            }
+        }
+    }
+}

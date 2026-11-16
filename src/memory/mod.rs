@@ -15,8 +15,70 @@ pub use paging::{MemoryRegion, MemoryRegionFlags};
 pub use x86_64::VirtAddr;
 use x86_64::structures::paging::FrameAllocator;
 
-use spin::Mutex;
-pub static FRAME_ALLOCATOR: Mutex<Option<BootInfoFrameAllocator>> = Mutex::new(None);
+/// IRQ-safe spin mutex for the frame-allocation locks.
+///
+/// Syscall handlers run with IRQs enabled (`sti` before `rust_syscall_handler`
+/// in switch.rs), so a `FRAME_ALLOCATOR`/`RMM_ALLOC` critical section can be
+/// preempted by the timer tick. If the preempted holder is a syscall doing a
+/// long map/clone walk, and the context that takes over hits a page fault
+/// (interrupt gate → IRQs off) and spins on the same lock, the timer can never
+/// fire again: permanent whole-VM deadlock. Observed as a freeze during
+/// hyprland's ld.so load (spin in `allocate_contiguous_frames` /
+/// `demand_page_for_root`). Disabling IRQs at lock time keeps each critical
+/// section atomic w.r.t. the timer; when IRQs are already off (fault handler)
+/// this degenerates to the plain spin lock.
+pub struct IrqMutex<T>(spin::Mutex<T>);
+
+impl<T> IrqMutex<T> {
+    pub const fn new(val: T) -> Self {
+        IrqMutex(spin::Mutex::new(val))
+    }
+
+    #[inline]
+    pub fn lock(&self) -> IrqMutexGuard<'_, T> {
+        let was_enabled = crate::arch::interrupts_enabled();
+        if was_enabled {
+            crate::arch::disable_interrupts();
+        }
+        IrqMutexGuard {
+            inner: Some(self.0.lock()),
+            was_enabled,
+        }
+    }
+}
+
+pub struct IrqMutexGuard<'a, T> {
+    inner: Option<spin::MutexGuard<'a, T>>,
+    was_enabled: bool,
+}
+
+impl<T> core::ops::Deref for IrqMutexGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &**self.inner.as_ref().unwrap()
+    }
+}
+
+impl<T> core::ops::DerefMut for IrqMutexGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut **self.inner.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for IrqMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        // Release the spin lock first, then restore interrupts — never the
+        // reverse, or a timer tick could preempt while we still hold it.
+        self.inner.take();
+        if self.was_enabled {
+            crate::arch::enable_interrupts();
+        }
+    }
+}
+
+pub static FRAME_ALLOCATOR: IrqMutex<Option<BootInfoFrameAllocator>> = IrqMutex::new(None);
 
 /// Allocate a 4KB page for per-CPU data.
 pub fn allocate_percpu_area() -> u64 {

@@ -33,6 +33,8 @@ pub mod doom;
 pub mod ebpf;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(feature = "wayland")]
+pub mod wayland;
 #[cfg(feature = "shell")]
 pub mod shell;
 #[cfg(feature = "games")]

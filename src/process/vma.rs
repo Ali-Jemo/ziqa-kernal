@@ -11,6 +11,8 @@ pub struct Vma {
     pub file_path: Option<alloc::string::String>,
     pub file_offset: u64,
     pub file_size: u64,
+    /// Anonymous shared-memory object (memfd) backing this mapping.
+    pub memfd: Option<u32>,
     /// Optional eBPF program ID for behavioral monitoring
     pub bco_hook: Option<u32>,
 }
@@ -25,6 +27,7 @@ impl Vma {
             file_path: None,
             file_offset: 0,
             file_size: 0,
+            memfd: None,
             bco_hook: None,
         }
     }
@@ -44,6 +47,7 @@ impl From<MemoryRegion> for Vma {
             file_path: None,
             file_offset: region.file_offset,
             file_size: region.file_size,
+            memfd: None,
             bco_hook: region.bco_hook,
         }
     }

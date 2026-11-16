@@ -212,21 +212,73 @@ fn wait_icr_idle() {
     }
 }
 
-pub fn calibrate_timer(pit_ticks_ms: u64) -> u32 {
-    write_lapic(LAPIC_TIMER_DIV, 0x03);
-    write_lapic(LAPIC_LVT_TIMER, TIMER_VECTOR as u32 | (3 << 17));
+/// Calibrate the LAPIC timer against the PIT channel 2 one-shot, the only
+/// reliable free-running time base available this early in boot. The old
+/// spin_loop-count calibration assumed ~500k pause instructions per ms,
+/// which on CPUs where `pause` costs 100+ cycles made the periodic timer
+/// fire at ~1-3 Hz instead of 100 Hz and left every sleep in the kernel
+/// running ~30-100x too slow. Returns the LAPIC count for a 10 ms tick
+/// (100 Hz), scaled from the measured `pit_ms` window.
+pub fn calibrate_timer(pit_ms: u64) -> u32 {
+    use x86_64::instructions::port::Port;
+
+    let pit_ms = pit_ms.max(1);
+    // PIT channel 2 runs at 1.193182 MHz; mode 0 (one-shot).
+    let pit_freq = 1193182u64;
+    let pit_ticks = ((pit_freq * pit_ms) / 1000).min(0xFFFF) as u16;
+
+    // LVT timer: one-shot mode (bits 17:18 = 0b00), masked delivery
+    // (bit 16) so no LAPIC timer interrupt fires during calibration.
+    write_lapic(LAPIC_TIMER_DIV, 0x03); // divide by 16
+    write_lapic(LAPIC_LVT_TIMER, (1 << 16) | TIMER_VECTOR as u32);
     write_lapic(LAPIC_TIMER_INITCNT, 0xFFFFFFFF);
 
-    // Spin delay for rough calibration. Cannot use PIT-based waiting
-    // because TIMER.lock() deadlocks against the timer ISR.
-    let loop_count = pit_ticks_ms * 500_000;
-    for _ in 0..loop_count {
-        core::hint::spin_loop();
-    }
+    let elapsed = unsafe {
+        let mut port_cmd = Port::<u8>::new(0x43);
+        let mut port_ch2 = Port::<u8>::new(0x42);
+        let mut port_gate = Port::<u8>::new(0x61);
 
+        let gate_val = port_gate.read();
+        // Disable speaker/gate, then arm channel 2 one-shot.
+        port_gate.write(gate_val & !0x03);
+        port_cmd.write(0xB0); // ch 2, lobyte/hibyte, mode 0, binary
+        port_ch2.write((pit_ticks & 0xFF) as u8);
+        port_ch2.write((pit_ticks >> 8) as u8);
+
+        // Start counting: gate high.
+        port_gate.write((gate_val & !0x02) | 0x01);
+
+        // Wait for OUT2 (bit 5 of port 0x61) to go high.
+        let mut timeout = 10_000_000usize;
+        while (port_gate.read() & 0x20) == 0 && timeout > 0 {
+            core::hint::spin_loop();
+            timeout -= 1;
+        }
+
+        let count = read_lapic(LAPIC_TIMER_CURCNT);
+        port_gate.write(gate_val);
+
+        if timeout == 0 {
+            0
+        } else {
+            0xFFFFFFFFu32.wrapping_sub(count)
+        }
+    };
+
+    // Mask the LAPIC timer LVT entry again.
     write_lapic(LAPIC_LVT_TIMER, 1 << 16);
-    let count = read_lapic(LAPIC_TIMER_CURCNT);
-    0xFFFFFFFF - count
+
+    if elapsed == 0 {
+        // PIT calibration failed; fall back to a sane default (roughly a
+        // 100 MHz LAPIC bus /16 = 6.25M counts per 10 ms tick).
+        crate::klog!(
+            crate::klog::Level::Warn,
+            "APIC: PIT calibration failed; using fallback timer count"
+        );
+        return 6_250_000;
+    }
+    // Scale the measured window to the 10 ms tick (100 Hz).
+    (((elapsed as u64) * 10) / pit_ms) as u32
 }
 
 pub fn start_periodic_timer(init_count: u32) {

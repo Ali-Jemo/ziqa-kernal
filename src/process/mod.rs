@@ -109,6 +109,8 @@ pub enum FdTarget {
     File(u8),
     /// Scheme-backed file — index into FdTable::paths, and scheme handle ID
     Scheme(u8, usize),
+    /// Anonymous shared-memory object from `memfd_create(2)`.
+    MemFd(u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -191,6 +193,62 @@ impl FdTable {
         None
     }
 
+    /// Allocate a memfd-backed fd. The memfd must already own a reference for
+    /// this descriptor.
+    pub fn alloc_memfd(&mut self, memfd: u32, flags: u32) -> Option<usize> {
+        for (i, slot) in self.entries.iter_mut().enumerate().skip(3) {
+            if slot.is_none() {
+                *slot = Some(FileDesc {
+                    target: FdTarget::MemFd(memfd),
+                    flags,
+                    offset: 0,
+                });
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Allocate a file fd at an exact fd number (openat_into_posix).
+    pub fn alloc_file_at(&mut self, fd: usize, path: &[u8], flags: u32) -> Option<usize> {
+        if fd < 3 || fd >= MAX_FDS || self.entries[fd].is_some() {
+            return None;
+        }
+        let n = path.len().min(63);
+        self.paths[fd][..n].copy_from_slice(&path[..n]);
+        self.paths[fd][n] = 0;
+        self.path_lens[fd] = n;
+        self.entries[fd] = Some(FileDesc {
+            target: FdTarget::File(fd as u8),
+            flags,
+            offset: 0,
+        });
+        Some(fd)
+    }
+
+    /// Allocate a scheme fd at an exact fd number (openat_into_posix).
+    pub fn alloc_scheme_at(
+        &mut self,
+        fd: usize,
+        path: &[u8],
+        flags: u32,
+        handle_id: usize,
+    ) -> Option<usize> {
+        if fd < 3 || fd >= MAX_FDS || self.entries[fd].is_some() {
+            return None;
+        }
+        let n = path.len().min(63);
+        self.paths[fd][..n].copy_from_slice(&path[..n]);
+        self.paths[fd][n] = 0;
+        self.path_lens[fd] = n;
+        self.entries[fd] = Some(FileDesc {
+            target: FdTarget::Scheme(fd as u8, handle_id),
+            flags,
+            offset: 0,
+        });
+        Some(fd)
+    }
+
     /// Allocate a generic fd (pipe, etc.)
     pub fn alloc(&mut self, desc: FileDesc) -> Option<usize> {
         for (i, slot) in self.entries.iter_mut().enumerate().skip(3) {
@@ -227,8 +285,12 @@ impl FdTable {
             return false;
         }
         if let Some(slot) = self.entries.get_mut(fd) {
-            if slot.is_some() {
-                *slot = None;
+            if let Some(desc) = slot.take() {
+                // One descriptor reference dies with the descriptor, on every
+                // close path (Linux ABI, native close, internal cleanup).
+                if let FdTarget::MemFd(id) = desc.target {
+                    crate::ipc::memfd::release_fd(id);
+                }
                 self.path_lens[fd] = 0;
                 return true;
             }
@@ -239,28 +301,48 @@ impl FdTable {
     /// Duplicate src_fd into dst_fd (or lowest free if dst_fd is None).
     pub fn dup(&mut self, src_fd: usize, dst_fd: Option<usize>) -> Option<usize> {
         let desc = *self.entries.get(src_fd)?.as_ref()?;
-        match dst_fd {
+        // POSIX dup2(oldfd, oldfd) is a no-op and must not disturb the offset.
+        if dst_fd == Some(src_fd) {
+            return Some(src_fd);
+        }
+        let new_fd = match dst_fd {
             Some(d) => {
-                if d < MAX_FDS {
-                    self.entries[d] = Some(FileDesc { offset: 0, ..desc });
-                    self.paths[d] = self.paths[src_fd];
-                    self.path_lens[d] = self.path_lens[src_fd];
-                    return Some(d);
+                if d >= MAX_FDS {
+                    return None;
                 }
-                None
+                if let Some(FdTarget::MemFd(old_id)) = self
+                    .entries
+                    .get(d)
+                    .and_then(|e| e.as_ref())
+                    .map(|e| e.target)
+                {
+                    crate::ipc::memfd::release_fd(old_id);
+                }
+                self.entries[d] = Some(FileDesc { offset: 0, ..desc });
+                self.paths[d] = self.paths[src_fd];
+                self.path_lens[d] = self.path_lens[src_fd];
+                Some(d)
             }
             None => {
+                let mut slot_found = None;
                 for (i, slot) in self.entries.iter_mut().enumerate().skip(3) {
                     if slot.is_none() {
                         *slot = Some(FileDesc { offset: 0, ..desc });
                         self.paths[i] = self.paths[src_fd];
                         self.path_lens[i] = self.path_lens[src_fd];
-                        return Some(i);
+                        slot_found = Some(i);
+                        break;
                     }
                 }
-                None
+                slot_found
+            }
+        };
+        if new_fd.is_some() {
+            if let FdTarget::MemFd(id) = desc.target {
+                crate::ipc::memfd::add_fd_ref(id);
             }
         }
+        new_fd
     }
 
     pub fn open_count(&self) -> usize {
@@ -272,6 +354,27 @@ impl FdTable {
             self.entries[i] = other.entries[i];
             self.paths[i] = other.paths[i];
             self.path_lens[i] = other.path_lens[i];
+        }
+        // fork(2) duplicates every fd; memfd objects need one reference per
+        // descriptor so close ordering in either process is independent.
+        for slot in self.entries.iter() {
+            if let Some(desc) = slot {
+                if let FdTarget::MemFd(id) = desc.target {
+                    crate::ipc::memfd::add_fd_ref(id);
+                }
+            }
+        }
+    }
+
+    /// Drop every memfd descriptor reference held by this table.
+    /// The caller must guarantee this runs at most once per process lifetime.
+    pub fn release_memfd_fds(&mut self) {
+        for slot in self.entries.iter() {
+            if let Some(desc) = slot {
+                if let FdTarget::MemFd(id) = desc.target {
+                    crate::ipc::memfd::release_fd(id);
+                }
+            }
         }
     }
 }
@@ -291,10 +394,20 @@ pub struct Process {
     pub stack_top: VirtAddr,
     pub signals: SignalState,
     pub parent: u64,
+    /// Thread-group id: the leader's pid. Equals `pid` for non-thread
+    /// processes; CLONE_THREAD children share the leader's tgid so
+    /// getpid(2) (tgid) differs from gettid(2) (pid) like Linux.
+    pub tgid: u64,
+    /// True for CLONE_THREAD children: shares the leader's address space,
+    /// is not waitable via waitpid, and is cleaned up on exit without a
+    /// zombie/SIGCHLD cycle.
+    pub is_thread: bool,
     /// Process group id (job control). A new process is its own group leader.
     pub pgid: Pid,
     /// Session id (job control). A new process starts its own session.
     pub sid: Pid,
+    /// File-creation mode mask from umask(2); inherited across fork/clone.
+    pub umask: u32,
     pub exit_code: i64,
     pub join_waiters: alloc::vec::Vec<u64>,
     pub fds: FdTable,
@@ -344,6 +457,8 @@ pub struct Process {
     pub tls_template: Option<(u64, u64, u64, u64)>,
     /// Robust futex list head (set_robust_list); owner-death handling pending.
     pub robust_list_head: u64,
+    /// clear_child_tid address for set_tid_address/CLONE_CHILD_CLEARTID.
+    pub clear_child_tid: u64,
     /// Userspace argv strings copied to the initial stack.
     pub argv: alloc::vec::Vec<alloc::vec::Vec<u8>>,
     /// Userspace envp strings copied to the initial stack as `KEY=VALUE`.
@@ -360,6 +475,11 @@ pub struct Process {
     /// uses it to enforce a minimum timeslice so a just-resumed process is not
     /// preempted in the iretq/sysretq-to-userspace entry window before it runs.
     pub sched_tick_at_dispatch: u64,
+    /// Set once the memfd fd/mapping references have been dropped at exit.
+    pub memfd_resources_released: bool,
+    /// Set by sys_exit when the syscall was exit_group(2): the whole thread
+    /// group dies, even when the caller is a CLONE_THREAD member.
+    pub group_exit: bool,
 }
 impl Process {
     pub fn new(pid: Pid, abi: AbiKind, entry: VirtAddr, stack: VirtAddr) -> Self {
@@ -392,8 +512,11 @@ impl Process {
             stack_top: stack,
             signals: SignalState::new(),
             parent: 0,
+            tgid: pid.0,
+            is_thread: false,
             pgid: pid,
             sid: pid,
+            umask: 0o022,
             exit_code: 0,
             join_waiters: alloc::vec::Vec::new(),
             fds: FdTable::new(),
@@ -425,12 +548,71 @@ impl Process {
             interp_base: None,
             tls_template: None,
             robust_list_head: 0,
+            clear_child_tid: 0,
             argv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
             exe_path: alloc::string::String::new(),
             userspace_entered: false,
             sched_tick_at_dispatch: 0,
+            memfd_resources_released: false,
+            group_exit: false,
         }
+    }
+
+    /// Release one memfd reference for every VMA mapping (exec/exit).
+    pub fn release_memfd_maps(&mut self) {
+        for vma in &self.vmas {
+            if let Some(id) = vma.memfd {
+                crate::ipc::memfd::release_map(id);
+            }
+        }
+    }
+
+    /// Release every memfd fd and mapping reference held by this process.
+    /// Idempotent, so zombie reaping cannot double-free.
+    pub fn release_memfd_resources(&mut self) {
+        if self.memfd_resources_released {
+            return;
+        }
+        self.memfd_resources_released = true;
+        self.release_memfd_maps();
+        self.fds.release_memfd_fds();
+    }
+
+    /// Perform CLONE_CHILD_CLEARTID / set_tid_address clear-on-exit:
+    /// store 0 at `clear_child_tid` and futex-wake one waiter. Best-effort;
+    /// invalid/unmapped user pointers are ignored.
+    pub fn clear_child_tid_on_exit(&mut self) {
+        let addr = self.clear_child_tid;
+        if addr == 0 || addr % 4 != 0 || addr >= crate::memory::USER_ADDR_MAX {
+            self.clear_child_tid = 0;
+            return;
+        }
+        let vaddr = x86_64::VirtAddr::new(addr);
+        let entry_opt = if let Some(frame) = self.page_table_frame {
+            crate::memory::paging::get_leaf_entry_mut_in(frame, vaddr)
+        } else {
+            crate::memory::paging::get_leaf_entry_mut(vaddr)
+        };
+        let Some(entry) = entry_opt else {
+            self.clear_child_tid = 0;
+            return;
+        };
+        let flags = entry.flags();
+        if !flags.contains(x86_64::structures::paging::PageTableFlags::PRESENT)
+            || !flags.contains(x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE)
+            || !flags.contains(x86_64::structures::paging::PageTableFlags::WRITABLE)
+        {
+            self.clear_child_tid = 0;
+            return;
+        }
+        let phys = entry.addr().as_u64() + (addr & 0xFFF);
+        let ptr = (crate::memory::paging::phys_offset().as_u64() + phys) as *mut u32;
+        unsafe { core::ptr::write_volatile(ptr, 0) };
+        let _ = crate::sync::futex::FUTEX_MANAGER
+            .lock()
+            .wake(phys, 1, 0xFFFF_FFFF);
+        self.clear_child_tid = 0;
     }
 
     pub fn add_region(&mut self, vma: Vma) {
@@ -451,7 +633,7 @@ impl Process {
                 let node = crate::fs::vfs::VFS.read().resolve_node(path).ok()?;
                 let guard = node.read();
                 match &*guard {
-                    crate::fs::vfs::VfsNode::File { handle } => {
+                    crate::fs::vfs::VfsNode::File { handle, .. } => {
                         Some(crate::fs::vfs::VfsHandle::File(handle.clone()))
                     }
                     _ => None,
@@ -478,10 +660,16 @@ impl Process {
     pub fn schedule_ready(&mut self) {
         self.ui_wake_tsc = unsafe { core::arch::x86_64::_rdtsc() };
         self.set_state_ready();
-        crate::process::scheduler::SCHEDULER
-            .ready_queues
-            .lock()
-            .push(self.pid, self.vruntime);
+        // The wake path calls this from the timer ISR; callers in normal
+        // context (spawn, yield, kthread entry) run with IRQs enabled. A
+        // timer ISR racing a bare lock anywhere in this chain deadlocks the
+        // whole CPU. Always take the queue with interrupts disabled.
+        crate::arch::without_interrupts(|| {
+            crate::process::scheduler::SCHEDULER
+                .ready_queues
+                .lock()
+                .push(self.pid, self.vruntime);
+        });
     }
     pub fn exit(&mut self, code: i64) {
         self.state = ProcessState::Exited(code);

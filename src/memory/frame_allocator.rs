@@ -1,4 +1,3 @@
-use spin::Mutex;
 // ═══════════════════════════════════════════════════════════════════════════════
 // rmm integration status
 //
@@ -26,7 +25,8 @@ use x86_64::{
 
 pub struct BootInfoFrameAllocator;
 
-static RMM_ALLOC: Mutex<Option<rmm::BuddyAllocator<rmm::x86_64::X8664Arch>>> = Mutex::new(None);
+static RMM_ALLOC: crate::memory::IrqMutex<Option<rmm::BuddyAllocator<rmm::x86_64::X8664Arch>>> =
+    crate::memory::IrqMutex::new(None);
 
 unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
@@ -76,6 +76,22 @@ pub unsafe fn free_contiguous_frames(phys: PhysAddr, count: usize) {
                 rmm::FrameCount::new(count.max(1)),
             );
         }
+    }
+}
+
+/// (total, free) physical memory managed by the buddy allocator, in bytes.
+/// Returns (0, 0) before the allocator is initialized.
+pub fn memory_bytes() -> (u64, u64) {
+    let alloc = RMM_ALLOC.lock();
+    match alloc.as_ref() {
+        Some(a) => {
+            let u = a.usage();
+            (
+                u.total().data() as u64 * 4096,
+                u.free().data() as u64 * 4096,
+            )
+        }
+        None => (0, 0),
     }
 }
 

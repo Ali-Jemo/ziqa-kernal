@@ -6,6 +6,9 @@ use crate::process::{AbiKind, CpuState, FdTable, FdTarget, FileDesc, Process};
 /// Serializes a full process state (registers, VMAs, mapped page contents,
 /// FD table, metadata) into a compact binary blob that can be persisted to
 /// FAT32 and restored later to resume execution instantly.
+/// Only standard streams and existing regular files under /fat/ can be saved;
+/// transient kernel resources and volatile files are rejected. File contents
+/// and identity are not captured, so restored paths must still exist unchanged.
 ///
 /// ## Binary Snapshot Format (v1)
 ///
@@ -25,8 +28,8 @@ use crate::process::{AbiKind, CpuState, FdTable, FdTarget, FileDesc, Process};
 /// ```
 use alloc::vec::Vec;
 use x86_64::{
-    structures::paging::{Mapper, OffsetPageTable, Page, PageTableFlags},
     VirtAddr,
+    structures::paging::{Mapper, OffsetPageTable, Page, PageTableFlags},
 };
 
 /// Magic bytes at the start of every snapshot file
@@ -44,15 +47,22 @@ impl SnapshotManager {
     /// Save a process snapshot to FAT32 storage
     pub fn save(proc: &Process) -> bool {
         let snapshot = proc.snapshot();
+        if snapshot.is_empty() {
+            crate::println!(
+                "[Snapshot] Unsupported or invalid FD for PID {}",
+                proc.pid.0
+            );
+            return false;
+        }
 
         if let Some(compressed) = crate::memory::compression::COMPRESSION_ENGINE.compress(&snapshot)
         {
             let path = alloc::format!("/fat/snapshots/{}.snap", proc.pid.0);
-            VFS.write().mkdir("/fat/snapshots");
+            let _ = VFS.write().mkdir("/fat/snapshots");
             let mut vfs = VFS.write();
-            vfs.create(&path);
+            let _ = vfs.create(&path);
             match vfs.write_raw(&path, &compressed, 0) {
-                Ok(bytes) => {
+                Ok(bytes) if bytes == compressed.len() => {
                     crate::println!(
                         "[Snapshot] Saved PID {} → {} ({} bytes, compressed from {})",
                         proc.pid.0,
@@ -61,6 +71,15 @@ impl SnapshotManager {
                         snapshot.len()
                     );
                     true
+                }
+                Ok(bytes) => {
+                    crate::println!(
+                        "[Snapshot] Short write for PID {}: {} of {} bytes",
+                        proc.pid.0,
+                        bytes,
+                        compressed.len()
+                    );
+                    false
                 }
                 Err(e) => {
                     crate::println!("[Snapshot] Failed to persist PID {}: {:?}", proc.pid.0, e);
@@ -306,6 +325,11 @@ fn encode_fd_target(target: &FdTarget) -> (u8, u32) {
         FdTarget::PipeWrite(id) => (4, *id),
         FdTarget::File(idx) => (5, *idx as u32),
         FdTarget::Scheme(idx, handle) => (6, ((*idx as u32) << 16) | (*handle as u32)),
+        // memfd objects are kernel-lifetime state; a snapshot can describe
+        // the fd but cannot resurrect the object, so decode rejects tag 7 and
+        // the descriptor is dropped on restore rather than aliasing a reused
+        // id.
+        FdTarget::MemFd(id) => (7, *id),
     }
 }
 
@@ -328,8 +352,39 @@ fn decode_fd_target(tag: u8, data: u32) -> Option<FdTarget> {
 
 // ── Snapshotable implementation ───────────────────────────────────────────────
 
+fn persistent_file(path: &[u8]) -> bool {
+    let Ok(path) = core::str::from_utf8(path) else {
+        return false;
+    };
+    // Other mounts may be volatile, and pseudo-files cannot be reopened as files.
+    path.starts_with("/fat/")
+        && crate::fs::normalize_path(path) == path
+        && VFS.read().file_type(path) == Some(crate::fs::FileType::Regular)
+}
+
 impl Snapshotable for Process {
     fn snapshot(&self) -> Vec<u8> {
+        for fd in 0..self.fds.paths.len() {
+            if let Some(desc) = self.fds.get(fd) {
+                if self.fds.path_lens[fd] > 63 {
+                    return Vec::new();
+                }
+                match desc.target {
+                    FdTarget::Stdin | FdTarget::Stdout | FdTarget::Stderr => {}
+                    FdTarget::File(_) => {
+                        let len = self.fds.path_lens[fd];
+                        if len > 63 || !persistent_file(&self.fds.paths[fd][..len]) {
+                            return Vec::new();
+                        }
+                    }
+                    _ => return Vec::new(),
+                }
+            } else if fd < 3 {
+                // FdTable cannot construct a closed stdio slot.
+                return Vec::new();
+            }
+        }
+
         let mut buf = Vec::with_capacity(4096);
 
         // Header
@@ -416,7 +471,7 @@ impl Snapshotable for Process {
         let fd_count_pos = buf.len();
         push_u32(&mut buf, 0); // placeholder
 
-        for fd_idx in 0..8 {
+        for fd_idx in 0..self.fds.paths.len() {
             if let Some(desc) = self.fds.get(fd_idx) {
                 fd_count += 1;
                 push_u32(&mut buf, fd_idx as u32);
@@ -501,6 +556,7 @@ impl Process {
             0 => AbiKind::LinuxElf,
             1 => AbiKind::Wasm,
             2 => AbiKind::ZiqaNative,
+            3 => AbiKind::RedoxElf,
             _ => return None,
         };
         self.priority = read_u64(data, &mut off)? as u8;
@@ -620,50 +676,59 @@ impl Process {
             }
         }
 
-        // FD table
+        // Build the table separately so a bad or unsupported record cannot
+        // install a partial table or alias a stale kernel resource ID.
         let fd_count = read_u32(data, &mut off)? as usize;
-        self.fds = FdTable::new();
-
+        let mut fds = FdTable::new();
+        if fd_count > fds.paths.len() {
+            return None;
+        }
+        let mut seen = 0u64;
         for _ in 0..fd_count {
             let fd_idx = read_u32(data, &mut off)? as usize;
             let tag = read_u8(data, &mut off)?;
             let target_data = read_u32(data, &mut off)?;
             let flags = read_u32(data, &mut off)?;
-            let offset = read_u64(data, &mut off)? as usize;
+            let offset = usize::try_from(read_u64(data, &mut off)?).ok()?;
             let path_len = read_u8(data, &mut off)? as usize;
-            let path_bytes = if path_len > 0 {
-                read_bytes(data, &mut off, path_len)?
-            } else {
-                &[][..]
+            let path_bytes = read_bytes(data, &mut off, path_len)?;
+            if fd_idx >= fds.paths.len() || seen & (1u64 << fd_idx) != 0 {
+                return None;
+            }
+            seen |= 1u64 << fd_idx;
+            let target = decode_fd_target(tag, target_data)?;
+            if path_len > 63 {
+                return None;
+            }
+            match target {
+                FdTarget::Stdin | FdTarget::Stdout | FdTarget::Stderr => {}
+                FdTarget::File(_) if persistent_file(path_bytes) => {}
+                _ => return None,
+            }
+            let desc = FileDesc {
+                target,
+                flags,
+                offset,
             };
-
-            if let Some(target) = decode_fd_target(tag, target_data) {
-                if fd_idx < 8 {
-                    if fd_idx < 3 {
-                        // Update stdio fd metadata
-                        if let Some(desc) = self.fds.get_mut(fd_idx) {
-                            desc.flags = flags;
-                            desc.offset = offset;
-                        }
-                    } else {
-                        // Restore file/pipe fd at exact index
-                        let desc = FileDesc {
-                            target,
-                            flags,
-                            offset,
-                        };
-                        let n = path_len.min(63);
-                        if n > 0 {
-                            self.fds.paths[fd_idx][..n].copy_from_slice(&path_bytes[..n]);
-                        }
-                        self.fds.path_lens[fd_idx] = n;
-                        if let Some(slot) = self.fds.get_mut(fd_idx) {
-                            *slot = desc;
-                        }
-                    }
+            if fd_idx >= 3 {
+                // Allocate at the lowest free slot, then move it to the exact fd.
+                // The temporary is always <= fd_idx because fd_idx is still empty.
+                let temporary = fds.alloc(desc)?;
+                if temporary != fd_idx {
+                    fds.dup(temporary, Some(fd_idx))?;
+                    fds.close(temporary);
                 }
             }
+            *fds.get_mut(fd_idx)? = desc;
+            fds.paths[fd_idx][..path_len].copy_from_slice(path_bytes);
+            fds.path_lens[fd_idx] = path_len;
         }
+        // v1 snapshots always recorded all three standard descriptor slots.
+        if seen & 0b111 != 0b111 {
+            return None;
+        }
+        self.fds.release_memfd_fds();
+        self.fds = fds;
 
         if snap_pid != self.pid.0 {
             crate::println!(
@@ -674,5 +739,60 @@ impl Process {
         }
 
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::Pid;
+    use alloc::sync::Arc;
+    use spin::Mutex;
+
+    #[test]
+    fn snapshot_restores_sparse_fds_and_rejects_transient_resources() {
+        let path = b"/fat/snapshot-fd-regression";
+        VFS.write().mount(
+            core::str::from_utf8(path).unwrap(),
+            Arc::new(Mutex::new(crate::fs::ramfs::RamFile::new())),
+        );
+        let mut source = Process::new(
+            Pid(1),
+            AbiKind::ZiqaNative,
+            VirtAddr::new(0),
+            VirtAddr::new(0),
+        );
+        let fd = source.fds.alloc_file_at(12, path, 0x42).unwrap();
+        source.fds.get_mut(fd).unwrap().offset = 37;
+        source.fds.dup(fd, Some(1)).unwrap();
+        let data = source.snapshot();
+        assert!(!data.is_empty());
+
+        let mut restored = Process::new(
+            Pid(2),
+            AbiKind::ZiqaNative,
+            VirtAddr::new(0),
+            VirtAddr::new(0),
+        );
+        assert!(restored.restore(&data));
+        assert!(restored.fds.get(3).is_none());
+        assert_eq!(restored.fds.path_of(12), Some(&path[..]));
+        assert_eq!(restored.fds.get(12).unwrap().offset, 37);
+        assert_eq!(restored.fds.get(12).unwrap().flags, 0x42);
+        assert_eq!(restored.fds.path_of(1), Some(&path[..]));
+        assert!(matches!(
+            restored.fds.get(1).unwrap().target,
+            FdTarget::File(_)
+        ));
+
+        source
+            .fds
+            .alloc(FileDesc {
+                target: FdTarget::PipeRead(1),
+                flags: 0,
+                offset: 0,
+            })
+            .unwrap();
+        assert!(source.snapshot().is_empty());
     }
 }

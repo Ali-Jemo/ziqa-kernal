@@ -6,7 +6,6 @@ use crate::drivers::pci::{PciDevice, pci_config_read, pci_config_write};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
 use x86_64::VirtAddr;
 use x86_64::instructions::port::Port;
 
@@ -145,7 +144,10 @@ pub enum VirtioTransport {
 pub struct VirtioBlock {
     pub transport: VirtioTransport,
     pub total_sectors: AtomicU64,
-    queue: Mutex<Option<VirtqueueState>>,
+    // IrqMutex: do_request_phys holds this across the whole DMA wait; a timer
+    // preemption mid-request + a page-fault path spinning here with IRQs off
+    // deadlocks the VM (same class as FRAME_ALLOCATOR).
+    queue: crate::memory::IrqMutex<Option<VirtqueueState>>,
 }
 
 // SAFETY: VirtioBlock is Send/Sync due to Mutex and Atomic usage.
@@ -175,7 +177,7 @@ impl VirtioBlock {
         Self {
             transport,
             total_sectors: AtomicU64::new(sectors),
-            queue: Mutex::new(None),
+            queue: crate::memory::IrqMutex::new(None),
         }
     }
 
@@ -450,13 +452,17 @@ impl VirtioBlock {
 
     /// Allocate a physically contiguous DMA bounce buffer for up to `want_sectors`.
     /// Returns (phys, virt_ptr, frame_count, sectors).
-    fn alloc_dma_bounce(&self, want_sectors: u32) -> Option<(x86_64::PhysAddr, *mut u8, usize, u32)> {
+    fn alloc_dma_bounce(
+        &self,
+        want_sectors: u32,
+    ) -> Option<(x86_64::PhysAddr, *mut u8, usize, u32)> {
         let mut sectors = want_sectors.min(128); // 64 KiB max chunk
         while sectors > 0 {
             let bytes = (sectors as usize) * 512;
             let frames = (bytes + 4095) / 4096;
             if let Some(phys) = crate::memory::frame_allocator::allocate_contiguous_frames(frames) {
-                let virt = (crate::memory::paging::phys_offset().as_u64() + phys.as_u64()) as *mut u8;
+                let virt =
+                    (crate::memory::paging::phys_offset().as_u64() + phys.as_u64()) as *mut u8;
                 unsafe { core::ptr::write_bytes(virt, 0, frames * 4096) };
                 return Some((phys, virt, frames, sectors));
             }
@@ -566,7 +572,11 @@ impl VirtioBlock {
 impl BlockDevice for VirtioBlock {
     fn read_sectors(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), AbiError> {
         let total = self.total_sectors.load(Ordering::SeqCst);
-        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > total {
+        if (count as u64)
+            .checked_add(sector)
+            .ok_or(AbiError::OutOfBounds)?
+            > total
+        {
             return Err(AbiError::OutOfBounds);
         }
         let byte_len = (count as usize)
@@ -578,8 +588,9 @@ impl BlockDevice for VirtioBlock {
         let mut done_sectors = 0u32;
         while done_sectors < count {
             let remain = count - done_sectors;
-            let (phys, virt_ptr, frames, chunk_sectors) =
-                self.alloc_dma_bounce(remain).ok_or(AbiError::Other("VirtIO DMA OOM"))?;
+            let (phys, virt_ptr, frames, chunk_sectors) = self
+                .alloc_dma_bounce(remain)
+                .ok_or(AbiError::Other("VirtIO DMA OOM"))?;
             let chunk_bytes = (chunk_sectors as usize) * 512;
             let res = self.do_request_phys(
                 VIRTIO_BLK_T_IN,
@@ -606,7 +617,11 @@ impl BlockDevice for VirtioBlock {
 
     fn write_sectors(&self, sector: u64, count: u32, buf: &[u8]) -> Result<(), AbiError> {
         let total = self.total_sectors.load(Ordering::SeqCst);
-        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > total {
+        if (count as u64)
+            .checked_add(sector)
+            .ok_or(AbiError::OutOfBounds)?
+            > total
+        {
             return Err(AbiError::OutOfBounds);
         }
         let byte_len = (count as usize)
@@ -618,8 +633,9 @@ impl BlockDevice for VirtioBlock {
         let mut done_sectors = 0u32;
         while done_sectors < count {
             let remain = count - done_sectors;
-            let (phys, virt_ptr, frames, chunk_sectors) =
-                self.alloc_dma_bounce(remain).ok_or(AbiError::Other("VirtIO DMA OOM"))?;
+            let (phys, virt_ptr, frames, chunk_sectors) = self
+                .alloc_dma_bounce(remain)
+                .ok_or(AbiError::Other("VirtIO DMA OOM"))?;
             let chunk_bytes = (chunk_sectors as usize) * 512;
             unsafe {
                 core::ptr::copy_nonoverlapping(

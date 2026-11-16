@@ -21,6 +21,49 @@ pub fn run_all() {
         }};
     }
 
+    // ── eventfd semantics ────────────────────────────────────────────────────
+    // A real counter: write adds, read drains, and a read on an empty
+    // non-blocking fd reports EAGAIN instead of hanging (the bug that made this
+    // scheme necessary — the old fd ignored both directions).
+    test!("eventfd: counter drain, EAGAIN, semaphore", {
+        use crate::scheme::Scheme;
+        use crate::scheme::eventfd::{EventFdScheme, create};
+
+        const EFD_NONBLOCK: u32 = 0x800;
+        let scheme = EventFdScheme;
+        let mut out = [0u8; 8];
+
+        // Closure so `?`/early-out cannot escape the macro body.
+        let mut run = || -> Option<()> {
+            let id = create(0, EFD_NONBLOCK).ok()?;
+            scheme.write(id, &7u64.to_ne_bytes()).ok()?;
+            scheme.read(id, &mut out).ok()?;
+            if u64::from_ne_bytes(out) != 7 {
+                return None;
+            }
+            // Drained: the next non-blocking read must report EAGAIN, not hang.
+            if scheme.read(id, &mut out).is_ok() {
+                return None;
+            }
+            scheme.close(id).ok()?;
+
+            // Semaphore mode yields 1 per read and leaves the remainder.
+            let id2 = create(3, EFD_NONBLOCK | 1).ok()?;
+            scheme.read(id2, &mut out).ok()?;
+            if u64::from_ne_bytes(out) != 1 {
+                return None;
+            }
+            scheme.read(id2, &mut out).ok()?;
+            if u64::from_ne_bytes(out) != 1 {
+                return None;
+            }
+            scheme.close(id2).ok()?;
+            Some(())
+        };
+
+        run().is_some()
+    });
+
     // ── Scheduler tests ──────────────────────────────────────────────────────
     test!("scheduler: spawn idle task", {
         use crate::memory::VirtAddr;
@@ -58,7 +101,7 @@ pub fn run_all() {
         cpu.rip = 0x401234;
         cpu.rsp = 0x7FFF_0000;
         cpu.rax = 42;
-        let frame = SignalFrame::new(9, &cpu);
+        let frame = SignalFrame::new(9, &cpu, 0x4000_0000);
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 &frame as *const SignalFrame as *const u8,
@@ -187,6 +230,36 @@ pub fn run_all() {
     });
 
     // ── ABI detection tests ──────────────────────────────────────────────────
+    test!(
+        "abi: wait status encodes signal death so WTERMSIG sees it",
+        {
+            use crate::abi::{decode_wait_status, encode_wait_status};
+            use crate::process::signal::sig;
+
+            // Ordinary exits must land in bits 8..15 — the old behaviour.
+            let (exited, code, term) = decode_wait_status(encode_wait_status(0));
+            let mut ok = exited && code == 0 && term == 0;
+            let (exited, code, _) = decode_wait_status(encode_wait_status(43));
+            ok &= exited && code == 43;
+
+            // Exception-handler convention (interrupts.rs: SIGFPE = -8, SIGSEGV = -11).
+            let (exited, _, term) = decode_wait_status(encode_wait_status(-8));
+            ok &= !exited && term == sig::SIGFPE as i32;
+            let (exited, _, term) = decode_wait_status(encode_wait_status(-11));
+            ok &= !exited && term == sig::SIGSEGV as i32;
+
+            // kill(2) records 128 + signo; SIGKILL keeps its -1 marker, which must
+            // decode as SIGKILL and not as SIGHUP (the bug a naive -code has).
+            let (exited, _, term) =
+                decode_wait_status(encode_wait_status(128 + sig::SIGINT as i64));
+            ok &= !exited && term == sig::SIGINT as i32;
+            let (exited, _, term) = decode_wait_status(encode_wait_status(-1));
+            ok &= !exited && term == sig::SIGKILL as i32;
+
+            ok
+        }
+    );
+
     test!("abi: ELF magic detected", {
         use crate::abi::AbiPlugin;
         use crate::abi::linux::LINUX_PLUGIN;
@@ -285,6 +358,26 @@ pub fn run_all() {
                                     *((po + parent_frame.start_address().as_u64()).as_ptr::<u8>())
                                         == 0xAA
                                 };
+                                // Named flags: the aggregate bool alone cannot say
+                                // which stage of the COW path broke, and this test
+                                // has failed deterministically while shlib's loader
+                                // also misbehaves — the detail is the whole value.
+                                // `has_new` is informational only: the predicate below
+                                // does not currently test it.
+                                if !ok {
+                                    println!(
+                                        "[COW-DBG] writable={} parent_old={} split={} \
+                                         copied={} parent_clean={} | child_frame={:#x} \
+                                         parent_frame={:#x}",
+                                        child_writable,
+                                        parent_still_old,
+                                        frames_split,
+                                        copied_ok,
+                                        parent_unaffected,
+                                        child_frame.start_address().as_u64(),
+                                        parent_frame.start_address().as_u64()
+                                    );
+                                }
                                 ok = child_writable
                                     && parent_still_old
                                     && frames_split

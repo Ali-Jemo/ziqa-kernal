@@ -152,14 +152,48 @@ impl Timer {
                 if self.ticks >= entry.wake_tick {
                     // Transition process back to Ready
                     let pid = entry.pid;
-                    crate::process::scheduler::with_process_mut(pid, |proc| {
-                        if proc.state == crate::process::ProcessState::Blocked {
-                            proc.timed_out = true;
-                            proc.schedule_ready();
+                    // ISR context: the process table's RwLock read could
+                    // spin forever behind a writer preempted by this very
+                    // interrupt. try_read and retry next tick on contention
+                    // instead of risking a wedged CPU.
+                    let proc_arc = match crate::process::scheduler::SCHEDULER
+                        .process_table
+                        .try_read()
+                    {
+                        Some(table) => table.get(pid),
+                        None => continue,
+                    };
+                    let mut woke = false;
+                    if let Some(proc_arc) = proc_arc {
+                        let try_wake = |proc: &mut crate::process::Process| {
+                            if proc.state == crate::process::ProcessState::Blocked {
+                                proc.timed_out = true;
+                                proc.schedule_ready();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if let Some(mut proc) = proc_arc.try_lock() {
+                            woke = try_wake(&mut proc);
+                        } else {
+                            // A blocked/sleeping process is not running
+                            // anywhere, so the lock-less borrow is safe.
+                            unsafe {
+                                let proc =
+                                    crate::process::scheduler::get_process_lockless(&proc_arc);
+                                woke = try_wake(proc);
+                            }
                         }
-                    });
-                    *slot = None;
-                    self.sleeper_count = self.sleeper_count.saturating_sub(1);
+                        // Retire the slot once the wake landed or the
+                        // process is gone. Otherwise retry next tick.
+                        *slot = None;
+                        self.sleeper_count = self.sleeper_count.saturating_sub(1);
+                    } else {
+                        // Process no longer exists — retire the slot.
+                        *slot = None;
+                        self.sleeper_count = self.sleeper_count.saturating_sub(1);
+                    }
                 }
             }
         }

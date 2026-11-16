@@ -39,6 +39,36 @@ impl ShmManager {
         self.regions.get(&id)
     }
 
+    /// Validate an owner's tightly packed 32-bit surface against the logical
+    /// region size and return its byte length. This validates metadata only:
+    /// it does not grant access, pin frames, or make an address-space mapping.
+    /// The caller must separately authorize the session and arrange a safe
+    /// frame lifetime before reading any pixels.
+    pub fn validate_surface(
+        &self,
+        id: u32,
+        owner: Pid,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+    ) -> Result<usize, AbiError> {
+        let region = self
+            .regions
+            .get(&id)
+            .ok_or(AbiError::Other("SHM region not found"))?;
+        if region.owner != owner {
+            return Err(AbiError::PermissionDenied);
+        }
+        if width == 0 || height == 0 || width.checked_mul(4) != Some(stride_bytes) {
+            return Err(AbiError::OutOfBounds);
+        }
+        let len = (stride_bytes as usize)
+            .checked_mul(height as usize)
+            .filter(|&len| len <= region.size)
+            .ok_or(AbiError::OutOfBounds)?;
+        Ok(len)
+    }
+
     /// Create a new shared memory region
     pub fn create(&mut self, owner: Pid, size: usize) -> Result<u32, AbiError> {
         const MAX_SHM_BYTES: usize = 16 * 1024 * 1024;
@@ -64,6 +94,13 @@ impl ShmManager {
             // Zero SHM contents to avoid leaking prior data.
             let virt = crate::memory::paging::phys_offset() + frame.start_address().as_u64();
             unsafe { core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 4096) };
+            // Region ownership outlives any one mapping. Mark shared so address-space
+            // teardown does not free frames still owned by the region.
+            if let Some(info) =
+                crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+            {
+                info.init_used(crate::memory::page_info::RefKind::Shared);
+            }
             frames.push(frame);
         }
         drop(fa_guard);
@@ -102,7 +139,10 @@ impl ShmManager {
 
     /// Attach a region to the current process address space.
     /// Uses deterministic slot `SHM_BASE + id * SHM_SLOT_SIZE` so `translate`/io_uring
-    /// vaddr resolution remain correct.
+    /// vaddr resolution remain correct. `pid` is checked for authorization only;
+    /// it does not select another address space. A returned address is valid only
+    /// while the current page table retains the mapping. This method does not pin
+    /// frames against process teardown or fork, and repeated attachment may fail.
     pub fn attach(&self, id: u32, pid: Pid) -> Result<u64, AbiError> {
         let (current_pid, has_cap) = crate::process::scheduler::with_current_task(|proc| {
             let cap = proc
@@ -201,6 +241,124 @@ impl ShmManager {
         Ok(virt_base)
     }
 
+    pub fn get_region_owner(&self, id: u32) -> Option<Pid> {
+        self.regions.get(&id).map(|r| r.owner)
+    }
+
+
+    /// Free every region owned by `owner`; returns how many were released.
+    /// Shared frames are not process-owned page-table entries, so they must
+    /// be returned here explicitly when their owning process exits.
+    pub fn release_owned_by(&mut self, owner: Pid) -> usize {
+        let ids: alloc::vec::Vec<u32> = self
+            .regions
+            .iter()
+            .filter_map(|(&id, region)| (region.owner == owner).then_some(id))
+            .collect();
+        for id in &ids {
+            if let Some(region) = self.regions.remove(id) {
+                for frame in region.phys_frames {
+                    if let Some(info) =
+                        crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+                    {
+                        if info.remove_ref() == Some(0) || !info.is_used() {
+                            info.mark_free();
+                            unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+                        }
+                    }
+                }
+            }
+        }
+        ids.len()
+    }
+
+    /// Copy a validated packed 32-bit surface into `dst`.
+    ///
+    /// Reads frames by physical address under the SHM lock, so no caller address
+    /// space is dereferenced and no frame reference escapes this call.
+    pub fn copy_surface(
+        &self,
+        id: u32,
+        owner: Pid,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        dst: &mut [u8],
+    ) -> Result<(), AbiError> {
+        let size = self.validate_surface(id, owner, width, height, stride_bytes)?;
+        if dst.len() < size {
+            return Err(AbiError::Other("destination too small"));
+        }
+        let region = self.regions.get(&id).ok_or(AbiError::Other("EBADF"))?;
+        let po = crate::memory::paging::phys_offset();
+        for (i, frame) in region.phys_frames.iter().copied().enumerate() {
+            let start = i * 4096;
+            if start >= size {
+                break;
+            }
+            let n = (size - start).min(4096);
+            let src = po + frame.start_address().as_u64();
+            // SAFETY: the frame belongs to this region, is held by the SHM lock,
+            // and `phys_offset` maps all usable physical frames.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr::<u8>(), dst[start..].as_mut_ptr(), n)
+            };
+        }
+        Ok(())
+    }
+
+    /// Copy into a region owned by the caller (in-kernel Wayland server).
+    /// Offset/length are validated against the logical region size.
+    pub fn write_region(&mut self, id: u32, offset: usize, data: &[u8]) -> Result<(), AbiError> {
+        let region = self.regions.get(&id).ok_or(AbiError::Other("EBADF"))?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or(AbiError::OutOfBounds)?;
+        if end > region.size {
+            return Err(AbiError::OutOfBounds);
+        }
+        let po = crate::memory::paging::phys_offset();
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = offset + done;
+            let page = pos / 4096;
+            let in_page = pos % 4096;
+            let chunk = (4096 - in_page).min(data.len() - done);
+            let Some(frame) = region.phys_frames.get(page).copied() else {
+                return Err(AbiError::OutOfBounds);
+            };
+            let dst = po + frame.start_address().as_u64() + in_page as u64;
+            // SAFETY: frame belongs to this locked region and is direct-mapped.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data[done..].as_ptr(),
+                    dst.as_mut_ptr::<u8>(),
+                    chunk,
+                )
+            };
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Destroy one region by id, returning whether it existed.
+    pub fn destroy(&mut self, id: u32) -> bool {
+        let Some(region) = self.regions.remove(&id) else {
+            return false;
+        };
+        for frame in region.phys_frames {
+            if let Some(info) =
+                crate::memory::page_info::get_page_info(frame.start_address().as_u64())
+            {
+                if info.remove_ref() == Some(0) || !info.is_used() {
+                    info.mark_free();
+                    unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
+                }
+            }
+        }
+        true
+    }
+
     /// Find which SHM region contains this virtual address for a given process (Simplified)
     pub fn find_region_by_vaddr(&self, vaddr: u64) -> Option<u32> {
         // In our simplified SHM, they live in 0x8000_0000 + (id * 16MB)
@@ -228,3 +386,63 @@ impl ShmManager {
 }
 
 pub static SHM: Mutex<ShmManager> = Mutex::new(ShmManager::new());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_copy_rejects_bad_destination_and_unknown_region() {
+        let mut shm = ShmManager::new();
+        shm.regions.insert(
+            1,
+            ShmRegion {
+                id: 1,
+                owner: Pid(7),
+                phys_frames: alloc::vec::Vec::new(),
+                size: 128,
+            },
+        );
+        // No frames are reachable without a real physical mapping, so a
+        // metadata-only region must fail before any read is attempted.
+        let mut dst = [0u8; 128];
+        assert!(matches!(
+            shm.copy_surface(1, Pid(8), 8, 4, 32, &mut dst),
+            Err(AbiError::PermissionDenied)
+        ));
+        assert!(
+            shm.copy_surface(1, Pid(7), 8, 4, 32, &mut dst[..16])
+                .is_err()
+        );
+        assert!(shm.copy_surface(2, Pid(7), 8, 4, 32, &mut dst).is_err());
+    }
+
+    #[test]
+    fn surface_validation_checks_owner_geometry_and_logical_size() {
+        let mut shm = ShmManager::new();
+        shm.regions.insert(
+            1,
+            ShmRegion {
+                id: 1,
+                owner: Pid(7),
+                phys_frames: alloc::vec::Vec::new(),
+                size: 128,
+            },
+        );
+
+        assert!(matches!(shm.validate_surface(1, Pid(7), 8, 4, 32), Ok(128)));
+        assert!(shm.validate_surface(2, Pid(7), 8, 4, 32).is_err());
+        assert!(matches!(
+            shm.validate_surface(1, Pid(8), 8, 4, 32),
+            Err(AbiError::PermissionDenied)
+        ));
+        assert!(shm.validate_surface(1, Pid(7), 0, 4, 0).is_err());
+        assert!(shm.validate_surface(1, Pid(7), 8, 0, 32).is_err());
+        assert!(shm.validate_surface(1, Pid(7), 8, 4, 36).is_err());
+        assert!(shm.validate_surface(1, Pid(7), 8, 5, 32).is_err());
+        assert!(
+            shm.validate_surface(1, Pid(7), u32::MAX, 1, u32::MAX)
+                .is_err()
+        );
+    }
+}

@@ -73,6 +73,10 @@ pub fn run_all() {
             with_process_mut(pid, |proc| {
                 proc.capabilities
                     .grant(ResourceKind::Memory, perms, 0, None);
+                // `memory:physical` additionally requires DeviceIo (it maps
+                // arbitrary RAM); without it open() is denied outright.
+                proc.capabilities
+                    .grant(ResourceKind::DeviceIo, Permissions::full(), 0, None);
             });
 
             let prev = SCHEDULER.current_pid();
@@ -100,6 +104,34 @@ pub fn run_all() {
                 );
                 ok = false;
             }
+        }
+
+        // A full Memory cap without DeviceIo must be denied at open():
+        // memory:physical maps arbitrary RAM, which is a DeviceIo-class
+        // privilege, not a Memory one.
+        let mut devio_denied = false;
+        if let Some(pid) = SCHEDULER.spawn(
+            AbiKind::ZiqaNative,
+            VirtAddr::new(0x1000),
+            VirtAddr::new(0x7FFF_FFFF_000),
+        ) {
+            with_process_mut(pid, |proc| {
+                proc.capabilities
+                    .grant(ResourceKind::Memory, Permissions::full(), 0, None);
+            });
+            let prev = SCHEDULER.current_pid();
+            SCHEDULER.set_current_pid(Some(pid));
+            let scheme = MemoryScheme::new();
+            devio_denied = scheme.open("physical", 0).is_err();
+            SCHEDULER.set_current_pid(prev);
+            SCHEDULER.exit_process(pid, 0);
+            SCHEDULER.waitpid(Pid(0), pid.0 as i64, 0);
+        }
+        if !devio_denied {
+            crate::println!(
+                "[TEST]   memory scheme: physical open without DeviceIo was NOT denied"
+            );
+            ok = false;
         }
         ok
     });
@@ -673,7 +705,11 @@ pub fn run_all() {
             VirtAddr::new(0x7000),
         );
 
-        let vaddr = VirtAddr::new(0x100_0000);
+        // 0x100_0000 sits inside the kernel image (linked at 0x100000, ~40MB
+        // of .text/.rodata/.bss), which every cloned page table inherits —
+        // map_to correctly reported PageAlreadyMapped. Use a VA above the
+        // kernel image and outside every other test's scratch range.
+        let vaddr = VirtAddr::new(0x4000_0000);
         let vma = Vma::new(vaddr, 4096, MemoryRegionFlags::read_write());
         proc.add_region(vma);
 
@@ -682,6 +718,7 @@ pub fn run_all() {
 
             let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
             let fa = fa_guard.as_mut().unwrap();
+            use x86_64::structures::paging::mapper::Translate;
             use x86_64::structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags};
             let page_frame = fa.allocate_frame().unwrap();
             drop(fa_guard);
@@ -696,7 +733,17 @@ pub fn run_all() {
                     | PageTableFlags::USER_ACCESSIBLE;
                 let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
                 let fa = fa_guard.as_mut().unwrap();
-                let _ = mapper.map_to(page, page_frame, flags, fa).unwrap().flush();
+                let mapped = mapper.map_to(page, page_frame, flags, fa);
+                if mapped.is_err() {
+                    // Diagnostic: what does the cloned table already hold here?
+                    let existing = mapper.translate_addr(page.start_address());
+                    crate::println!(
+                        "[TEST-DIAG] map_to failed at {:#x}: existing={:?}",
+                        vaddr.as_u64(),
+                        existing.map(|p| p.as_u64())
+                    );
+                }
+                let _ = mapped.unwrap().flush();
             }
 
             let virt = po + page_frame.start_address().as_u64();

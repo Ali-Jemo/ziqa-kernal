@@ -60,10 +60,12 @@ fn send_msg(opcode: u8, payload: &[u8]) {
 /// Kernel-thread entry for the built-in demo client.
 pub fn demo_client_main(_arg: *const ()) {
     let pid = crate::process::scheduler::SCHEDULER.current_pid();
+    crate::println!("[DemoClient] started pid={:?}", pid.map(|p| p.0));
     if let Some(pid) = pid {
         crate::timer::sleep_ms(pid, 1000);
         crate::process::scheduler::yield_now();
     }
+    crate::println!("[DemoClient] woke, creating SHM");
 
     let (fb_w, fb_h) = framebuffer_size();
     let (width, height, pos_x, pos_y) = demo_surface_geometry(fb_w, fb_h);
@@ -121,12 +123,22 @@ pub fn demo_client_main(_arg: *const ()) {
         y: pos_y,
     };
     send_msg(OpCode::SetPosition as u8, unsafe { any_as_bytes(&pos) });
+    crate::println!(
+        "[DemoClient] surface {} requested {}x{} at {},{} shm={}",
+        DEMO_SURFACE_ID,
+        width,
+        height,
+        pos_x,
+        pos_y,
+        shm_id
+    );
 
     let shm_ptr = shm_addr as *mut u32;
     let shm_slice = unsafe {
         core::slice::from_raw_parts_mut(shm_ptr, (width * height) as usize)
     };
     let mut tick: u32 = 0;
+    let mut announced = false;
 
     // 6. Render loop
     loop {
@@ -150,6 +162,10 @@ pub fn demo_client_main(_arg: *const ()) {
             height,
         };
         send_msg(OpCode::Flush as u8, unsafe { any_as_bytes(&flush) });
+        if !announced {
+            crate::println!("[DemoClient] first flush sent");
+            announced = true;
+        }
 
         if let Some(pid) = pid {
             crate::timer::sleep_ms(pid, DEMO_FRAME_MS);

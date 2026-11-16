@@ -2,62 +2,72 @@
 ///
 /// In this system, everything is a resource identified by a URL (scheme:path).
 /// Drivers, filesystems, and network protocols all implement this trait.
-
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use spin::Mutex;
 
+pub mod acpi;
 pub mod debug;
-pub mod pipe;
-pub mod pty;
-pub mod user;
-pub mod time;
+pub mod display;
+pub mod dtb;
+pub mod event;
+pub mod eventfd;
+pub mod inotify;
+pub mod input_bridge;
 pub mod irq;
 pub mod keyboard;
-pub mod proc;
-pub mod acpi;
-pub mod dtb;
-pub mod serio;
 pub mod memory;
-pub mod event;
-pub mod sys;
-pub mod rand;
-pub mod orbital_bridge;
 pub mod namespace;
-pub mod input_bridge;
+pub mod orbital_bridge;
+pub mod pipe;
+pub mod proc;
+pub mod procfs;
+pub mod pty;
+pub mod rand;
+pub mod serio;
+pub mod sys;
+pub mod time;
+pub mod timerfd;
+pub mod user;
 
+use self::acpi::AcpiScheme;
 use self::debug::DebugScheme;
-use self::pipe::PipeScheme;
-use self::pty::PtyScheme;
-use self::time::TimeScheme;
-use self::proc::ProcScheme;
+use self::display::DisplayScheme;
+use self::dtb::DtbScheme;
+use self::event::EventScheme;
+use self::eventfd::EventFdScheme;
+use self::inotify::InotifyScheme;
 use self::irq::IrqSchemeWrapper;
 use self::keyboard::KeyboardScheme;
-use self::dtb::DtbScheme;
-use self::serio::SerioScheme;
-use self::acpi::AcpiScheme;
 use self::memory::MemoryScheme;
-use self::event::EventScheme;
-use self::user::UserScheme;
-use self::orbital_bridge::OrbitalBridge;
-use self::sys::SysScheme;
-use self::rand::RandScheme;
 use self::namespace::NamespaceScheme;
+use self::orbital_bridge::OrbitalBridge;
+use self::pipe::PipeScheme;
+use self::proc::ProcScheme;
+use self::procfs::ProcFsScheme;
+use self::pty::PtyScheme;
+use self::rand::RandScheme;
+use self::serio::SerioScheme;
+use self::sys::SysScheme;
+use self::time::TimeScheme;
+use self::timerfd::TimerFdScheme;
+use self::user::UserScheme;
 
 pub type SchemeResult<T> = Result<T, crate::abi::AbiError>;
 
 pub trait Scheme: Send + Sync {
     /// Open a resource at the given path
     fn open(&self, path: &str, flags: usize) -> SchemeResult<usize>;
-    
+
     /// Read from a resource
     fn read(&self, id: usize, buf: &mut [u8]) -> SchemeResult<usize>;
-    
+
     /// Write to a resource
     fn write(&self, id: usize, buf: &[u8]) -> SchemeResult<usize>;
-    
+
     /// Check for readiness events. Used by the event scheme.
     fn fevent(&self, _id: usize, _flags: usize) -> SchemeResult<usize> {
         Ok(0) // Default: not ready
@@ -69,13 +79,13 @@ pub trait Scheme: Send + Sync {
     fn ioctl(&self, _id: usize, _request: usize, _arg: usize) -> SchemeResult<usize> {
         Err(crate::abi::AbiError::Other("ENOTTY: ioctl not supported"))
     }
-    
+
     /// Close a resource
     fn close(&self, id: usize) -> SchemeResult<()>;
 }
 
 pub struct SchemeRegistry {
-    schemes: BTreeMap<String, Box<dyn Scheme>>,
+    schemes: BTreeMap<String, Arc<dyn Scheme>>,
 }
 
 impl SchemeRegistry {
@@ -84,18 +94,23 @@ impl SchemeRegistry {
             schemes: BTreeMap::new(),
         }
     }
-    
+
     pub fn iter_names(&self) -> alloc::vec::Vec<String> {
         self.schemes.keys().cloned().collect()
     }
-    
+
     pub fn register(&mut self, name: &str, scheme: Box<dyn Scheme>) {
         crate::klog!(crate::klog::Level::Debug, "scheme: registered {}", name);
-        self.schemes.insert(name.to_string(), scheme);
+        self.schemes.insert(name.to_string(), Arc::from(scheme));
     }
-    
-    pub fn get(&self, name: &str) -> Option<&dyn Scheme> {
-        self.schemes.get(name).map(|s| s.as_ref())
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Scheme>> {
+        self.schemes.get(name).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test(&mut self, name: &str, scheme: Arc<dyn Scheme>) {
+        self.schemes.insert(name.to_string(), scheme);
     }
 }
 
@@ -109,24 +124,40 @@ pub fn init() {
     registry.register("pipe", Box::new(PipeScheme::new()));
     registry.register("pty", Box::new(PtyScheme::new()));
     registry.register("time", Box::new(TimeScheme::new()));
-    registry.register("proc", Box::new(ProcScheme::new()));
+    // procfs supersedes the older ProcScheme: /proc routing in sys_open now
+    // resolves every path, not just two literal strings.
+    registry.register("proc", Box::new(ProcFsScheme::new()));
     registry.register("irq", Box::new(IrqSchemeWrapper::new()));
     registry.register("keyboard", Box::new(KeyboardScheme::new()));
     registry.register("acpi", Box::new(AcpiScheme::new()));
     registry.register("dtb", Box::new(DtbScheme::new()));
     registry.register("memory", Box::new(MemoryScheme::new()));
     registry.register("event", Box::new(EventScheme::new()));
+    registry.register("eventfd", Box::new(EventFdScheme));
+    registry.register("timerfd", Box::new(TimerFdScheme));
+    registry.register("inotify", Box::new(InotifyScheme));
     registry.register("serio", Box::new(SerioScheme::new()));
     registry.register("user", Box::new(UserScheme::new()));
     registry.register("", Box::new(UserScheme::new()));
     registry.register("sys", Box::new(SysScheme::new()));
     registry.register("rand", Box::new(RandScheme::new()));
     registry.register("namespace", Box::new(NamespaceScheme::new()));
+    // Orbital/compat display bridges (existing path).
     registry.register("display_v2", Box::new(OrbitalBridge::new()));
     registry.register("display", Box::new(OrbitalBridge::new()));
     registry.register("orbital", Box::new(OrbitalBridge::new()));
     registry.register("input", Box::new(OrbitalBridge::new()));
+    // Experimental Ziqa-native display sessions with copy-based buffers and real
+    // present acknowledgements. Not libwayland/AF_UNIX compatible.
+    registry.register("zdp", Box::new(DisplayScheme::new()));
+    registry.register("ziqa_display", Box::new(DisplayScheme::new()));
     // Log registered schemes
-    crate::klog!(crate::klog::Level::Info, "init: ZiqaScheme registry initialized");
-    crate::klog!(crate::klog::Level::Info, "Scheme: acpi, dtb, memory, event, serio, user, sys, namespace registered");
+    crate::klog!(
+        crate::klog::Level::Info,
+        "init: ZiqaScheme registry initialized"
+    );
+    crate::klog!(
+        crate::klog::Level::Info,
+        "Scheme: acpi, dtb, memory, event, serio, user, sys, namespace, display(orbital), zdp/ziqa_display registered"
+    );
 }

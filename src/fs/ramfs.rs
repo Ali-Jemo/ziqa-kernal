@@ -35,9 +35,7 @@ impl File for RamFile {
     }
 
     fn write(&mut self, buf: &[u8], offset: usize) -> Result<usize, AbiError> {
-        let end = offset
-            .checked_add(buf.len())
-            .ok_or(AbiError::OutOfBounds)?;
+        let end = offset.checked_add(buf.len()).ok_or(AbiError::OutOfBounds)?;
         if end > self.data.len() {
             // Bound growth to avoid OOM/panic on absurd offsets.
             if end > 64 * 1024 * 1024 {
@@ -55,5 +53,15 @@ impl File for RamFile {
 
     fn size(&self) -> usize {
         self.data.len()
+    }
+
+    fn truncate(&mut self, new_size: usize) -> Result<(), AbiError> {
+        // Bound growth like write(): an absurd ftruncate must not OOM the
+        // kernel heap. 64 MiB matches the write() ceiling.
+        if new_size > 64 * 1024 * 1024 {
+            return Err(AbiError::OutOfBounds);
+        }
+        self.data.resize(new_size, 0);
+        Ok(())
     }
 }

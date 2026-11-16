@@ -45,21 +45,17 @@ impl AbiPlugin for WasmAbiPlugin {
         Ok(())
     }
 
-    fn handle_syscall(&self, _handler: &dyn crate::abi::handler::SyscallHandler, ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    fn handle_syscall(
+        &self,
+        _handler: &dyn crate::abi::handler::SyscallHandler,
+        ctx: &mut SyscallContext,
+    ) -> Result<u64, AbiError> {
         match ctx.number {
             // WASI sched_yield (syscall 10)
             10 => sched_yield(),
-            // WASI random_get (syscall 21)
-            21 => {
-                // Use timer-based entropy for random_get
-                let _buf_ptr = ctx.args[0] as usize;
-                let buf_len = ctx.args[1] as usize;
-                // Fill with pseudo-random data from timer
-                let _seed = crate::timer::uptime_ms();
-                // We can't easily write to user memory here without WasmInstance
-                // Return bytes requested as success
-                Ok(buf_len as u64)
-            }
+            // This route has no WasmInstance or linear-memory mapping. Never
+            // report success without writing the requested bytes.
+            21 => Ok(52), // WASI __WASI_ERRNO_NOSYS
             // WASI proc_exit
             99 => {
                 let status = ctx.args[0] as i64;
@@ -83,18 +79,45 @@ pub fn sched_yield() -> Result<u64, AbiError> {
     Ok(0)
 }
 
-/// WASI random_get — fill buffer with random bytes.
-/// Currently fills with pseudo-random data from timer entropy.
-pub fn random_get(_instance: &mut WasmInstance, args: &[i32]) -> Result<u64, AbiError> {
-    if args.len() < 2 {
+/// WASI random_get returns an errno, not a byte count. Validate the complete
+/// linear-memory range before writing; never report success for a short fill.
+pub fn random_get(instance: &mut WasmInstance, args: &[i32]) -> Result<u64, AbiError> {
+    if args.len() != 2 {
         return Err(AbiError::Other("random_get requires 2 args"));
     }
-    let _buf_ptr = args[0] as usize;
-    let buf_len = args[1] as usize;
-    // Use timer ticks for simple entropy (in production, use hardware RNG)
-    let _seed = crate::timer::uptime_ms() as u64;
-    // Return bytes written; actual fill happens in execute_function for WASI imports
-    Ok(buf_len as u64)
+    let start = args[0] as u32 as usize;
+    let len = args[1] as u32 as usize;
+    let Some(end) = start.checked_add(len) else {
+        return Ok(21); // WASI __WASI_ERRNO_FAULT
+    };
+    let Some(buf) = instance.memory.get_mut(start..end) else {
+        return Ok(21); // WASI __WASI_ERRNO_FAULT
+    };
+    match crate::scheme::rand::fill(buf) {
+        Ok(n) if n == len => Ok(0),
+        _ => Ok(6), // WASI __WASI_ERRNO_AGAIN
+    }
+}
+
+#[cfg(test)]
+mod random_tests {
+    use super::{WasmInstance, random_get};
+
+    #[test]
+    fn random_get_checks_bounds_and_reports_entropy_failure() {
+        let mut instance = WasmInstance {
+            memory: alloc::vec![0; 16],
+            functions: alloc::vec![],
+            type_sigs: alloc::vec![],
+            start_func_idx: None,
+        };
+        assert_eq!(random_get(&mut instance, &[16, 0]).unwrap(), 0);
+        assert_eq!(random_get(&mut instance, &[15, 2]).unwrap(), 21);
+        assert_eq!(random_get(&mut instance, &[-1, 1]).unwrap(), 21);
+        assert!(random_get(&mut instance, &[0]).is_err());
+        let result = random_get(&mut instance, &[0, 16]).unwrap();
+        assert!(result == 0 || result == 6);
+    }
 }
 
 // ─── LEB128 Reader Helpers ───────────────────────────────────────────────────
@@ -546,6 +569,11 @@ pub fn execute_function(
 
     match func_info {
         WasmFunctionInfo::Imported { module, name } => {
+            if module == "wasi_snapshot_preview1" && name == "random_get" {
+                return random_get(instance, args)
+                    .map(|errno| Some(errno as i32))
+                    .map_err(|_| "Invalid random_get arguments");
+            }
             if module == "wasi_snapshot_preview1" && name == "fd_write" {
                 let fd = args[0];
                 let iovs_ptr = args[1] as usize;
@@ -704,8 +732,7 @@ pub fn execute_function(
                 let current_pid = crate::process::scheduler::with_current_task(|p| p.pid);
                 if let Some(pid) = current_pid {
                     x86_64::instructions::interrupts::without_interrupts(|| {
-                        crate::process::scheduler::SCHEDULER
-                            .exit_process(pid, status);
+                        crate::process::scheduler::SCHEDULER.exit_process(pid, status);
                     });
                 }
                 return Ok(Some(0));
@@ -988,7 +1015,8 @@ pub extern "C" fn wasm_interpreter_entry() {
     // Clone the binary out under the process lock with interrupts disabled.
     // The clone happens inside the closure, so the lock is released before
     // we proceed to interpret the module.
-    let binary_opt: Option<alloc::vec::Vec<u8>> = crate::process::scheduler::with_current_task(|p| p.binary_data.clone());
+    let binary_opt: Option<alloc::vec::Vec<u8>> =
+        crate::process::scheduler::with_current_task(|p| p.binary_data.clone());
 
     let binary = match binary_opt {
         Some(b) => b,

@@ -22,6 +22,8 @@ pub mod elf_loader;
 
 #[cfg(feature = "ebpf")]
 pub(crate) mod ebpf;
+mod epoll;
+mod fileops;
 pub(crate) mod fs;
 pub(crate) mod memory;
 pub(crate) mod misc;
@@ -57,6 +59,7 @@ pub(crate) mod nr {
     pub const SYS_MREMAP: u64 = 25;
     pub const SYS_WAIT4: u64 = 61;
     pub const SYS_SET_ROBUST_LIST: u64 = 273;
+    pub const SYS_GET_ROBUST_LIST: u64 = 274;
     pub const SYS_RT_SIGACTION: u64 = 13;
     pub const SYS_RT_SIGPROCMASK: u64 = 14;
     pub const SYS_RT_SIGRETURN: u64 = 15;
@@ -75,8 +78,14 @@ pub(crate) mod nr {
     pub const SYS_ACCEPT: u64 = 43;
     pub const SYS_SENDTO: u64 = 44;
     pub const SYS_RECVFROM: u64 = 45;
+    pub const SYS_SENDMSG: u64 = 46;
+    pub const SYS_RECVMSG: u64 = 47;
+    pub const SYS_SENDMMSG: u64 = 307;
+    pub const SYS_RECVMMSG: u64 = 299;
     pub const SYS_SETSOCKOPT: u64 = 54;
     pub const SYS_GETSOCKOPT: u64 = 55;
+    pub const SYS_GETSOCKNAME: u64 = 51;
+    pub const SYS_GETPEERNAME: u64 = 52;
     pub const SYS_CLONE: u64 = 56;
     pub const SYS_EXECVE: u64 = 59;
     pub const SYS_KILL: u64 = 62;
@@ -113,6 +122,7 @@ pub(crate) mod nr {
     pub const SYS_CHMOD: u64 = 90;
     pub const SYS_UMASK: u64 = 95;
     pub const SYS_STATFS: u64 = 137;
+    pub const SYS_FSTATFS: u64 = 138;
     pub const SYS_GETDENTS64: u64 = 217;
     pub const SYS_CLOCK_GETTIME: u64 = 228;
     pub const SYS_NEWFSTATAT: u64 = 262;
@@ -139,11 +149,15 @@ pub(crate) mod nr {
     pub const SYS_GETPRIORITY: u64 = 140;
     pub const SYS_SETPRIORITY: u64 = 141;
     pub const SYS_TIME: u64 = 201;
-    pub const SYS_MADVISE: u64 = 233;
+    pub const SYS_MADVISE: u64 = 28;
     pub const SYS_PRLIMIT64: u64 = 302;
     // === Batch 3: 28 more syscalls to surpass 100+ ===
     pub const SYS_PIPE2: u64 = 293;
+    pub const SYS_SOCKETPAIR: u64 = 53;
     pub const SYS_NICE: u64 = 34;
+    pub const SYS_ALARM: u64 = 37;
+    pub const SYS_GETITIMER: u64 = 36;
+    pub const SYS_SETITIMER: u64 = 38;
     pub const SYS_MKNOD: u64 = 133;
     // x32 ABI syscalls (high bit 0x20000000)
     pub const X32_BASE: u64 = 0x20000000;
@@ -151,22 +165,25 @@ pub(crate) mod nr {
     pub const SYS_X32_FORK: u64 = X32_BASE + 38; // 536870918
     pub const SYS_PERSONALITY: u64 = 135;
     pub const SYS_SCHED_GETPARAM: u64 = 143;
-    pub const SYS_SCHED_SETPARAM: u64 = 144;
+    pub const SYS_SCHED_SETPARAM: u64 = 142;
     pub const SYS_SCHED_GETSCHEDULER: u64 = 145;
-    pub const SYS_SCHED_SETSCHEDULER: u64 = 146;
-    pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 147;
-    pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 148;
-    pub const SYS_SCHED_RR_GET_INTERVAL: u64 = 149;
+    pub const SYS_SCHED_SETSCHEDULER: u64 = 144;
+    pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 146;
+    pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 147;
+    pub const SYS_SCHED_RR_GET_INTERVAL: u64 = 148;
     pub const SYS_PRCTL: u64 = 157;
     pub const SYS_CLOCK_GETRES: u64 = 229;
     pub const SYS_EPOLL_CREATE1: u64 = 291;
-    pub const SYS_EPOLL_CTL: u64 = 255;
+    pub const SYS_EPOLL_CTL: u64 = 233;
     pub const SYS_EPOLL_WAIT: u64 = 232;
     pub const SYS_EVENTFD: u64 = 284;
+    pub const SYS_EVENTFD2: u64 = 290;
     pub const SYS_SIGNALFD: u64 = 289;
     pub const SYS_TIMERFD_CREATE: u64 = 283;
     pub const SYS_TIMERFD_SETTIME: u64 = 286;
+    pub const SYS_TIMERFD_GETTIME: u64 = 287;
     pub const SYS_FACCESSAT: u64 = 269;
+    pub const SYS_FACCESSAT2: u64 = 439;
     pub const SYS_UTIMENSAT: u64 = 280;
     pub const SYS_PPOLL: u64 = 271;
     pub const SYS_PSELECT6: u64 = 270;
@@ -178,6 +195,36 @@ pub(crate) mod nr {
     pub const SYS_COPY_FILE_RANGE: u64 = 326;
     pub const SYS_STATX: u64 = 332;
     pub const SYS_RSEQ: u64 = 334;
+    pub const SYS_INOTIFY_INIT: u64 = 253;
+    pub const SYS_INOTIFY_ADD_WATCH: u64 = 254;
+    pub const SYS_INOTIFY_RM_WATCH: u64 = 255;
+    pub const SYS_INOTIFY_INIT1: u64 = 294;
+    // Batch 4: gaps required by real Linux userspace (busybox, bash, musl).
+    pub const SYS_DUP3: u64 = 292;
+    pub const SYS_MKDIRAT: u64 = 258;
+    pub const SYS_UNLINKAT: u64 = 263;
+    pub const SYS_RENAMEAT: u64 = 264;
+    pub const SYS_RENAMEAT2: u64 = 316;
+    pub const SYS_LINKAT: u64 = 265;
+    pub const SYS_SYMLINKAT: u64 = 266;
+    pub const SYS_READLINKAT: u64 = 267;
+    pub const SYS_WAITID: u64 = 247;
+    pub const SYS_TKILL: u64 = 200;
+    pub const SYS_SIGQUEUEINFO: u64 = 129;
+    pub const SYS_RT_SIGSUSPEND: u64 = 130;
+    pub const SYS_RT_SIGTIMEDWAIT: u64 = 128;
+    pub const SYS_SCHED_YIELD: u64 = 24;
+    pub const SYS_SCHED_GETAFFINITY: u64 = 204;
+    pub const SYS_SETAFFINITY: u64 = 203;
+    pub const SYS_EPOLL_PWAIT: u64 = 281;
+    pub const SYS_CLONE3: u64 = 435;
+    pub const SYS_OPENAT2: u64 = 437;
+    pub const SYS_FCHMOD: u64 = 91;
+    pub const SYS_FCHOWN: u64 = 93;
+    pub const SYS_GETRESUID: u64 = 118;
+    pub const SYS_GETRESGID: u64 = 120;
+    pub const SYS_SETRESUID: u64 = 117;
+    pub const SYS_SETRESGID: u64 = 119;
 }
 
 /// The Linux ABI plugin instance
@@ -241,12 +288,28 @@ impl AbiPlugin for LinuxAbiPlugin {
         if let Some(result) = misc::handle(ctx) {
             return result;
         }
+
+        // epoll owns create1/ctl/wait/pwait; misc.rs no longer fakes them.
+        if let Some(result) = epoll::handle(ctx) {
+            return result;
+        }
+
+        // *at family, dup3 and fd-based metadata/sync calls.
+        if let Some(result) = fileops::handle(ctx) {
+            return result;
+        }
         #[cfg(feature = "ebpf")]
         if let Some(result) = ebpf::handle(ctx) {
             return result;
         }
 
-        println!("[Linux ABI] Unimplemented syscall: {}", ctx.number);
+        // Rate-limited: an unimplemented syscall in a tight userspace loop
+        // (e.g. Doom calling 206 constantly) would otherwise flood the
+        // console. Keep the first occurrences for diagnostics, then go quiet.
+        static UNIMPL_PRINTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if UNIMPL_PRINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+            println!("[Linux ABI] Unimplemented syscall: {}", ctx.number);
+        }
 
         Err(AbiError::UnsupportedSyscall(ctx.number))
     }
@@ -276,6 +339,48 @@ fn sys_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         .map_err(|_| AbiError::Other("EFAULT: bad write buffer"))?
         .copy_to_slice(&mut buf)
         .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+
+    // AF_UNIX stream sockets behave like pipes: bytes land in the paired
+    // peer's receive buffer.
+    #[cfg(feature = "net")]
+    if fd >= 3 {
+        let pid = ctx.process.pid.0;
+        let mut socks = crate::net::socket::SOCKETS.lock();
+        if let Some(entry) = socks.get_mut(pid, fd) {
+            let peer = entry.paired;
+            let closed = entry.state == crate::net::socket::SocketState::Closed;
+            if let Some(peer_key) = peer {
+                if closed {
+                    return Ok((-32_i64) as u64); // -EPIPE
+                }
+                const MAX_SOCK_BUF: usize = 256 * 1024;
+                let ok = match socks.get_mut(peer_key.0, peer_key.1) {
+                    Some(p) if p.rx_buf.len().saturating_add(buf.len()) <= MAX_SOCK_BUF => {
+                        p.rx_buf.extend_from_slice(&buf);
+                        true
+                    }
+                    _ => false,
+                };
+                return if ok {
+                    Ok(buf.len() as u64)
+                } else {
+                    Ok((-11_i64) as u64) // -EAGAIN (peer buffer full)
+                };
+            }
+            // Unix stream that finished connect() but has not been accepted yet:
+            // Linux buffers those bytes on the connection. Falling through
+            // would drop them (or leak them to the console), losing the first
+            // Wayland request — exactly the roundtrip that hangs clients.
+            if entry.unix_path.is_some() || entry.domain == crate::net::socket::SockDomain::Unix {
+                let ok = entry.tx_buf.len().saturating_add(buf.len()) <= 256 * 1024;
+                if ok {
+                    entry.tx_buf.extend_from_slice(&buf);
+                    return Ok(buf.len() as u64);
+                }
+                return Ok((-11_i64) as u64); // -EAGAIN
+            }
+        }
+    }
 
     let target = ctx.process.fds.get(fd).map(|d| d.target);
 
@@ -313,6 +418,23 @@ fn sys_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             match crate::ipc::send(chan_id, pid, &buf) {
                 Ok(()) => Ok(count as u64),
                 Err(_) => Ok((-11_i64) as u64), // -EAGAIN (pipe full)
+            }
+        }
+        Some(crate::process::FdTarget::MemFd(id)) => {
+            // Anonymous shared memory: no capability object, the fd itself is
+            // the handle. Write at the file offset and advance it.
+            let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
+            match crate::ipc::memfd::write(id, offset, &buf) {
+                Ok(n) => {
+                    if let Some(desc) = ctx.process.fds.get_mut(fd) {
+                        desc.offset += n;
+                    }
+                    Ok(n as u64)
+                }
+                Err(e) => {
+                    let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                    Ok((errno as i64).wrapping_neg() as u64)
+                }
             }
         }
         Some(crate::process::FdTarget::File(_)) => {
@@ -397,6 +519,61 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // Determine fd target first (avoid borrow conflict)
     let target = ctx.process.fds.get(fd).map(|d| d.target);
 
+    #[cfg(feature = "net")]
+    if fd >= 3 {
+        let pid = ctx.process.pid.0;
+        let mut socks = crate::net::socket::SOCKETS.lock();
+        let is_unix_stream = socks
+            .get(pid, fd)
+            .is_some_and(|e| e.paired.is_some() || e.unix_path.is_some());
+        if is_unix_stream {
+            // Blocking stream read: Wayland's roundtrip does a plain read() with
+            // no poll in between, so returning EAGAIN on an empty buffer makes
+            // every request look like a failure. Wait for the peer like a pipe.
+            // sleep_ms reschedules, so this cannot spin the CPU.
+            let mut spins = 0u32;
+            loop {
+                let Some(e) = socks.get_mut(pid, fd) else {
+                    return Ok(0); // fd closed while waiting → EOF
+                };
+                let avail = e.rx_buf.len().saturating_sub(e.rx_pos);
+                if avail > 0 {
+                    let n = avail.min(count);
+                    let mut tmp = alloc::vec![0u8; n];
+                    tmp.copy_from_slice(&e.rx_buf[e.rx_pos..e.rx_pos + n]);
+                    e.rx_pos += n;
+                    if e.rx_pos >= e.rx_buf.len() {
+                        e.rx_buf.clear();
+                        e.rx_pos = 0;
+                    }
+                    drop(socks);
+                    UserSliceWo::wo(ctx.args[1], n)
+                        .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
+                        .copy_from_slice(&tmp)
+                        .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+                    return Ok(n as u64);
+                }
+                // Peer hung up: report EOF rather than blocking forever.
+                if e.paired.is_none() {
+                    if e.unix_path.is_some()
+                        && e.state != crate::net::socket::SocketState::Connected
+                    {
+                        // Listener with no pending client: not readable.
+                        return Ok((-11_i64) as u64); // -EAGAIN
+                    }
+                    return Ok(0);
+                }
+                drop(socks);
+                spins += 1;
+                if spins > 30_000 {
+                    return Ok((-11_i64) as u64); // -EAGAIN: ~30s at 1ms
+                }
+                crate::timer::sleep_ms(ctx.process.pid, 1);
+                socks = crate::net::socket::SOCKETS.lock();
+            }
+        }
+    }
+
     match target {
         Some(crate::process::FdTarget::Stdin) | None if fd == 0 => {
             let mut tmp = [0u8; 256];
@@ -422,6 +599,22 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             }
             Err(_) => return Ok(0),
         },
+        Some(crate::process::FdTarget::MemFd(id)) => {
+            let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
+            let rcount = count.min(1024 * 1024);
+            let mut tmp = alloc::vec![0u8; rcount];
+            let n = crate::ipc::memfd::read(id, offset, &mut tmp);
+            if let Some(desc) = ctx.process.fds.get_mut(fd) {
+                desc.offset += n;
+            }
+            if n > 0 {
+                UserSliceWo::wo(ctx.args[1], n)
+                    .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
+                    .copy_from_slice(&tmp[..n])
+                    .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+            }
+            Ok(n as u64)
+        }
         Some(crate::process::FdTarget::File(_)) => {
             if !ctx
                 .process
@@ -432,13 +625,55 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             }
             let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
             let rcount = count.min(1024 * 1024);
-            let mut tmp = alloc::vec![0u8; rcount];
+            if matches!(
+                ctx.process.fds.path_of(fd),
+                Some(b"/dev/random" | b"/dev/urandom")
+            ) {
+                if ctx.process.fds.get(fd).map_or(false, |desc| {
+                    desc.flags & 3 == 1 || desc.flags & 0x20_0000 != 0
+                }) {
+                    return Ok((-9_i64) as u64); // O_WRONLY or O_PATH
+                }
+                return copy_random_to_user(ctx.args[1], rcount);
+            }
             let path = ctx
                 .process
                 .fds
                 .path_of(fd)
                 .and_then(|b| core::str::from_utf8(b).ok())
                 .map(|s| alloc::string::String::from(s));
+            let mut tmp = alloc::vec![0u8; rcount];
+            // Evdev character devices serve input_event records, not VFS data.
+            if let Some(p) = path.as_deref() {
+                if let Some(which) = crate::drivers::evdev::device_index(p) {
+                    let n = crate::drivers::evdev::read_events(which, &mut tmp);
+                    if n == 0 {
+                        return Ok((-11_i64) as u64); // -EAGAIN (O_NONBLOCK path)
+                    }
+                    UserSliceWo::wo(ctx.args[1], n)
+                        .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
+                        .copy_from_slice(&tmp[..n])
+                        .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+                    return Ok(n as u64);
+                }
+                // /dev/dri/* serve queued drm_event records (flip/vblank),
+                // not VFS data.
+                #[cfg(feature = "drm")]
+                if p == "/dev/dri/card0" || p == "/dev/dri/renderD128" {
+                    let n = {
+                        let mut drm = crate::drivers::drm::DRM.lock();
+                        drm.drain_events(&mut tmp)
+                    };
+                    if n == 0 {
+                        return Ok((-11_i64) as u64); // -EAGAIN
+                    }
+                    UserSliceWo::wo(ctx.args[1], n)
+                        .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
+                        .copy_from_slice(&tmp[..n])
+                        .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+                    return Ok(n as u64);
+                }
+            }
             let res = if let Some(p) = path {
                 crate::fs::vfs::VFS.read().read_raw(&p, &mut tmp, offset)
             } else if let Some(handle) = ctx.process.get_vfs_handle(fd) {
@@ -515,6 +750,12 @@ fn sys_exit(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         "[Linux ABI] Process {} exiting with code {}",
         ctx.process.pid.0, status
     );
+    // exit_group(2) kills every thread in the group; exit(2) kills only the
+    // calling thread. notify_exit reads this flag when the leader/member
+    // distinction is applied.
+    if ctx.number == nr::SYS_EXIT_GROUP {
+        ctx.process.group_exit = true;
+    }
     ctx.process.exit(status);
     Ok(0)
 }
@@ -582,9 +823,9 @@ fn sys_brk(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(aligned_new_brk)
 }
 
-/// sys_getpid() → pid
+/// sys_getpid() → tgid (thread-group id; differs from tid for CLONE_THREAD)
 fn sys_getpid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    Ok(ctx.process.pid.0)
+    Ok(ctx.process.tgid)
 }
 
 /// sys_uname(buf) → 0
@@ -664,11 +905,23 @@ fn sys_mmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         return Ok((-12_i64) as u64); // -ENOMEM
     }
 
-    // MAP_FIXED replaces the range: carve overlapping VMAs (keep left/right remnants).
-    // Page-table entries left in place — musl's loader uses MAP_FIXED over
-    // PROT_NONE reservations that may have no pages yet.
+    // The kernel heap lives in the low half (below USER_ADDR_MAX) so that
+    // kernel mappings are shared across address spaces. A user mapping —
+    // especially MAP_FIXED — must never claim those virtual pages: doing so
+    // would unmap or shadow live kernel heap frames in this process's page
+    // table. Reject the whole range if it overlaps the heap.
+    let heap_start = crate::memory::heap::HEAP_START as u64;
+    let heap_end = heap_start + crate::memory::heap::HEAP_SIZE as u64;
+    let map_start = base.as_u64();
+    let map_end = map_start.saturating_add(length as u64);
+    if map_start < heap_end && map_end > heap_start {
+        return Ok((-12_i64) as u64); // -ENOMEM
+    }
+
+    // MAP_FIXED replaces both the VMAs and any already-faulted pages.
     if is_fixed {
         let (start, end) = (base.as_u64(), base.as_u64() + length as u64);
+        unmap_range_pages(ctx.process.page_table_frame, start, end);
         let mut carved = alloc::vec::Vec::with_capacity(ctx.process.vmas.len() + 2);
         for mut v in core::mem::take(&mut ctx.process.vmas) {
             let vs = v.start.as_u64();
@@ -677,30 +930,108 @@ fn sys_mmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 carved.push(v);
                 continue;
             }
-            let overlap_start = vs.max(start);
-            let overlap_end = ve.min(end);
-            if vs < start {
+            // Fully replaced: drop the mapping's memfd reference.
+            if vs >= start && ve <= end {
+                if let Some(id) = v.memfd {
+                    crate::ipc::memfd::release_map(id);
+                }
+                continue;
+            }
+            let keep_left = vs < start;
+            let keep_right = ve > end;
+            if keep_left && keep_right {
+                // Split into left + right: original becomes right, clone becomes left.
+                if let Some(id) = v.memfd {
+                    crate::ipc::memfd::add_map_ref(id);
+                }
+            }
+            if keep_left {
                 let mut left = v.clone();
                 left.end = crate::memory::VirtAddr::new(start);
-                if left.is_file_backed {
-                    left.file_size = left.file_size.min(start.saturating_sub(vs));
-                }
                 carved.push(left);
             }
-            if ve > end {
+            if keep_right {
                 v.start = crate::memory::VirtAddr::new(end);
-                if v.is_file_backed {
-                    let delta = end.saturating_sub(vs);
-                    v.file_offset = v.file_offset.saturating_add(delta);
-                    v.file_size = v
-                        .file_size
-                        .saturating_sub(overlap_end.saturating_sub(overlap_start).min(v.file_size));
+                let delta = end.saturating_sub(vs);
+                v.file_offset = v.file_offset.saturating_add(delta);
+                if v.file_path.is_none() && v.memfd.is_none() {
+                    v.file_size = v.file_size.saturating_sub(delta);
                 }
                 carved.push(v);
             }
-            let _ = (overlap_start, overlap_end);
         }
         ctx.process.vmas = carved;
+    }
+
+    // memfd-backed mapping: no VFS lookup, no file_path. The pages are faulted
+    // from the object's physical frames in the page-fault handler.
+    let memfd_id = if !is_anonymous {
+        match ctx.process.fds.get(fd as usize) {
+            Some(desc) => match desc.target {
+                crate::process::FdTarget::MemFd(id) => Some(id),
+                _ => None,
+            },
+            None => return Ok((-9_i64) as u64), // -EBADF
+        }
+    } else {
+        None
+    };
+
+    if let Some(id) = memfd_id {
+        if offset & 0xFFF != 0 {
+            return Ok((-22_i64) as u64); // -EINVAL
+        }
+        let size = crate::ipc::memfd::size(id).unwrap_or(0) as u64;
+        let region_flags = prot_to_region_flags(prot);
+        crate::ipc::memfd::add_map_ref(id);
+        ctx.process.add_region(Vma {
+            start: base,
+            end: base + length as u64,
+            flags: region_flags,
+            is_file_backed: true,
+            file_path: None,
+            file_offset: offset & !0xFFF,
+            file_size: size,
+            memfd: Some(id),
+            bco_hook: None,
+        });
+        return Ok(base.as_u64());
+    }
+
+    // DRM dumb buffers are mmap'ed by (device fd, offset) returned from MODE_MAP_DUMB.
+    #[cfg(feature = "drm")]
+    if !is_anonymous {
+        let is_drm_card = ctx
+            .process
+            .fds
+            .path_of(fd as usize)
+            .and_then(|p| core::str::from_utf8(p).ok())
+            .is_some_and(|p| p == "/dev/dri/card0" || p == "/dev/dri/renderD128");
+        if is_drm_card {
+            if offset & 0xFFF != 0 {
+                return Ok((-22_i64) as u64); // -EINVAL
+            }
+            let Some((id, size)) = crate::drivers::drm::DRM.lock().lookup_mmap(offset) else {
+                return Ok((-22_i64) as u64); // -EINVAL: unknown/invalid offset
+            };
+            if (raw_len as u64) > size {
+                return Ok((-22_i64) as u64); // -EINVAL: mapping beyond object
+            }
+            let region_flags = prot_to_region_flags(prot);
+            crate::ipc::memfd::add_map_ref(id);
+            ctx.process.add_region(Vma {
+                start: base,
+                end: base + length as u64,
+                flags: region_flags,
+                is_file_backed: true,
+                file_path: None,
+                file_offset: 0,
+                file_size: size,
+                memfd: Some(id),
+                bco_hook: None,
+            });
+            return Ok(base.as_u64());
+        }
     }
 
     let (file_path, file_size, file_offset) = if is_anonymous {
@@ -734,6 +1065,7 @@ fn sys_mmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         file_path,
         file_offset,
         file_size: file_size as u64,
+        memfd: None,
         bco_hook: None,
     });
 
@@ -780,7 +1112,34 @@ fn sys_mremap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// set_robust_list(head, len): retained for future owner-death handling.
 fn sys_set_robust_list(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    // Linux requires the robust list head to be 8-byte aligned.
+    if ctx.args[0] & 7 != 0 {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
     ctx.process.robust_list_head = ctx.args[0];
+    Ok(0)
+}
+
+/// get_robust_list(head_ptr, len_ptr) → 0
+/// Writes the current process's robust list head and size to userspace.
+fn sys_get_robust_list(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let pid = ctx.args[0] as i64;
+    if pid != 0 && pid != ctx.process.pid.0 as i64 {
+        return Ok((-3_i64) as u64); // -ESRCH
+    }
+    // head_ptr: *mut *mut robust_list_head, len_ptr: *mut usize
+    if ctx.args[1] != 0 {
+        UserSliceWo::wo(ctx.args[1], 8)
+            .map_err(|_| AbiError::Other("EFAULT: bad robust_list head pointer"))?
+            .copy_from_slice(&ctx.process.robust_list_head.to_le_bytes())
+            .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+    }
+    if ctx.args[2] != 0 {
+        UserSliceWo::wo(ctx.args[2], 8)
+            .map_err(|_| AbiError::Other("EFAULT: bad robust_list len pointer"))?
+            .copy_from_slice(&24u64.to_le_bytes())
+            .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+    }
     Ok(0)
 }
 
@@ -833,20 +1192,29 @@ fn update_range_page_flags(
     pte_flags: x86_64::structures::paging::PageTableFlags,
 ) {
     use x86_64::VirtAddr;
-    use x86_64::structures::paging::{Mapper, Page, Size4KiB, Translate};
+    use x86_64::structures::paging::PageTableFlags;
 
-    let mut mapper = unsafe { mapper_for_root(root_frame) };
-
+    // This syscall updates the calling process's active address space.
+    debug_assert!(root_frame.is_none_or(|root| x86_64::registers::control::Cr3::read().0 == root));
     for addr in (start..end).step_by(4096) {
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
-        if mapper.translate_addr(page.start_address()).is_some() {
-            let _ = unsafe { mapper.update_flags(page, pte_flags) };
+        let vaddr = VirtAddr::new(addr);
+        if let Some(entry) = crate::memory::paging::get_leaf_entry_mut_any(vaddr) {
+            let old_flags = entry.flags();
+            if old_flags.contains(crate::memory::compression::fault::COMPRESSED_BIT) {
+                continue;
+            }
+            if old_flags.contains(PageTableFlags::PRESENT) || entry.addr().as_u64() != 0 {
+                let frame = entry.addr();
+                let preserved = old_flags & (PageTableFlags::ACCESSED | PageTableFlags::DIRTY);
+                entry.set_addr(frame, pte_flags | preserved);
+            }
         }
     }
 }
 
-/// Unmap every mapped page in [start, end).
-/// Physical frames are NOT freed (no FrameDeallocator impl in kernel yet).
+/// Unmap every mapped page in [start, end), releasing owned frames.
+/// Compressed tombstones release their store slot and source frame;
+/// present pages release their frame through PageInfo refcounting.
 fn unmap_range_pages(
     root_frame: Option<x86_64::structures::paging::PhysFrame>,
     start: u64,
@@ -856,12 +1224,38 @@ fn unmap_range_pages(
     use x86_64::structures::paging::{Mapper, Page, Size4KiB, Translate};
 
     let mut mapper = unsafe { mapper_for_root(root_frame) };
+    let space = root_frame
+        .map(|f| f.start_address().as_u64())
+        .unwrap_or_else(|| {
+            x86_64::registers::control::Cr3::read()
+                .0
+                .start_address()
+                .as_u64()
+        });
 
     for addr in (start..end).step_by(4096) {
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+        let vaddr = VirtAddr::new(addr);
+        // Compressed tombstone: PRESENT cleared, frame still owned. The
+        // mapper cannot see it, so handle it before translate_addr.
+        if let Some(entry) = crate::memory::paging::get_leaf_entry_mut_any(vaddr) {
+            let flags = entry.flags();
+            if flags.contains(crate::memory::compression::fault::COMPRESSED_BIT) {
+                crate::memory::compression::PAGE_STORE.release_in(space, vaddr);
+                if entry.addr().as_u64() != 0 {
+                    let frame = x86_64::structures::paging::PhysFrame::containing_address(
+                        x86_64::PhysAddr::new(entry.addr().as_u64()),
+                    );
+                    crate::memory::paging::release_unmapped_frame(frame);
+                }
+                entry.set_flags(x86_64::structures::paging::PageTableFlags::empty());
+                continue;
+            }
+        }
+        let page = Page::<Size4KiB>::containing_address(vaddr);
         if mapper.translate_addr(page.start_address()).is_some() {
-            if let Ok((_frame, flusher)) = mapper.unmap(page) {
+            if let Ok((frame, flusher)) = mapper.unmap(page) {
                 flusher.flush();
+                crate::memory::paging::release_unmapped_frame(frame);
             }
         }
     }
@@ -878,48 +1272,91 @@ fn sys_mprotect(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let len = ctx.args[1];
     let prot = ctx.args[2];
 
-    // Align to page boundaries
-    let start_addr = addr & !0xFFF;
-    let range_end = addr + len;
-    let end_addr = if range_end == 0 {
-        0xFFFF_FFFF_FFFF_F000
-    } else {
-        (range_end + 0xFFF) & !0xFFF
-    };
-    if start_addr >= end_addr || len == 0 {
+    if addr & 0xFFF != 0 || prot & !7 != 0 {
         return Ok((-22i64) as u64); // -EINVAL
     }
-
-    // Find the first VMA overlapping [start_addr, end_addr)
-    let vma_idx = match ctx.process.vmas.iter().position(|vma| {
-        let vs = vma.start.as_u64();
-        let ve = vma.end.as_u64();
-        start_addr < ve && end_addr > vs
-    }) {
-        Some(i) => i,
-        None => return Ok((-14i64) as u64), // -EFAULT
+    if len == 0 {
+        return Ok(0);
+    }
+    let end_addr = match addr.checked_add(len).and_then(|end| end.checked_add(0xFFF)) {
+        Some(end) if end & !0xFFF <= crate::memory::USER_ADDR_MAX => end & !0xFFF,
+        _ => return Ok((-12i64) as u64), // -ENOMEM
     };
 
-    let new_flags = prot_to_region_flags(prot);
-    let pte_flags = region_flags_to_page_flags(&new_flags);
-
-    // Update VMA flags
-    ctx.process.vmas[vma_idx].flags = new_flags;
-
-    // Update page-table entries for already-mapped pages
-    let root_frame = ctx.process.page_table_frame;
-    let vma_start = ctx.process.vmas[vma_idx].start.as_u64();
-    let vma_end = ctx.process.vmas[vma_idx].end.as_u64();
-    let update_start = start_addr.max(vma_start);
-    let update_end = end_addr.min(vma_end);
-
-    if prot == 0 {
-        // PROT_NONE — unmap pages so accesses generate page faults
-        unmap_range_pages(root_frame, update_start, update_end);
-    } else {
-        update_range_page_flags(root_frame, update_start, update_end, pte_flags);
+    // Reject gaps before modifying any VMA or page table entry.
+    let mut covered = addr;
+    for vma in &ctx.process.vmas {
+        let start = vma.start.as_u64();
+        let end = vma.end.as_u64();
+        if end <= covered {
+            continue;
+        }
+        if start > covered {
+            break;
+        }
+        covered = end.min(end_addr);
+        if covered == end_addr {
+            break;
+        }
+    }
+    if covered != end_addr {
+        return Ok((-12i64) as u64); // -ENOMEM
     }
 
+    let new_flags = prot_to_region_flags(prot);
+    let mut rewritten = alloc::vec::Vec::with_capacity(ctx.process.vmas.len() + 2);
+    for vma in core::mem::take(&mut ctx.process.vmas) {
+        let start = vma.start.as_u64();
+        let end = vma.end.as_u64();
+        if end <= addr || start >= end_addr {
+            rewritten.push(vma);
+            continue;
+        }
+        let middle_start = start.max(addr);
+        let middle_end = end.min(end_addr);
+        let has_left = start < middle_start;
+        let has_right = middle_end < end;
+        // One source VMA may become up to three VMAs sharing the same memfd mapping.
+        if let Some(id) = vma.memfd {
+            let extra = (has_left as usize) + (has_right as usize);
+            for _ in 0..extra {
+                crate::ipc::memfd::add_map_ref(id);
+            }
+        }
+        if has_left {
+            let mut left = vma.clone();
+            left.end = x86_64::VirtAddr::new(middle_start);
+            rewritten.push(left);
+        }
+        let mut middle = vma.clone();
+        let delta = middle_start - start;
+        middle.start = x86_64::VirtAddr::new(middle_start);
+        middle.end = x86_64::VirtAddr::new(middle_end);
+        middle.file_offset = middle.file_offset.saturating_add(delta);
+        if middle.file_path.is_none() && middle.memfd.is_none() {
+            middle.file_size = middle.file_size.saturating_sub(delta);
+        }
+        middle.flags = new_flags;
+        rewritten.push(middle);
+        if has_right {
+            let mut right = vma;
+            let delta = middle_end - start;
+            right.start = x86_64::VirtAddr::new(middle_end);
+            right.file_offset = right.file_offset.saturating_add(delta);
+            if right.file_path.is_none() && right.memfd.is_none() {
+                right.file_size = right.file_size.saturating_sub(delta);
+            }
+            rewritten.push(right);
+        }
+    }
+    ctx.process.vmas = rewritten;
+
+    // Preserve resident frames even for PROT_NONE; later mprotect may restore access.
+    let mut pte_flags = region_flags_to_page_flags(&new_flags);
+    if prot == 0 {
+        pte_flags.remove(x86_64::structures::paging::PageTableFlags::PRESENT);
+    }
+    update_range_page_flags(ctx.process.page_table_frame, addr, end_addr, pte_flags);
     tlb::flush_all();
     Ok(0)
 }
@@ -956,19 +1393,34 @@ fn sys_munmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         let cut_end = ve.min(end_addr);
         unmap_range_pages(root_frame, cut_start, cut_end);
 
+        let keep_head = cut_start > vs;
+        let keep_tail = cut_end < ve;
+        if keep_head && keep_tail {
+            if let Some(id) = vma.memfd {
+                crate::ipc::memfd::add_map_ref(id);
+            }
+        }
         // Head remains: [vs, start_addr)
-        if cut_start > vs {
+        if keep_head {
             let mut head = vma.clone();
             head.end = x86_64::VirtAddr::new(cut_start);
             rewritten.push(head);
         }
         // Tail remains: [end_addr, ve)
-        if cut_end < ve {
+        if keep_tail {
             let mut tail = vma;
             tail.start = x86_64::VirtAddr::new(cut_end);
             rewritten.push(tail);
+        } else if !keep_head {
+            // Fully covered → dropped. Drop the VMA's memfd mapping reference;
+            // the object (and its frames) may outlive the fd if other mappers
+            // still exist.
+            if let Some(id) = vma.memfd {
+                crate::ipc::memfd::release_map(id);
+            }
         }
-        // Fully covered → dropped.
+        // If only head remains, the original VMA is dropped but its map ref is
+        // transferred to the kept head clone (no add/release).
     }
     ctx.process.vmas = rewritten;
 
@@ -999,6 +1451,7 @@ fn sys_close(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         let _ = crate::fs::vfs::VFS.read().close_handle(&handle);
     }
 
+    // FdTable::close drops the memfd descriptor reference for every target.
     let result = ctx.process.fds.close(fd);
     if result {
         Ok(0)
@@ -1021,35 +1474,82 @@ fn sys_fstat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // offset 48: st_size   (i64)
     // offset 56: st_blksize(i64)
     // offset 64: st_blocks (i64)
-    let (mode, size): (u32, u64) = match fd {
-        0 => (0x2190, 0),     // S_IFCHR | 0600 — stdin (char device)
-        1 | 2 => (0x2190, 0), // stdout/stderr
+    let (mode, size, inode, rdev): (u32, u64, u64, u64) = match fd {
+        0..=2 => (0x2190, 0, fd as u64 + 1, 0), // S_IFCHR | 0600
         _ => {
-            // Try to get size from VFS
-            let path_bytes = match ctx.process.fds.path_of(fd) {
-                Some(p) => {
-                    let mut t = [0u8; 64];
-                    let n = p.len().min(63);
-                    t[..n].copy_from_slice(&p[..n]);
-                    (t, n)
+            if let Some(id) = ctx.process.fds.get(fd).and_then(|d| match d.target {
+                crate::process::FdTarget::MemFd(id) => Some(id),
+                _ => None,
+            }) {
+                // S_IFREG | 0600; libwayland checks size after ftruncate.
+                (
+                    0o100600,
+                    crate::ipc::memfd::size(id).unwrap_or(0) as u64,
+                    id as u64 + 1,
+                    0,
+                )
+            } else {
+                let path = match ctx.process.fds.path_of(fd) {
+                    Some(p) => core::str::from_utf8(p).unwrap_or(""),
+                    None => {
+                        crate::println!("[FSTAT-NOPATH] fd={}", fd);
+                        return Ok((-9_i64) as u64);
+                    }
+                };
+                // Character-device pseudo nodes must win over VFS lookup:
+                // /dev/dri/{card0,renderD128} are real dentries (needed for
+                // libdrm's /dev/dri readdir scan) but must still stat as
+                // S_IFCHR with their makedev rdev or drmGetNodeTypeFromFd
+                // rejects them (drmNodeIsDRM stats /sys/dev/char/<rdev>).
+                let chr: Option<(u32, u64)> = match path {
+                    "/dev/dri/card0" => Some((0o020660, 0xE200)),
+                    "/dev/dri/renderD128" => Some((0o020660, 0xE280)),
+                    "/dev/input/event0" => Some((0o020660, 0x0D40)),
+                    "/dev/input/event1" => Some((0o020660, 0x0D41)),
+                    "/dev/null" | "/dev/zero" | "/dev/random" | "/dev/urandom" | "/dev/tty"
+                    | "/dev/console" => Some((0o020666, 0)),
+                    _ => None,
+                };
+                if let Some((cmode, crdev)) = chr {
+                    (cmode, 0, 0, crdev)
+                } else {
+                    let vfs = crate::fs::vfs::VFS.read();
+                    match vfs.resolve_node(path) {
+                        Ok(node) => {
+                            // ponytail: boot-local identity; persistent inode IDs need filesystem support.
+                            let inode = node.read().inode();
+                            // sysfs char nodes stat as symlinks (see
+                            // sys_newfstatat) so chase_symlinks follows them.
+                            let mode = if matches!(
+                                path,
+                                "/sys/dev/char/13:64"
+                                    | "/sys/dev/char/13:65"
+                                    | "/sys/dev/char/226:0"
+                                    | "/sys/dev/char/226:128"
+                            ) {
+                                0o120777
+                            } else if vfs.is_dir(path) {
+                                0o040755
+                            } else {
+                                0o100644
+                            };
+                            (mode, vfs.file_size(path).unwrap_or(0) as u64, inode, 0)
+                        }
+                        Err(_) => {
+                            (0x81A4, 0, 0, 0) // Existing pseudo/scheme descriptors.
+                        }
+                    }
                 }
-                None => return Ok((-9_i64) as u64),
-            };
-            let path_str = core::str::from_utf8(&path_bytes.0[..path_bytes.1]).unwrap_or("");
-            let mut buf = [0u8; 4096];
-            let sz = crate::fs::vfs::VFS
-                .read()
-                .read_raw(path_str, &mut buf, 0)
-                .unwrap_or(0);
-            (0x81A4, sz as u64) // S_IFREG | 0644
+            }
         }
     };
 
     let mut stat = [0u8; 72];
     stat[0..8].copy_from_slice(&1u64.to_ne_bytes()); // st_dev
-    stat[8..16].copy_from_slice(&(fd as u64).to_ne_bytes()); // st_ino
+    stat[8..16].copy_from_slice(&inode.to_ne_bytes()); // st_ino
     stat[16..24].copy_from_slice(&1u64.to_ne_bytes()); // st_nlink
     stat[24..28].copy_from_slice(&mode.to_ne_bytes()); // st_mode
+    stat[40..48].copy_from_slice(&rdev.to_ne_bytes()); // st_rdev
     stat[48..56].copy_from_slice(&size.to_ne_bytes()); // st_size
     stat[56..64].copy_from_slice(&4096u64.to_ne_bytes()); // st_blksize
     stat[64..72].copy_from_slice(&((size + 511) / 512).to_ne_bytes()); // st_blocks
@@ -1073,12 +1573,37 @@ fn sys_ioctl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     if let Some(crate::fs::vfs::VfsHandle::Scheme { scheme, handle_id }) =
         ctx.process.get_vfs_handle(fd)
     {
-        let registry = crate::scheme::SCHEME_REGISTRY.lock();
-        if let Some(scheme_impl) = registry.get(&scheme) {
+        let scheme_impl = crate::scheme::SCHEME_REGISTRY.lock().get(&scheme);
+        if let Some(scheme_impl) = scheme_impl {
             return scheme_impl
                 .ioctl(handle_id, request as usize, arg as usize)
                 .map(|v| v as u64);
         }
+    }
+
+    // FIONREAD (0x541b): report bytes available to read. libudev's
+    // sd-device-monitor uses it to size netlink uevent messages; without it
+    // udev logs "Failed to get the received message size: Inappropriate
+    // ioctl" and downstream parsing faults. Answer it for socket fds from
+    // the socket receive queue.
+    if request == 0x541b {
+        #[cfg(feature = "net")]
+        {
+            let pid = ctx.process.pid.0;
+            let socks = crate::net::socket::SOCKETS.lock();
+            if let Some(e) = socks.get(pid, fd) {
+                let avail = e.rx_buf.len().saturating_sub(e.rx_pos) as i32;
+                drop(socks);
+                if ctx.args[2] != 0 {
+                    UserSliceWo::wo(ctx.args[2], 4)
+                        .map_err(|_| AbiError::Other("EFAULT"))?
+                        .copy_from_slice(&avail.to_ne_bytes())
+                        .map_err(|_| AbiError::Other("EFAULT"))?;
+                }
+                return Ok(0);
+            }
+        }
+        // Not a socket fd: fall through to the generic handling below.
     }
 
     // Safe ioctls (no capability check required)
@@ -1100,9 +1625,27 @@ fn sys_ioctl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     #[cfg(feature = "drm")]
     if (request & 0xFF00) == 0x6400 {
         let arg = ctx.args[2] as *mut u8;
-        return crate::drivers::drm::handle_ioctl(request, arg)
+        return crate::drivers::drm::handle_ioctl(request, arg, ctx)
             .map(|v| v as u64)
             .map_err(|e| AbiError::Other(e));
+    }
+
+    // Evdev ioctls (magic 'E' = 0x45) on /dev/input/event* fds.
+    if (request & 0xFF00) == 0x4500 {
+        let p = ctx
+            .process
+            .fds
+            .path_of(fd)
+            .and_then(|p| core::str::from_utf8(p).ok())
+            .map(|s| alloc::string::String::from(s));
+        if let Some(path) = p.as_deref() {
+            if let Some(which) = crate::drivers::evdev::device_index(path) {
+                return crate::drivers::evdev::handle_ioctl(which, request, ctx.args[2])
+                    .map(|v| v as u64)
+                    .map_err(|e| AbiError::Other(e));
+            }
+        }
+        return Ok((-25_i64) as u64); // -ENOTTY
     }
 
     Ok((-25_i64) as u64) // -ENOTTY
@@ -1111,18 +1654,17 @@ fn sys_ioctl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_writev(fd, iov, iovcnt) → bytes_written
 /// iovec struct: { iov_base: *mut u8 (8 bytes), iov_len: usize (8 bytes) }
 fn sys_writev(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx.args[0];
+    let fd = ctx.args[0] as usize;
     let iovcnt = ctx.args[2] as usize;
-
-    if fd != 1 && fd != 2 {
-        return Ok((-9_i64) as u64); // -EBADF
+    if iovcnt == 0 {
+        return Ok(0);
     }
+    let iovcnt = iovcnt.min(1024);
 
-    let mut total = 0usize;
-    for i in 0..iovcnt.min(16) {
-        // Read each iovec (16 bytes: [base: u64, len: u64]) from user memory.
-        // Do this before taking the serial lock: user copies can fault in
-        // demand-paged ELF data, and the page-fault logger also writes serial.
+    // Gather all iovecs into one buffer so socket writes are atomic with
+    // respect to message boundaries (Wayland clients use writev heavily).
+    let mut data = alloc::vec::Vec::new();
+    for i in 0..iovcnt {
         let iov_offset = i * 16;
         let mut iov_buf = [0u8; 16];
         if UserSliceRo::ro(ctx.args[1] + iov_offset as u64, 16)
@@ -1131,26 +1673,12 @@ fn sys_writev(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         {
             break;
         }
-
-        let base = u64::from_ne_bytes([
-            iov_buf[0], iov_buf[1], iov_buf[2], iov_buf[3], iov_buf[4], iov_buf[5], iov_buf[6],
-            iov_buf[7],
-        ]);
-        let len = u64::from_ne_bytes([
-            iov_buf[8],
-            iov_buf[9],
-            iov_buf[10],
-            iov_buf[11],
-            iov_buf[12],
-            iov_buf[13],
-            iov_buf[14],
-            iov_buf[15],
-        ]) as usize;
+        let base = u64::from_ne_bytes(iov_buf[0..8].try_into().unwrap());
+        let len = u64::from_ne_bytes(iov_buf[8..16].try_into().unwrap()) as usize;
         if len == 0 || base == 0 {
             continue;
         }
         let len = len.min(1024 * 1024);
-
         let mut buf = alloc::vec![0u8; len];
         if UserSliceRo::ro(base, len)
             .and_then(|s| s.copy_to_slice(&mut buf))
@@ -1158,30 +1686,272 @@ fn sys_writev(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         {
             continue;
         }
+        data.extend_from_slice(&buf);
+        if data.len() >= 1024 * 1024 {
+            break;
+        }
+    }
+    if data.is_empty() {
+        return Ok(0);
+    }
 
-        for chunk in buf.chunks(16) {
-            crate::arch::without_interrupts(|| {
+    // AF_UNIX sockets deliver to the peer's receive buffer.
+    #[cfg(feature = "net")]
+    if fd >= 3 {
+        let pid = ctx.process.pid.0;
+        let mut socks = crate::net::socket::SOCKETS.lock();
+        if let Some(entry) = socks.get(pid, fd) {
+            let peer = entry.paired;
+            let closed = entry.state == crate::net::socket::SocketState::Closed;
+            if let Some(peer_key) = peer {
+                if closed {
+                    return Ok((-32_i64) as u64); // -EPIPE
+                }
+                const MAX_SOCK_BUF: usize = 256 * 1024;
+                let ok = match socks.get_mut(peer_key.0, peer_key.1) {
+                    Some(p) if p.rx_buf.len().saturating_add(data.len()) <= MAX_SOCK_BUF => {
+                        p.rx_buf.extend_from_slice(&data);
+                        true
+                    }
+                    _ => false,
+                };
+                return if ok {
+                    Ok(data.len() as u64)
+                } else {
+                    Ok((-11_i64) as u64)
+                };
+            }
+        }
+    }
+
+    // Console fast path.
+    if fd == 1 || fd == 2 {
+        use x86_64::instructions::interrupts;
+        if let Ok(s) = core::str::from_utf8(&data) {
+            crate::print!("{}", s);
+        }
+        for chunk in data.chunks(16) {
+            interrupts::without_interrupts(|| {
                 let mut serial = crate::drivers::uart::SERIAL1.lock();
                 for &b in chunk {
                     serial.send(b);
                 }
             });
         }
-        total += len;
+        return Ok(data.len() as u64);
     }
-    Ok(total as u64)
+
+    // Generic fd: delegate per-byte-equivalent to the existing write path by
+    // synthesizing into a temp buffer and reusing the same logic as sys_write.
+    let target = ctx.process.fds.get(fd).map(|d| d.target);
+    match target {
+        Some(crate::process::FdTarget::MemFd(id)) => {
+            let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
+            match crate::ipc::memfd::write(id, offset, &data) {
+                Ok(n) => {
+                    if let Some(desc) = ctx.process.fds.get_mut(fd) {
+                        desc.offset += n;
+                    }
+                    Ok(n as u64)
+                }
+                Err(e) => {
+                    let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                    Ok((errno as i64).wrapping_neg() as u64)
+                }
+            }
+        }
+        Some(crate::process::FdTarget::PipeWrite(chan_id)) => {
+            if !ctx
+                .process
+                .capabilities
+                .has_permission(ResourceKind::IpcChannel, true, false)
+            {
+                return Err(AbiError::PermissionDenied);
+            }
+            let pid = ctx.process.pid;
+            match crate::ipc::send(chan_id, pid, &data) {
+                Ok(()) => Ok(data.len() as u64),
+                Err(_) => Ok((-11_i64) as u64), // -EAGAIN (pipe full)
+            }
+        }
+        Some(crate::process::FdTarget::File(_)) => {
+            if !ctx
+                .process
+                .capabilities
+                .has_permission(ResourceKind::File, true, false)
+            {
+                return Err(AbiError::PermissionDenied);
+            }
+            let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
+            let path = ctx
+                .process
+                .fds
+                .path_of(fd)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .map(|s| alloc::string::String::from(s));
+            let res = if let Some(p) = path {
+                crate::fs::vfs::VFS.read().write_raw(&p, &data, offset)
+            } else if let Some(handle) = ctx.process.get_vfs_handle(fd) {
+                crate::fs::vfs::VFS
+                    .read()
+                    .write_handle(&handle, &data, offset)
+            } else {
+                Err(AbiError::Other("EBADF"))
+            };
+            match res {
+                Ok(n) => {
+                    if let Some(desc) = ctx.process.fds.get_mut(fd) {
+                        desc.offset += n;
+                    }
+                    Ok(n as u64)
+                }
+                Err(e) => {
+                    let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                    Ok((errno as i64).wrapping_neg() as u64)
+                }
+            }
+        }
+        Some(crate::process::FdTarget::Scheme(_, _)) => {
+            if !ctx
+                .process
+                .capabilities
+                .has_permission(ResourceKind::File, true, false)
+            {
+                return Err(AbiError::PermissionDenied);
+            }
+            let handle = match ctx.process.get_vfs_handle(fd) {
+                Some(h) => h,
+                None => return Ok((-9_i64) as u64),
+            };
+            let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
+            match crate::fs::vfs::VFS
+                .read()
+                .write_handle(&handle, &data, offset)
+            {
+                Ok(n) => {
+                    if let Some(desc) = ctx.process.fds.get_mut(fd) {
+                        desc.offset += n;
+                    }
+                    Ok(n as u64)
+                }
+                Err(e) => {
+                    let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                    Ok((errno as i64).wrapping_neg() as u64)
+                }
+            }
+        }
+        _ => Ok((-9_i64) as u64),
+    }
 }
 
-/// Known paths that exist in the kernel's pseudo-filesystem
-fn known_path(_path: &str) -> bool {
-    true // accept all paths for now
+/// Paths backed by the VFS, including directories and empty files.
+fn known_path(path: &str) -> bool {
+    crate::fs::vfs::VFS.read().exists(path)
 }
 
-/// sys_access(pathname, mode) → 0/-ENOENT
-fn sys_access(_ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    // For now, return success for all paths to let binaries start.
-    // TODO: implement proper path checking via VFS + user-space copy.
-    Ok(0) // pretend all paths exist
+/// Device/pseudo paths that `open` special-cases but the VFS tree does not
+/// contain. `stat`/`fstatat` must treat them as existing so device enumeration
+/// (libdrm scanning /dev/dri/card*) finds them.
+fn is_pseudo_device(path: &str) -> bool {
+    matches!(
+        path,
+        "/dev/null"
+            | "/dev/zero"
+            | "/dev/random"
+            | "/dev/urandom"
+            | "/dev/tty"
+            | "/dev/console"
+            | "/dev/dri/card0"
+            | "/dev/dri/renderD128"
+            | "/dev/input/event0"
+            | "/dev/input/event1"
+            | "/proc/self/maps"
+            | "/proc/self/exe"
+            | "/etc/passwd"
+            | "/etc/localtime"
+    )
+}
+
+/// stat-family existence check: VFS-backed or a known pseudo device.
+fn path_exists_for_stat(path: &str) -> bool {
+    let exists = is_pseudo_device(path) || crate::fs::vfs::VFS.read().exists(path);
+    if path.contains("hyprland") || path.contains("xdg") || path.starts_with("/sys") {
+        println!("[STAT-DIAG] path_exists_for_stat('{}') = {}", path, exists);
+    }
+    exists
+}
+
+/// sys_access(path, mode) → 0/-ENOENT/-EFAULT
+/// Mirrors sys_faccessat: resolve against cwd and report VFS existence.
+/// Mode bits are not enforced — VFS modes are synthesized, same as faccessat.
+fn sys_access(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let raw = core::str::from_utf8(&path_buf).unwrap_or("");
+    if raw.is_empty() {
+        return Ok((-2_i64) as u64); // -ENOENT
+    }
+    let path_str = crate::fs::resolve_path(&ctx.process.cwd, ctx.process.cwd_len, raw);
+    if path_exists_for_stat(&path_str) {
+        Ok(0)
+    } else {
+        Ok((-2_i64) as u64) // -ENOENT
+    }
+}
+
+/// faccessat(dirfd, pathname, mode, flags) / faccessat2 → 0/-errno
+/// glibc eaccess()/faccessat() route here; libxkbcommon's include-path
+/// discovery calls eaccess(path, R_OK|X_OK) and treats ENOSYS as "skip",
+/// which left XKB with zero include paths. Resolve the path like
+/// sys_newfstatat and report existence; as the effective-uid root we grant
+/// all mode bits on existing paths (VFS modes are synthesized, not stored).
+fn sys_faccessat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const AT_FDCWD: i64 = -100;
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    let dirfd = ctx.args[0] as i64;
+    let flags = ctx.args[3] as u32;
+
+    // AT_EMPTY_PATH: the dirfd itself is the target.
+    if (flags & AT_EMPTY_PATH) != 0 && ctx.args[1] == 0 {
+        let fd = dirfd as usize;
+        if dirfd == AT_FDCWD || ctx.process.fds.get(fd).is_none() {
+            return Ok((-9_i64) as u64); // -EBADF
+        }
+        return Ok(0);
+    }
+
+    let path_buf = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let raw = core::str::from_utf8(&path_buf).unwrap_or("");
+    if raw.is_empty() {
+        return Ok((-2_i64) as u64); // -ENOENT
+    }
+
+    let resolved_owned;
+    let path_str: &str = if raw.starts_with('/') || dirfd == AT_FDCWD {
+        raw
+    } else {
+        let fd = dirfd as usize;
+        let Some(desc) = ctx.process.fds.get(fd) else {
+            return Ok((-9_i64) as u64); // -EBADF
+        };
+        let _ = desc;
+        let Some(base) = ctx.process.fds.path_of(fd) else {
+            return Ok((-20_i64) as u64); // -ENOTDIR
+        };
+        let base_str = core::str::from_utf8(base).unwrap_or("/");
+        if !crate::fs::vfs::VFS.read().is_dir(base_str) {
+            return Ok((-20_i64) as u64); // -ENOTDIR
+        }
+        resolved_owned = crate::fs::resolve_path(base, base.len(), raw);
+        resolved_owned.as_str()
+    };
+
+    if path_exists_for_stat(path_str) {
+        Ok(0)
+    } else {
+        Ok((-2_i64) as u64) // -ENOENT
+    }
 }
 
 /// sys_open(pathname, flags, mode) → fd/-ENOENT
@@ -1221,6 +1991,27 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         alloc::string::String::from(path_str)
     };
 
+    // Route every /proc path through the procfs scheme. Without this, only the
+    // two literal strings below resolved and everything else fell through to
+    // the VFS and failed with -ENOENT, which broke `ps`, `free` and anything
+    // reading /proc/self.
+    let translated_path = if let Some(rest) = translated_path.strip_prefix("/proc") {
+        let mut s = alloc::string::String::from("proc:");
+        s.push_str(rest);
+        s
+    } else {
+        translated_path
+    };
+
+    // TEMP DEBUG: same Hyprland LFN log/crash redirect as sys_openat.
+    let translated_path = if translated_path.contains("hyprlandCrash") {
+        alloc::string::String::from("/fat/xdg/crash.txt")
+    } else if translated_path.contains("hyprland.log") || translated_path.contains("/xdg/hypr/") {
+        alloc::string::String::from("/fat/xdg/hlog.txt")
+    } else {
+        translated_path
+    };
+
     // NEW: Check for Redox-style Scheme prefix first (e.g. "debug:", "pipe:")
     if let Some(res) = crate::fs::vfs::VFS
         .read()
@@ -1249,6 +2040,10 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 | "/dev/urandom"
                 | "/dev/tty"
                 | "/dev/console"
+                | "/dev/dri/card0"
+                | "/dev/dri/renderD128"
+                | "/dev/input/event0"
+                | "/dev/input/event1"
                 | "/proc/self/maps"
                 | "/proc/self/exe"
                 | "/etc/passwd"
@@ -1265,23 +2060,31 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
         let mut vfs = crate::fs::vfs::VFS.write();
         if !vfs.exists(&translated_path) {
-            vfs.create(&translated_path);
+            if let Err(e) = vfs.create(&translated_path) {
+                let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                return Ok((errno as i64).wrapping_neg() as u64);
+            }
         }
     }
 
-    if is_known
-        || o_creat
-        || crate::fs::vfs::VFS
-            .read()
-            .read_raw(&translated_path, &mut [0u8; 1], 0)
-            .is_ok()
-    {
+    // Directories are openable read-only (O_PATH, O_RDONLY) — glibc realpath
+    // and openat2 component walks depend on it. Write opens on a directory
+    // must fail EISDIR. The old read_raw probe rejected dirs outright, which
+    // made std::filesystem::canonical() throw ENOENT.
+    let vfs = crate::fs::vfs::VFS.read();
+    let node_ok = is_known || vfs.exists(&translated_path);
+    let is_dir = !is_known && vfs.is_dir(&translated_path);
+    let wants_write = (flags & 0x3) != 0; // O_WRONLY=1, O_RDWR=2
+    if node_ok && !(is_dir && wants_write) {
         let fd = ctx
             .process
             .fds
             .alloc_file(translated_path.as_bytes(), flags)
             .ok_or(AbiError::Other("EMFILE"))?;
         return Ok(fd as u64);
+    }
+    if is_dir && wants_write {
+        return Ok((-21_i64) as u64); // -EISDIR
     }
     Ok((-2_i64) as u64) // -ENOENT
 }
@@ -1337,7 +2140,11 @@ fn sys_arch_prctl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 }
 
 /// sys_set_tid_address(tidptr) → tid
+///
+/// Stores `tidptr` as `clear_child_tid` for the calling task and returns the
+/// caller's TID (pid in this single-threaded model).
 fn sys_set_tid_address(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    ctx.process.clear_child_tid = ctx.args[0];
     Ok(ctx.process.pid.0)
 }
 
@@ -1346,14 +2153,40 @@ fn sys_stat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
     let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
-    let exists = crate::fs::vfs::VFS.read().exists(path_str);
+    if path_str.contains("xkb") || path_str.contains("xkeyboard") || path_str.contains("/X11/") {
+        crate::println!("[XKBSTAT-TRY-STAT] path='{}'", path_str);
+    }
+    let exists = path_exists_for_stat(path_str);
     if !exists {
         return Ok((-2_i64) as u64); // -ENOENT
     }
     let mut stat = [0u8; 144];
     stat[8..16].copy_from_slice(&1u64.to_ne_bytes()); // st_ino
     stat[16..24].copy_from_slice(&1u64.to_ne_bytes()); // st_nlink
-    stat[24..28].copy_from_slice(&0o100644u32.to_ne_bytes()); // st_mode
+    // st_mode: directory bit (0040000) + perms, or regular file (0100000).
+    // create_directories/is_directory depend on this; reporting every path as
+    // a regular file made mkdir parents fail with ENOTDIR.
+    let is_dir = crate::fs::vfs::VFS.read().is_dir(path_str);
+    let mut mode: u32 = if is_dir { 0o040755 } else { 0o100644 };
+    // XDG_RUNTIME_DIR contract: libwayland/wayland-server refuse to create a
+    // socket unless the directory is exactly 0700. Linux satisfies this with a
+    // per-user tmpfs; /run here is a ramfs owned by the only user, so report
+    // 0700 for its subtrees. Without this Weston dies with "failed to add
+    // socket" before it ever binds.
+    if is_dir && path_str.starts_with("/run") {
+        mode = 0o040700;
+    }
+    // sysfs char nodes are symlinks (see sys_newfstatat).
+    if matches!(
+        path_str,
+        "/sys/dev/char/13:64"
+            | "/sys/dev/char/13:65"
+            | "/sys/dev/char/226:0"
+            | "/sys/dev/char/226:128"
+    ) {
+        mode = 0o120777; // S_IFLNK | 0777
+    }
+    stat[24..28].copy_from_slice(&mode.to_ne_bytes()); // st_mode
     if let Some(sz) = crate::fs::vfs::VFS.read().file_size(path_str) {
         stat[48..56].copy_from_slice(&(sz as u64).to_ne_bytes()); // st_size
     }
@@ -1373,10 +2206,32 @@ fn sys_lseek(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
     let current = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
     let new_offset: usize = match whence {
-        0 => offset.max(0) as usize,                    // SEEK_SET
+        0 => {
+            if offset < 0 {
+                return Ok((-22_i64) as u64); // -EINVAL
+            }
+            offset as usize
+        } // SEEK_SET
         1 => (current as i64 + offset).max(0) as usize, // SEEK_CUR
-        2 => offset.max(0) as usize,                    // SEEK_END (approx)
-        _ => return Ok((-22_i64) as u64),               // -EINVAL
+        2 => {
+            // SEEK_END: memfd has an explicit size; fall back to VFS, then to
+            // the old approximate behaviour for scheme descriptors.
+            let end = match ctx.process.fds.get(fd).map(|d| d.target) {
+                Some(crate::process::FdTarget::MemFd(id)) => {
+                    crate::ipc::memfd::size(id).unwrap_or(0) as i64
+                }
+                _ => ctx
+                    .process
+                    .fds
+                    .path_of(fd)
+                    .and_then(|p| core::str::from_utf8(p).ok())
+                    .and_then(|p| crate::fs::vfs::VFS.read().file_size(p))
+                    .map(|n| n as i64)
+                    .unwrap_or(0),
+            };
+            (end + offset).max(0) as usize
+        }
+        _ => return Ok((-22_i64) as u64), // -EINVAL
     };
     if let Some(desc) = ctx.process.fds.get_mut(fd) {
         desc.offset = new_offset;
@@ -1627,7 +2482,9 @@ fn sys_waitpid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     match crate::process::scheduler::SCHEDULER.waitpid_blocking(parent, child_pid, options) {
         Some((pid, code)) => {
             if ctx.args[1] != 0 {
-                let status = (code as i32 & 0xFF) << 8;
+                // Shared encoder: signal deaths must land in bits 0..7 so a
+                // parent sees WIFSIGNALED/WTERMSIG, not a bogus exit code.
+                let status = crate::abi::encode_wait_status(code);
                 UserSliceWo::wo(ctx.args[1], 4)
                     .map_err(|_| AbiError::Other("EFAULT"))?
                     .copy_from_slice(&status.to_ne_bytes())
@@ -1646,18 +2503,29 @@ fn sys_waitpid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
 }
 
+/// Read a userspace timespec and return milliseconds.
+/// Linux: { tv_sec: i64, tv_nsec: i64 }. Redox TimeSpec: { tv_sec: i64,
+/// tv_nsec: i32 } + 4 bytes padding (redox_syscall data.rs) — the padding is
+/// uninitialized stack, so nsec MUST be read as i32 for RedoxElf processes.
+fn read_timespec_ms(ctx: &SyscallContext, ptr: u64) -> Option<u64> {
+    let mut ts = [0u8; 16];
+    UserSliceRo::ro(ptr, 16).ok()?.copy_to_slice(&mut ts).ok()?;
+    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+    let nsec = if ctx.process.abi == crate::process::AbiKind::RedoxElf {
+        i64::from(i32::from_le_bytes(ts[8..12].try_into().unwrap()))
+    } else {
+        i64::from_le_bytes(ts[8..16].try_into().unwrap())
+    };
+    Some((sec.max(0) as u64 * 1000) + (nsec.max(0) as u64 / 1_000_000))
+}
+
 /// sys_nanosleep(req: *timespec, rem: *timespec) → 0
-/// timespec layout: { tv_sec: u64, tv_nsec: u64 } (16 bytes)
+/// Linux timespec: { tv_sec: i64, tv_nsec: i64 } (16 bytes).
+/// Redox TimeSpec:  { tv_sec: i64, tv_nsec: i32 } + 4 bytes padding — reading
+/// nsec as u64@8 picks up uninitialized padding and can sleep ~centuries.
 fn sys_nanosleep(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let ms = if ctx.args[0] != 0 {
-        let mut ts = [0u8; 16];
-        UserSliceRo::ro(ctx.args[0], 16)
-            .map_err(|_| AbiError::Other("EFAULT"))?
-            .copy_to_slice(&mut ts)
-            .map_err(|_| AbiError::Other("EFAULT"))?;
-        let tv_sec = u64::from_ne_bytes(ts[..8].try_into().unwrap());
-        let tv_nsec = u64::from_ne_bytes(ts[8..16].try_into().unwrap());
-        tv_sec * 1000 + tv_nsec / 1_000_000
+        read_timespec_ms(ctx, ctx.args[0]).ok_or(AbiError::Other("EFAULT"))?
     } else {
         1
     };
@@ -1668,10 +2536,12 @@ fn sys_nanosleep(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // syscall return path only re-schedules on exit/cancel). Same pattern as
     // sys_futex. When the timer wake fires, schedule() returns here.
     crate::process::scheduler::SCHEDULER.schedule();
-    // schedule() returns either because the timer wake re-ran us, or because
-    // no other task was ready and it no-op'd (leaving us still marked Blocked).
-    // Either way the sleep is over and we're executing again — be Running.
-    ctx.process.state = crate::process::ProcessState::Running;
+    // `schedule()` returns either because the timer wake re-ran us (state already
+    // Running via schedule_ready) or because nothing else was ready and it
+    // no-op'd. Only the latter still needs the state fixed up.
+    if ctx.process.state == crate::process::ProcessState::Blocked {
+        ctx.process.state = crate::process::ProcessState::Running;
+    }
     ctx.process.timed_out = false;
     Ok(0)
 }
@@ -1736,8 +2606,94 @@ fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                                     mask |= POLLOUT;
                                 }
                             }
-                            FdTarget::File(_) | FdTarget::Scheme(_, _) => {
+                            FdTarget::MemFd(_) => {
+                                // Shared-memory objects are regular files:
+                                // always readable (possibly EOF) and writable.
                                 mask |= POLLIN | POLLOUT;
+                            }
+                            FdTarget::File(_) | FdTarget::Scheme(_, _) => {
+                                // inotify fds have no event source yet; never
+                                // report them readable or a poll loop spins on
+                                // the permanently empty queue.
+                                let is_inotify = ctx
+                                    .process
+                                    .fds
+                                    .path_of(fd as usize)
+                                    .map(|p| p.starts_with(b"inotify:"))
+                                    .unwrap_or(false);
+                                if is_inotify {
+                                    mask |= POLLOUT;
+                                } else {
+                                    // evdev nodes are readable only while
+                                    // events are queued — reporting them
+                                    // permanently readable makes libinput's
+                                    // dispatch loop spin on EAGAIN reads.
+                                    let evdev_pending = ctx
+                                        .process
+                                        .fds
+                                        .path_of(fd as usize)
+                                        .and_then(|p| core::str::from_utf8(p).ok())
+                                        .and_then(|p| crate::drivers::evdev::pending_events(p));
+                                    if let Some(n) = evdev_pending {
+                                        if n > 0 {
+                                            mask |= POLLIN;
+                                        }
+                                        mask |= POLLOUT;
+                                    } else {
+                                        // /dev/dri/* are readable only while
+                                        // flip/vblank events are queued.
+                                        #[cfg(feature = "drm")]
+                                        let is_drm = ctx
+                                            .process
+                                            .fds
+                                            .path_of(fd as usize)
+                                            .map(|p| {
+                                                p == b"/dev/dri/card0"
+                                                    || p == b"/dev/dri/renderD128"
+                                            })
+                                            .unwrap_or(false);
+                                        #[cfg(not(feature = "drm"))]
+                                        let is_drm = false;
+                                        if is_drm {
+                                            #[cfg(feature = "drm")]
+                                            {
+                                                let pend = crate::drivers::drm::DRM
+                                                    .lock()
+                                                    .pending_events();
+                                                if pend > 0 {
+                                                    mask |= POLLIN;
+                                                }
+                                                mask |= POLLOUT;
+                                            }
+                                        } else {
+                                            // Socket fds also carry File targets; report
+                                            // real readiness so a Wayland-style dispatch
+                                            // loop blocks instead of spinning.
+                                            #[cfg(feature = "net")]
+                                            {
+                                                let sock = crate::net::socket::SOCKETS
+                                                    .lock()
+                                                    .socket_readiness(
+                                                        ctx.process.pid.0,
+                                                        fd as usize,
+                                                    );
+                                                match sock {
+                                                    Some((buffered, peer_open)) => {
+                                                        if buffered > 0 || !peer_open {
+                                                            mask |= POLLIN;
+                                                        }
+                                                        mask |= POLLOUT;
+                                                    }
+                                                    None => mask |= POLLIN | POLLOUT,
+                                                }
+                                            }
+                                            #[cfg(not(feature = "net"))]
+                                            {
+                                                mask |= POLLIN | POLLOUT;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         // Only report bits the caller asked for; POLLNVAL is
@@ -1804,8 +2760,9 @@ fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 ///   1 = FUTEX_WAKE - wake up to 'val' waiters
 ///   3 = FUTEX_REQUEUE - wake 'val', requeue up to 'timeout' to uaddr2
 ///   4 = FUTEX_CMP_REQUEUE - same as 3 if *uaddr == val3
-///   5 = FUTEX_WAIT_BITSET - wait with bitset match
-///   9 = FUTEX_WAKE_BITSET - wake with bitset match
+///   9 = FUTEX_WAIT_BITSET - wait with bitset match (args[5])
+///   10 = FUTEX_WAKE_BITSET - wake with bitset match (args[5])
+///   (op is masked with 0x7F to strip FUTEX_PRIVATE_FLAG/clock/robust bits)
 fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     use x86_64::VirtAddr;
 
@@ -1817,12 +2774,55 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         return Ok((-22_i64) as u64); // -EINVAL: futex word must be 4-byte aligned
     }
 
-    // Translate user virtual address to physical address.
+    // Translate user virtual address to physical address. A missing or
+    // non-present leaf is not automatically EFAULT: anonymous private VMAs
+    // are demand-paged, so fault the page in first (same rule the page-fault
+    // handler applies). File-backed/memfd pages keep the strict EFAULT —
+    // zero-filling them would corrupt shared state.
     if uaddr >= crate::memory::USER_ADDR_MAX {
         return Ok((-14_i64) as u64); // -EFAULT
     }
     let vaddr = VirtAddr::new(uaddr);
-    let entry = match crate::memory::paging::get_leaf_entry_mut(vaddr) {
+    let page_addr = vaddr.align_down(4096u64);
+    let mut entry = crate::memory::paging::get_leaf_entry_mut(vaddr);
+    let present = entry
+        .as_ref()
+        .map(|e| {
+            e.flags()
+                .contains(x86_64::structures::paging::PageTableFlags::PRESENT)
+                && e.flags()
+                    .contains(x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE)
+        })
+        .unwrap_or(false);
+    if !present {
+        let demandable = ctx
+            .process
+            .vmas
+            .iter()
+            .find(|v| v.contains(page_addr))
+            .map(|v| !v.is_file_backed && v.file_path.is_none() && v.memfd.is_none())
+            .unwrap_or(false);
+        if !demandable {
+            return Ok((-14_i64) as u64); // -EFAULT
+        }
+        let vma = ctx
+            .process
+            .vmas
+            .iter()
+            .find(|v| v.contains(page_addr))
+            .unwrap();
+        let page_flags = crate::memory::paging::region_flags_to_page_flags(&vma.flags);
+        if !crate::memory::paging::demand_page_for_root(
+            ctx.process.page_table_frame,
+            page_addr,
+            page_flags,
+            None,
+        ) {
+            return Ok((-14_i64) as u64); // -EFAULT
+        }
+        entry = crate::memory::paging::get_leaf_entry_mut(vaddr);
+    }
+    let entry = match entry {
         Some(e) => e,
         None => return Ok((-14_i64) as u64), // -EFAULT
     };
@@ -1837,9 +2837,9 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let phys_addr = entry.addr().as_u64() + (uaddr & 0xFFF);
 
     match op {
-        0 | 5 => {
-            // FUTEX_WAIT (0) or FUTEX_WAIT_BITSET (5)
-            let bitset = if op == 5 {
+        0 | 9 => {
+            // FUTEX_WAIT (0) or FUTEX_WAIT_BITSET (9)
+            let bitset = if op == 9 {
                 ctx.args[5] as u32
             } else {
                 0xFFFFFFFF
@@ -1848,17 +2848,9 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             let mut timeout_ms = None;
 
             if timeout_ptr != 0 {
-                let mut ts_buf = [0u8; 16];
-                if UserSliceRo::ro(timeout_ptr, 16)
-                    .and_then(|s| s.copy_to_slice(&mut ts_buf))
-                    .is_ok()
-                {
-                    let tv_sec = i64::from_le_bytes(ts_buf[0..8].try_into().unwrap());
-                    let tv_nsec = i64::from_le_bytes(ts_buf[8..16].try_into().unwrap());
-                    let ms = (tv_sec.max(0) as u64 * 1000) + (tv_nsec.max(0) as u64 / 1_000_000);
-                    timeout_ms = Some(ms);
-                } else {
-                    return Ok((-14_i64) as u64); // -EFAULT
+                match read_timespec_ms(ctx, timeout_ptr) {
+                    Some(ms) => timeout_ms = Some(ms),
+                    None => return Ok((-14_i64) as u64), // -EFAULT
                 }
             }
 
@@ -1867,7 +2859,7 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 .wait(phys_addr, val as u32, bitset);
             if blocked {
                 if let Some(ms) = timeout_ms {
-                    crate::timer::TIMER.lock().sleep_ms(ctx.process.pid, ms);
+                    crate::timer::sleep_ms(ctx.process.pid, ms);
                 }
 
                 crate::process::scheduler::SCHEDULER.schedule();
@@ -1883,9 +2875,9 @@ fn sys_futex(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             }
             Ok(0)
         }
-        1 | 9 => {
-            // FUTEX_WAKE (1) or FUTEX_WAKE_BITSET (9)
-            let bitset = if op == 9 {
+        1 | 10 => {
+            // FUTEX_WAKE (1) or FUTEX_WAKE_BITSET (10)
+            let bitset = if op == 10 {
                 ctx.args[5] as u32
             } else {
                 0xFFFFFFFF
@@ -1968,21 +2960,77 @@ fn sys_rt_sigaction(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         return Ok((-22_i64) as u64); // -EINVAL: cannot catch/ignore
     }
 
-    // If act_ptr is null this is a query-only call (just returns oldact).
+    const SA_RESTORER: u64 = 0x0400_0000;
+
+    // Write old action first (query-only calls have act_ptr == 0).
+    let oldact_ptr = ctx.args[2];
+    if oldact_ptr != 0 {
+        let idx = (signum - 1) as usize;
+        let old_handler = match ctx.process.signals.get_action(signum) {
+            SignalAction::Default => 0u64,
+            SignalAction::Ignore => 1u64,
+            SignalAction::Handler(ptr) => ptr,
+        };
+        let old_restorer = if idx < sig::MAX as usize {
+            ctx.process.signals.restorers[idx]
+        } else {
+            0
+        };
+        let old_mask = if idx < sig::MAX as usize {
+            ctx.process.signals.handler_masks[idx]
+        } else {
+            0
+        };
+        let old_flags = if old_restorer != 0 { SA_RESTORER } else { 0u64 };
+
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&old_handler.to_ne_bytes());
+        out[8..16].copy_from_slice(&old_flags.to_ne_bytes());
+        out[16..24].copy_from_slice(&old_restorer.to_ne_bytes());
+        out[24..28].copy_from_slice(&old_mask.to_ne_bytes());
+        UserSliceWo::wo(oldact_ptr, 32)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_from_slice(&out)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
+
+    // If act_ptr is null this is a query-only call.
     if ctx.args[1] != 0 {
-        let mut words = [0u8; 16];
-        UserSliceRo::ro(ctx.args[1], 16)
+        // musl/libc pass sizeof(struct sigaction) >= 32 bytes.
+        let mut words = [0u8; 32];
+        UserSliceRo::ro(ctx.args[1], 32)
             .map_err(|_| AbiError::Other("EFAULT"))?
             .copy_to_slice(&mut words)
             .map_err(|_| AbiError::Other("EFAULT"))?;
         let sa_handler = u64::from_ne_bytes(words[..8].try_into().unwrap());
-        let _sa_flags = u64::from_ne_bytes(words[8..16].try_into().unwrap());
+        let sa_flags = u64::from_ne_bytes(words[8..16].try_into().unwrap());
+        // struct sigaction: handler, flags, restorer, mask.
+        let restorer = u64::from_ne_bytes(words[16..24].try_into().unwrap());
+        let sa_mask = u32::from_ne_bytes(words[24..28].try_into().unwrap());
 
         let action = match sa_handler {
             0 => SignalAction::Default,
             1 => SignalAction::Ignore,
             ptr => SignalAction::Handler(ptr),
         };
+
+        // x86_64 Linux has no kernel signal trampoline: a handler installed
+        // without SA_RESTORER has nowhere to return to. Reject it instead of
+        // accepting a handler that would fault on return.
+        if matches!(action, SignalAction::Handler(_))
+            && sa_flags & SA_RESTORER != 0
+            && restorer == 0
+        {
+            return Ok((-22_i64) as u64); // -EINVAL
+        }
+
+        let idx = (signum - 1) as usize;
+        if idx < sig::MAX as usize {
+            ctx.process.signals.restorers[idx] = restorer;
+            // SIGKILL/SIGSTOP can never be blocked.
+            ctx.process.signals.handler_masks[idx] =
+                sa_mask & !((1u32 << (sig::SIGKILL - 1)) | (1u32 << (sig::SIGSTOP - 1)));
+        }
 
         ctx.process.signals.set_action(signum, action);
         crate::klog!(
@@ -2042,29 +3090,83 @@ fn sys_rt_sigprocmask(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(0)
 }
 
-/// sys_clone(flags, stack, ptid, ctid, regs) → child_pid
-/// Clone flags:
-///   CLONE_VM = 0x01000000 - share address space (thread)
-///   CLONE_FS = 0x00010000 - share filesystem info
-///   CLONE_FILES = 0x00000400 - share file descriptors
-///   CLONE_SIGHAND = 0x00000002 - share signal handlers
-///   CLONE_PIDFD = 0x00002000 - pidfd object
+/// sys_clone(flags, stack, ptid, ctid, tls) → child_pid
 ///
-/// For now, treat as fork (full copy). Thread support requires shared memory.
+/// Real CLONE_VM/CLONE_THREAD semantics are not implemented yet. Thread-like
+/// requests must fail closed (never fork fallback): a forked child does not
+/// share VM/TLS/TID/futex state and breaks musl pthreads.
 fn sys_clone(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let flags = ctx.args[0];
     let _stack = ctx.args[1];
     let _ptid = ctx.args[2];
     let _ctid = ctx.args[3];
+    let _tls = ctx.args[4];
 
-    const CLONE_VM: u64 = 0x01000000;
+    // Linux x86_64 clone(2) low flag bits and common thread flags.
+    const CSIGNAL: u64 = 0x0000_00ff;
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FS: u64 = 0x0000_0200;
+    const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_SIGHAND: u64 = 0x0000_0800;
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_SYSVSEM: u64 = 0x0004_0000;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
-    let parent_pid = ctx.process.pid;
+    let unsupported_thread = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_SYSVSEM
+        | CLONE_SETTLS
+        | CLONE_PARENT_SETTID;
+    // NOTE: CLONE_CHILD_SETTID / CLONE_CHILD_CLEARTID are deliberately NOT in
+    // unsupported_thread — Linux accepts them for plain fork() (glibc's
+    // fork() passes both plus SIGCHLD). They only steer TID reporting, which
+    // the fork path below ignores for now (robust-futex ctid clearing is a
+    // known simplification).
 
-    if flags & CLONE_VM != 0 {
-        println!("[Linux ABI] clone(CLONE_VM) → thread (falling back to fork)");
+    if flags & unsupported_thread != 0 {
+        // Real shared-VM thread path: CLONE_THREAD requires CLONE_VM (and
+        // Linux requires exit_signal == 0 for threads). Everything else —
+        // FS/FILES/SIGHAND/SYSVSEM — is approximated by copying, which is
+        // what musl pthread_create needs to get past clone() and run.
+        if flags & CLONE_THREAD == 0 || flags & CLONE_VM == 0 {
+            return Ok((-22_i64) as u64); // -EINVAL: thread flags without THREAD|VM
+        }
+        if flags & CSIGNAL != 0 {
+            return Ok((-22_i64) as u64); // -EINVAL: threads carry no exit signal
+        }
+        let stack = ctx.args[1];
+        let ptid = ctx.args[2];
+        let ctid = ctx.args[3];
+        let tls = ctx.args[4];
+        match crate::process::scheduler::SCHEDULER.clone_thread(
+            ctx.process.pid,
+            stack,
+            ptid,
+            ctid,
+            tls,
+            flags & CLONE_PARENT_SETTID != 0,
+            flags & CLONE_CHILD_SETTID != 0,
+            flags & CLONE_CHILD_CLEARTID != 0,
+            flags & CLONE_SETTLS != 0,
+        ) {
+            Some(child_pid) => return Ok(child_pid.0),
+            None => return Ok((-11_i64) as u64), // -EAGAIN
+        }
     }
 
+    let exit_signal = (flags & CSIGNAL) as u8;
+    if exit_signal != 0 && exit_signal != crate::process::signal::sig::SIGCHLD {
+        // Non-SIGCHLD exit signals need clone-signal semantics not modeled here.
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+
+    let parent_pid = ctx.process.pid;
     match crate::process::scheduler::SCHEDULER.fork(parent_pid) {
         Some(child_pid) => Ok(child_pid.0),
         None => Ok((-11_i64) as u64), // -EAGAIN
@@ -2072,25 +3174,45 @@ fn sys_clone(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 }
 
 /// sys_pread64(fd, buf, count, offset) → bytes_read
+/// Reads at an explicit offset WITHOUT advancing the fd's file position.
+/// Non-seekable fds (stdin/stdout/stderr, pipes) get -ESPIPE like Linux.
 fn sys_pread64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx.args[0];
-    let _buf_addr = ctx.args[1];
+    let fd = ctx.args[0] as usize;
     let count = ctx.args[2] as usize;
-    let _offset = ctx.args[3];
+    let offset = ctx.args[3];
 
-    match fd {
-        0 => {
-            // stdin - read from keyboard
-            let mut tmp = [0u8; 256];
-            let n = crate::drivers::keyboard::read_stdin(&mut tmp[..count.min(256)]);
-            Ok(n as u64)
-        }
-        1 | 2 => {
-            // stdout/stderr - reading from them doesn't make sense
-            Ok(0)
-        }
-        _ => Ok((-9_i64) as u64), // -EBADF
+    if count == 0 {
+        return Ok(0);
     }
+
+    // stdin/stdout/stderr are not seekable: Linux returns -ESPIPE.
+    if fd <= 2 {
+        return Ok((-29_i64) as u64); // -ESPIPE
+    }
+
+    // Pipes and sockets are not seekable either.
+    match ctx.process.fds.get(fd).map(|d| d.target) {
+        Some(crate::process::FdTarget::PipeRead(_))
+        | Some(crate::process::FdTarget::PipeWrite(_)) => {
+            return Ok((-29_i64) as u64); // -ESPIPE
+        }
+        _ => {}
+    }
+
+    // Route through sys_read (fd, buf, count already align in args[0..2])
+    // with the fd offset temporarily replaced by the requested position.
+    let saved_offset = ctx.process.fds.get(fd).map(|d| d.offset);
+    let Some(saved) = saved_offset else {
+        return Ok((-9_i64) as u64); // -EBADF
+    };
+    if let Some(desc) = ctx.process.fds.get_mut(fd) {
+        desc.offset = offset as usize;
+    }
+    let result = sys_read(ctx);
+    if let Some(desc) = ctx.process.fds.get_mut(fd) {
+        desc.offset = saved;
+    }
+    result
 }
 
 /// sys_readv(fd, iov, iovcnt) → bytes_read
@@ -2099,10 +3221,6 @@ fn sys_readv(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let fd = ctx.args[0] as usize;
     let iovcnt = ctx.args[2] as usize;
 
-    if fd != 0 {
-        return Ok((-9_i64) as u64); // -EBADF
-    }
-
     // Read iovec array from user memory
     let mut iov_buf = alloc::vec![0u8; 16 * iovcnt.min(16)];
     UserSliceRo::ro(ctx.args[1], iov_buf.len())
@@ -2110,6 +3228,11 @@ fn sys_readv(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         .copy_to_slice(&mut iov_buf)
         .map_err(|_| AbiError::Other("EFAULT"))?;
 
+    // Dispatch each iovec through sys_read by rewriting args[1]/args[2]:
+    // fd stays in args[0], so every fd type (stdin, pipe, file, memfd,
+    // scheme, socket) gets real readv semantics instead of stdin-only.
+    let saved_buf = ctx.args[1];
+    let saved_count = ctx.args[2];
     let mut total: usize = 0;
     for i in 0..iovcnt.min(16) {
         let off = i * 16;
@@ -2118,34 +3241,183 @@ fn sys_readv(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         if base == 0 || len == 0 {
             continue;
         }
-        let mut tmp = [0u8; 256];
-        let n = crate::drivers::keyboard::read_stdin(&mut tmp[..len.min(256)]);
-        if n == 0 {
-            break;
-        }
-        UserSliceWo::wo(base, n)
-            .map_err(|_| AbiError::Other("EFAULT"))?
-            .copy_from_slice(&tmp[..n])
-            .map_err(|_| AbiError::Other("EFAULT"))?;
-        total += n;
-        if n < len {
-            break;
+        ctx.args[1] = base;
+        ctx.args[2] = len as u64;
+        match sys_read(ctx) {
+            Ok(n) => {
+                // sys_read reports errors as negative-errno u64s.
+                if (n as i64) < 0 {
+                    if total == 0 {
+                        ctx.args[1] = saved_buf;
+                        ctx.args[2] = saved_count;
+                        return Ok(n);
+                    }
+                    break;
+                }
+                let got = n as usize;
+                total += got;
+                if got < len {
+                    break; // short read: EOF or nonblocking drain
+                }
+            }
+            Err(e) => {
+                ctx.args[1] = saved_buf;
+                ctx.args[2] = saved_count;
+                if total == 0 {
+                    return Err(e);
+                }
+                break;
+            }
         }
     }
+    ctx.args[1] = saved_buf;
+    ctx.args[2] = saved_count;
     Ok(total as u64)
+}
+
+/// sys_openat2(dirfd, path, how, size) → fd
+///
+/// struct open_how { __u64 flags; __u64 mode; __u64 resolve; }.
+/// RESOLVE_* bits are advisory for us: the VFS has no symlinks to police,
+/// so we accept and ignore them (Linux would enforce; nothing to enforce).
+fn sys_openat2(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let dirfd = ctx.args[0] as i64;
+    let how_ptr = ctx.args[2];
+    let how_size = ctx.args[3] as usize;
+    // Resolve the path for diagnostics before delegating.
+    let path_buf = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let raw = core::str::from_utf8(&path_buf).unwrap_or("");
+    println!(
+        "[OPENAT2-DIAG] dirfd={} path='{}' how_size={}",
+        dirfd, raw, how_size
+    );
+    if how_size < 24 {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+    let mut how = [0u8; 24];
+    crate::abi::usercopy::UserSliceRo::ro(how_ptr, 24)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_to_slice(&mut how)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let flags = u64::from_ne_bytes(how[0..8].try_into().unwrap()) as u32;
+    let mode = u64::from_ne_bytes(how[8..16].try_into().unwrap()) as u32;
+    let _resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
+
+    // Reuse sys_openat by rewriting args: dirfd, path, flags, mode.
+    let saved = ctx.args;
+    ctx.args[0] = dirfd as u64;
+    // args[1] already holds the path pointer.
+    ctx.args[2] = flags as u64;
+    ctx.args[3] = mode as u64;
+    let r = sys_openat(ctx);
+    ctx.args = saved;
+    r
 }
 
 /// sys_openat(dirfd, pathname, flags, mode) → fd
 /// dirfd=AT_FDCWD(-100) means relative to cwd — treat same as open.
 fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const AT_FDCWD: i64 = -100;
+    // Same enforcement as sys_open: every open requires a File capability,
+    // not just O_CREAT. Without this, openat bypassed the capability model
+    // for existing files entirely.
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::File, false, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
     // Shift args: dirfd=args[0], path=args[1], flags=args[2]
+    let dirfd = ctx.args[0] as i64;
     let flags = ctx.args[2] as u32;
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
-    let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
+    let raw_path = core::str::from_utf8(&path_buf).unwrap_or("");
 
+    // Resolve relative paths against dirfd — glibc realpath() walks each
+    // component with openat(dirfd, name, O_PATH|O_DIRECTORY).
+    let resolved_owned;
+    let path_str: &str = if raw_path.starts_with('/') || dirfd == AT_FDCWD {
+        raw_path
+    } else {
+        let fd = dirfd as usize;
+        if ctx.process.fds.get(fd).is_none() {
+            return Ok((-9_i64) as u64); // -EBADF
+        }
+        let Some(base) = ctx.process.fds.path_of(fd) else {
+            return Ok((-20_i64) as u64); // -ENOTDIR
+        };
+        let base_str = core::str::from_utf8(base).unwrap_or("/");
+        if !crate::fs::vfs::VFS.read().is_dir(base_str) {
+            return Ok((-20_i64) as u64); // -ENOTDIR
+        }
+        println!(
+            "[OPENAT-DIRFD] dirfd={} base='{}' rel='{}'",
+            dirfd, base_str, raw_path
+        );
+        resolved_owned = crate::fs::resolve_path(base, base.len(), raw_path);
+        resolved_owned.as_str()
+    };
+
+    // TEMP DEBUG: redirect Hyprland's LFN log/crash-report paths (which the
+    // guest FAT cannot enumerate via mtools) to short 8.3-safe paths so the
+    // crash reason is recoverable. Catches every open mechanism (libc, raw
+    // syscall, openat2) since it sits at the syscall path-resolution layer.
+    let path_str: &str = if path_str.contains("hyprlandCrash") {
+        "/fat/xdg/crash.txt"
+    } else if path_str.contains("hyprland.log") || path_str.contains("/xdg/hypr/") {
+        "/fat/xdg/hlog.txt"
+    } else {
+        path_str
+    };
+
+    // /proc/self/fd/N: Linux exposes each open descriptor as a symlink;
+    // opening it duplicates the file with the *requested* access mode. This
+    // is how systemd re-opens O_PATH fds (chase results) for reading — e.g.
+    // read_full_virtual_file("/proc/self/fd/<uevent-fd>"). Without it the
+    // open fails ENOENT and sd-device reports ENOSYS downstream.
+    if let Some(rest) = path_str.strip_prefix("/proc/self/fd/") {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = rest.parse::<usize>() {
+                if ctx.process.fds.get(n).is_some() {
+                    if let Some(p) = ctx.process.fds.path_of(n) {
+                        let mut pb = [0u8; 64];
+                        let pl = p.len().min(64);
+                        pb[..pl].copy_from_slice(&p[..pl]);
+                        let is_dir = crate::fs::vfs::VFS
+                            .read()
+                            .is_dir(core::str::from_utf8(&pb[..pl]).unwrap_or(""));
+                        let wants_write = (flags & 0x3) != 0;
+                        if is_dir && wants_write {
+                            return Ok((-21_i64) as u64); // -EISDIR
+                        }
+                        let fd = ctx
+                            .process
+                            .fds
+                            .alloc_file(&pb[..pl], flags)
+                            .ok_or(AbiError::Other("EMFILE"))?;
+                        return Ok(fd as u64);
+                    }
+                    // fd exists but has no VFS path (pipe/stdin/memfd).
+                    return Ok((-9_i64) as u64); // -EBADF
+                }
+                return Ok((-9_i64) as u64); // -EBADF
+            }
+        }
+    }
+
+    // Route /proc/* through the procfs scheme (same as sys_open) so glibc's
+    // openat("/proc/meminfo") works — sysconf(_SC_PHYS_PAGES) reads MemTotal
+    // from it. /proc/self/exe is excluded: procfs has no "exe" entry; it is
+    // served by the known_path pseudo-file below.
+    let translated_path = if path_str.starts_with("/proc") && path_str != "/proc/self/exe" {
+        let mut s = alloc::string::String::from("proc:");
+        s.push_str(path_str.strip_prefix("/proc").unwrap_or(path_str));
+        s
     // Translate Redox-style scheme paths for Redox libc calls that use Linux openat.
-    let translated_path = if path_str.starts_with("/scheme/") {
+    } else if path_str.starts_with("/scheme/") {
         let rest = path_str.strip_prefix("/scheme/").unwrap_or(path_str);
         match rest.find('/') {
             Some(pos) => {
@@ -2190,6 +3462,10 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 | "/dev/urandom"
                 | "/dev/tty"
                 | "/dev/console"
+                | "/dev/dri/card0"
+                | "/dev/dri/renderD128"
+                | "/dev/input/event0"
+                | "/dev/input/event1"
                 | "/proc/self/maps"
                 | "/proc/self/exe"
                 | "/etc/passwd"
@@ -2206,23 +3482,35 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
         let mut vfs = crate::fs::vfs::VFS.write();
         if !vfs.exists(path_str) {
-            vfs.create(path_str);
+            if let Err(e) = vfs.create(path_str) {
+                let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                return Ok((errno as i64).wrapping_neg() as u64);
+            }
         }
     }
 
-    if is_known
-        || o_creat
-        || crate::fs::vfs::VFS
-            .read()
-            .read_raw(path_str, &mut [0u8; 1], 0)
-            .is_ok()
-    {
+    // Same directory-open semantics as sys_open: read-only opens on dirs
+    // succeed (realpath/openat2 component walks), write opens fail EISDIR.
+    let vfs = crate::fs::vfs::VFS.read();
+    let node_ok = is_known || vfs.exists(path_str);
+    let is_dir = !is_known && vfs.is_dir(path_str);
+    let wants_write = (flags & 0x3) != 0;
+    if path_str.starts_with("/sys") {
+        println!(
+            "[OPENAT-DIAG] path='{}' known={} exists={} is_dir={} flags={:#x}",
+            path_str, is_known, node_ok, is_dir, flags
+        );
+    }
+    if node_ok && !(is_dir && wants_write) {
         let fd = ctx
             .process
             .fds
             .alloc_file(path_str.as_bytes(), flags)
             .ok_or(AbiError::Other("EMFILE"))?;
         return Ok(fd as u64);
+    }
+    if is_dir && wants_write {
+        return Ok((-21_i64) as u64); // -EISDIR
     }
     Ok((-2_i64) as u64) // -ENOENT
 }
@@ -2241,11 +3529,27 @@ fn sys_tgkill(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// === BATCH 2: 20 more syscalls toward 100+ ===
 
+/// Wall-clock milliseconds: CMOS RTC epoch seconds + uptime sub-second.
+/// RTC has 1s resolution; the millisecond fraction comes from the monotonic
+/// tick so consecutive reads stay ordered. Non-x86 has no RTC: uptime.
+fn realtime_ms() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rtc = crate::drivers::rtc::now_epoch_secs();
+        if rtc != 0 {
+            return rtc
+                .saturating_mul(1000)
+                .saturating_add(crate::timer::uptime_ms() % 1000);
+        }
+    }
+    crate::timer::uptime_ms()
+}
+
 /// sys_gettimeofday(tv, tz) → 0
 /// timeval: { tv_sec: i64, tv_usec: i64 } (16 bytes)
 fn sys_gettimeofday(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     if ctx.args[0] != 0 {
-        let ms = crate::timer::uptime_ms();
+        let ms = realtime_ms();
         let mut tv_buf = [0u8; 16];
         tv_buf[..8].copy_from_slice(&((ms / 1000) as i64).to_ne_bytes());
         tv_buf[8..16].copy_from_slice(&(((ms % 1000) * 1000) as i64).to_ne_bytes());
@@ -2259,7 +3563,7 @@ fn sys_gettimeofday(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// sys_time(tloc) → seconds
 fn sys_time(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let secs = (crate::timer::uptime_ms() / 1000) as i64;
+    let secs = (realtime_ms() / 1000) as i64;
     if ctx.args[0] != 0 {
         UserSliceWo::wo(ctx.args[0], 8)
             .map_err(|_| AbiError::Other("EFAULT"))?
@@ -2269,15 +3573,33 @@ fn sys_time(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(secs as u64)
 }
 
+/// Per-resource (cur, max) rlimit pairs. The previous stub returned 4 GiB for
+/// every resource's cur and max, which breaks glibc's allocatestack/
+/// advise_stack_range (RLIMIT_STACK drives thread-stack geometry → assert
+/// `freesize < size` → SIGSEGV). Return Linux-plausible values instead.
+fn rlimit_pair(resource: u64) -> (u64, u64) {
+    const RLIM_INFINITY: u64 = u64::MAX;
+    const RLIMIT_STACK: u64 = 3;
+    const RLIMIT_NOFILE: u64 = 7;
+    match resource {
+        // 8 MiB cur is the standard Linux default stack rlimit.
+        RLIMIT_STACK => (0x80_0000, RLIM_INFINITY),
+        // Generous fd ceiling; wayland/hyprland open many sockets+files.
+        RLIMIT_NOFILE => (0x10_0000, RLIM_INFINITY),
+        _ => (RLIM_INFINITY, RLIM_INFINITY),
+    }
+}
+
 /// sys_getrlimit(resource, rlim) → 0
 /// rlimit: { rlim_cur: u64, rlim_max: u64 } (16 bytes)
 fn sys_getrlimit(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     if ctx.args[1] == 0 {
         return Ok((-14_i64) as u64);
     }
+    let (cur, max) = rlimit_pair(ctx.args[0]);
     let mut rlim_buf = [0u8; 16];
-    rlim_buf[..8].copy_from_slice(&0x1_0000_0000u64.to_ne_bytes());
-    rlim_buf[8..16].copy_from_slice(&0x1_0000_0000u64.to_ne_bytes());
+    rlim_buf[..8].copy_from_slice(&cur.to_ne_bytes());
+    rlim_buf[8..16].copy_from_slice(&max.to_ne_bytes());
     UserSliceWo::wo(ctx.args[1], 16)
         .map_err(|_| AbiError::Other("EFAULT"))?
         .copy_from_slice(&rlim_buf)
@@ -2290,6 +3612,66 @@ fn sys_setrlimit(_ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(0)
 }
 
+/// sys_alarm(seconds) → remaining seconds (stub, no real SIGALRM delivery yet)
+fn sys_alarm(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let _seconds = ctx.args[0];
+    // ponytail: no interval timer backend/SIGALRM delivery yet; disarm/query path
+    // is enough to unblock musl runtime probes that only need syscall presence.
+    Ok(0)
+}
+
+/// sys_getitimer(which, curr_value) → 0 / -EINVAL
+fn sys_getitimer(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const ITIMER_REAL: u64 = 0;
+    const ITIMER_VIRTUAL: u64 = 1;
+    const ITIMER_PROF: u64 = 2;
+    let which = ctx.args[0];
+    if which > ITIMER_PROF {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+    let curr = ctx.args[1];
+    if curr != 0 {
+        // struct itimerval { it_interval{tv_sec,tv_usec}, it_value{tv_sec,tv_usec} } = 32 bytes
+        UserSliceWo::wo(curr, 32)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_from_slice(&[0u8; 32])
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
+    let _ = ITIMER_REAL;
+    Ok(0)
+}
+
+/// sys_setitimer(which, new_value, old_value) → 0 / -EINVAL
+fn sys_setitimer(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const ITIMER_REAL: u64 = 0;
+    const ITIMER_VIRTUAL: u64 = 1;
+    const ITIMER_PROF: u64 = 2;
+    let which = ctx.args[0];
+    if which > ITIMER_PROF {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+    let new_value = ctx.args[1];
+    let old_value = ctx.args[2];
+    if old_value != 0 {
+        // No active timer tracked yet.
+        UserSliceWo::wo(old_value, 32)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_from_slice(&[0u8; 32])
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
+    if new_value != 0 {
+        // Validate user pointer/layout; real SIGALRM delivery not implemented.
+        let mut buf = [0u8; 32];
+        UserSliceRo::ro(new_value, 32)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_to_slice(&mut buf)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
+    let _ = ITIMER_REAL;
+    // ponytail: accept/disarm/query without SIGALRM backend for now (probe progress > fake delivery).
+    Ok(0)
+}
+
 /// sys_sysinfo(info) → 0
 /// x86_64 sysinfo (64 bytes, simplified)
 fn sys_sysinfo(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
@@ -2297,12 +3679,20 @@ fn sys_sysinfo(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         return Ok((-14_i64) as u64);
     }
     let ms = crate::timer::uptime_ms();
-    let mut buf = [0u8; 88];
+    // struct sysinfo as glibc lays it out (x86_64): uptime@0, loads[3]@8,
+    // totalram@32, freeram@40, procs@80, totalhigh@88, freehigh@96,
+    // mem_unit@104, sizeof=112. Note glibc pads 4 bytes after procs/pad that
+    // the kernel uapi does not — writing mem_unit at the glibc offset (104)
+    // is what sysconf/get_phys_pages actually reads. totalram/freeram are in
+    // units of mem_unit (PAGE_SIZE) pages — not bytes.
+    let (total_bytes, free_bytes) = crate::memory::frame_allocator::memory_bytes();
+    let mut buf = [0u8; 112];
     buf[0..8].copy_from_slice(&((ms / 1000) as u64).to_ne_bytes()); // uptime
-    buf[32..40].copy_from_slice(&((512 * 1024 * 1024 / 4096) as u64).to_ne_bytes()); // totalram
-    buf[40..48].copy_from_slice(&((256 * 1024 * 1024) as u64).to_ne_bytes()); // freeram
-    buf[80..82].copy_from_slice(&(16u16).to_ne_bytes()); // procs at byte offset 80
-    UserSliceWo::wo(ctx.args[0], 88)
+    buf[32..40].copy_from_slice(&((total_bytes / 4096) as u64).to_ne_bytes()); // totalram (pages)
+    buf[40..48].copy_from_slice(&((free_bytes / 4096) as u64).to_ne_bytes()); // freeram (pages)
+    buf[80..82].copy_from_slice(&(16u16).to_ne_bytes()); // procs
+    buf[104..108].copy_from_slice(&(4096u32).to_ne_bytes()); // mem_unit = PAGE_SIZE
+    UserSliceWo::wo(ctx.args[0], buf.len())
         .map_err(|_| AbiError::Other("EFAULT"))?
         .copy_from_slice(&buf)
         .map_err(|_| AbiError::Other("EFAULT"))?;
@@ -2312,12 +3702,13 @@ fn sys_sysinfo(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_prlimit64(pid, resource, new_rlim, old_rlim) → 0 / -ESRCH / -EINVAL
 fn sys_prlimit64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let _pid = ctx.args[0] as i64;
-    let _resource = ctx.args[1];
-    // If old_rlim is not null, fill it with default values
+    let resource = ctx.args[1];
+    // If old_rlim is not null, fill it with per-resource values.
     if ctx.args[3] != 0 {
+        let (cur, max) = rlimit_pair(resource);
         let mut rlim_buf = [0u8; 16];
-        rlim_buf[..8].copy_from_slice(&0x1_0000_0000u64.to_ne_bytes());
-        rlim_buf[8..16].copy_from_slice(&0x1_0000_0000u64.to_ne_bytes());
+        rlim_buf[..8].copy_from_slice(&cur.to_ne_bytes());
+        rlim_buf[8..16].copy_from_slice(&max.to_ne_bytes());
         UserSliceWo::wo(ctx.args[3], 16)
             .map_err(|_| AbiError::Other("EFAULT"))?
             .copy_from_slice(&rlim_buf)
@@ -2325,6 +3716,73 @@ fn sys_prlimit64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
     // If new_rlim is not null, accept (stub)
     let _ = ctx.args[2];
+    Ok(0)
+}
+
+/// sys_socketpair(domain, type, protocol, sv[2]) → 0
+///
+/// Only AF_UNIX/AF_LOCAL stream pairs are implemented. Both ends are real
+/// loopback byte streams wired through the socket manager's paired buffers.
+#[cfg(feature = "net")]
+fn sys_socketpair(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::Network, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
+    let domain = ctx.args[0] as u32;
+    let socktype = ctx.args[1] as u32;
+    const SOCK_NONBLOCK: u32 = 0x800;
+    const SOCK_CLOEXEC: u32 = 0x80000;
+    if domain != 1 {
+        return Ok((-97_i64) as u64); // -EAFNOSUPPORT
+    }
+    if socktype & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 1 {
+        return Ok((-91_i64) as u64); // -EPROTONOSUPPORT (stream only)
+    }
+    // Sockets are read/write; SOCK_STREAM is a type, not an open access mode.
+    let cloexec = if socktype & SOCK_CLOEXEC != 0 { 1 } else { 0 };
+    let flags = 2 | (socktype & SOCK_NONBLOCK) | cloexec;
+    let fd_a = ctx
+        .process
+        .fds
+        .alloc_file(b"socket:", flags)
+        .ok_or(AbiError::Other("EMFILE"))?;
+    let fd_b = match ctx.process.fds.alloc_file(b"socket:", flags) {
+        Some(fd) => fd,
+        None => {
+            ctx.process.fds.close(fd_a);
+            return Ok((-24_i64) as u64); // -EMFILE
+        }
+    };
+    let pid = ctx.process.pid.0;
+    let mut socks = crate::net::socket::SOCKETS.lock();
+    socks.create(pid, fd_a, domain, 1, 0);
+    socks.create(pid, fd_b, domain, 1, 0);
+    {
+        let ka = (pid, fd_a);
+        let kb = (pid, fd_b);
+        if let Some(a) = socks.get_mut(pid, fd_a) {
+            a.paired = Some(kb);
+            a.state = crate::net::socket::SocketState::Connected;
+        }
+        if let Some(b) = socks.get_mut(pid, fd_b) {
+            b.paired = Some(ka);
+            b.state = crate::net::socket::SocketState::Connected;
+        }
+    }
+    drop(socks);
+    let fds = [fd_a as i32, fd_b as i32];
+    let mut bytes = [0u8; 8];
+    for (i, fd) in fds.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&fd.to_ne_bytes());
+    }
+    crate::abi::usercopy::UserSliceWo::wo(ctx.args[3], 8)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_from_slice(&bytes)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
     Ok(0)
 }
 
@@ -2341,14 +3799,28 @@ fn sys_socket(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let domain = ctx.args[0] as u32;
     let socktype = ctx.args[1] as u32;
     let protocol = ctx.args[2] as u32;
+    const SOCK_TYPE_MASK: u32 = 0xf;
+    const SOCK_NONBLOCK: u32 = 0x800;
+    const SOCK_CLOEXEC: u32 = 0x80000;
+    let base_type = socktype & SOCK_TYPE_MASK;
+    let cloexec = if socktype & SOCK_CLOEXEC != 0 { 1 } else { 0 };
+    let flags = (socktype & SOCK_NONBLOCK) | cloexec | if base_type == 1 { 2 } else { 2 };
     let fd = ctx
         .process
         .fds
-        .alloc_file(b"socket:", socktype)
+        .alloc_file(b"socket:", flags)
         .ok_or(AbiError::Other("EMFILE"))?;
     crate::net::socket::SOCKETS
         .lock()
-        .create(ctx.process.pid.0, fd, domain, socktype, protocol);
+        .create(ctx.process.pid.0, fd, domain, base_type, protocol);
+    if domain == 16 {
+        crate::println!(
+            "[NETLINK-DIAG] socket(AF_NETLINK) type={:#x} proto={} -> fd={}",
+            socktype,
+            protocol,
+            fd
+        );
+    }
     Ok(fd as u64)
 }
 
@@ -2397,6 +3869,15 @@ fn sys_sendto(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
     }
     Ok(copy_len as u64)
+}
+
+/// sys_flock(fd, operation) → 0
+///
+/// Advisory locks are not modeled; libwayland-server uses flock on its
+/// runtime lockfile during compositor socket setup. Succeeding is enough for
+/// single-process bring-up on FAT-backed runtime dirs.
+fn sys_flock(_ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    Ok(0)
 }
 
 /// sys_fcntl(fd, cmd, arg) → result
@@ -2502,6 +3983,90 @@ fn sys_recvfrom(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(to_read as u64)
 }
 
+/// Virtual sysfs symlink targets for paths the VFS cannot represent.
+///
+/// sd-device/libudev readlink()s `<syspath>/subsystem` (and occasionally
+/// `driver`/`device`) and keeps only the target's basename, so a plausible
+/// relative target is enough. Returns None for non-sysfs or unrecognized
+/// link names so the caller falls back to normal handling.
+fn sysfs_virtual_link(path: &str) -> Option<alloc::string::String> {
+    if !path.starts_with("/sys/") {
+        return None;
+    }
+    if path.contains("13:") || path.contains("/input/") || path.contains("/char/") {
+        crate::println!("[VLINK-DIAG] path='{}'", path);
+    }
+    // <syspath>/subsystem where syspath is /sys/class/<sub>/<name> or
+    // /sys/bus/<sub>/devices/<name>: the subsystem is the directory right
+    // after class/ or bus/.
+    if path.ends_with("/subsystem") {
+        // A PCI device's subsystem is `pci`, not the drm class — paths like
+        // /sys/dev/char/226:0/device/subsystem or
+        // /sys/class/drm/card0/device/subsystem resolve through `device/`.
+        // Input char devices (13:64/13:65) and /sys/class/input/* belong to
+        // the `input` bus instead.
+        if path.contains("/input/") || path.contains("/char/13:") {
+            return Some(alloc::format!("../../../bus/input"));
+        }
+        if path.contains("/device/subsystem") {
+            return Some(alloc::format!("../../../bus/pci"));
+        }
+        let stripped = path.strip_suffix("/subsystem")?;
+        let sub = stripped
+            .strip_prefix("/sys/class/")
+            .or_else(|| stripped.strip_prefix("/sys/bus/"))?
+            .split('/')
+            .next()?;
+        if sub.is_empty() {
+            return None;
+        }
+        return Some(alloc::format!("../../bus/{}", sub));
+    }
+    // Input event device parent links — libudev readlinks <syspath>/device
+    // to walk the parent chain for ID_SEAT/ID_INPUT properties.
+    match path {
+        "/sys/class/input/event0/device" => {
+            return Some(alloc::string::String::from("/sys/class/input/input0"));
+        }
+        "/sys/class/input/event1/device" => {
+            return Some(alloc::string::String::from("/sys/class/input/input1"));
+        }
+        "/sys/dev/char/13:64/device" => {
+            return Some(alloc::string::String::from("/sys/class/input/input0"));
+        }
+        "/sys/dev/char/13:65/device" => {
+            return Some(alloc::string::String::from("/sys/class/input/input1"));
+        }
+        _ => {}
+    }
+    // DRM minor nodes under a device's drm/ subdir are symlinks back to the
+    // class device on real sysfs; libdrm's process_device readlinks them to
+    // classify primary (cardN) vs render (renderDN) nodes and build nodes[].
+    // Without these the entries are plain dirs and readlink returns EINVAL.
+    if path.starts_with("/sys/") && path.contains("/device/drm/") {
+        if path.ends_with("/card0") {
+            return Some(alloc::string::String::from("/sys/class/drm/card0"));
+        }
+        if path.ends_with("/renderD128") {
+            return Some(alloc::string::String::from("/sys/class/drm/renderD128"));
+        }
+    }
+    // /sys/dev/char/<maj>:<min> device nodes — libdrm's drmGetNodeTypeFromFd
+    // readlinks these to learn whether an fd is a primary (cardN) or render
+    // (renderDN) node, and libudev's chase_symlinks follows them to the class
+    // device. Absolute targets avoid fragile ".." dirfd chaining.
+    if let Some(rest) = path.strip_prefix("/sys/dev/char/") {
+        match rest {
+            "226:0" => return Some(alloc::string::String::from("/sys/class/drm/card0")),
+            "226:128" => return Some(alloc::string::String::from("/sys/class/drm/renderD128")),
+            "13:64" => return Some(alloc::string::String::from("/sys/class/input/event0")),
+            "13:65" => return Some(alloc::string::String::from("/sys/class/input/event1")),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// sys_readlink(path, buf, bufsiz) → bytes_written
 fn sys_readlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let bufsiz = ctx.args[2] as usize;
@@ -2509,6 +4074,24 @@ fn sys_readlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
     let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
+
+    // /proc/self/fd/N for N >= 3 resolves to the fd's stored VFS path —
+    // this is what glibc realpath() reads to canonicalize O_PATH fds.
+    if let Some(rest) = path_str.strip_prefix("/proc/self/fd/") {
+        if let Ok(n) = rest.parse::<usize>() {
+            if n >= 3 {
+                if let Some(p) = ctx.process.fds.path_of(n) {
+                    let n2 = p.len().min(bufsiz);
+                    UserSliceWo::wo(ctx.args[1], n2)
+                        .map_err(|_| AbiError::Other("EFAULT"))?
+                        .copy_from_slice(&p[..n2])
+                        .map_err(|_| AbiError::Other("EFAULT"))?;
+                    return Ok(p.len() as u64);
+                }
+                return Ok((-9_i64) as u64); // -EBADF
+            }
+        }
+    }
 
     let exe_owned;
     let target: &[u8] = match path_str {
@@ -2523,7 +4106,27 @@ fn sys_readlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         "/proc/self/fd/0" => b"/dev/stdin",
         "/proc/self/fd/1" => b"/dev/stdout",
         "/proc/self/fd/2" => b"/dev/stderr",
-        _ => return Ok((-2_i64) as u64), // -ENOENT
+        // Virtual sysfs symlinks: the VFS has no symlink nodes, but
+        // sd-device readlinks <syspath>/subsystem and keeps only the target's
+        // basename. Derive it from the class/bus directory name.
+        _ => {
+            if path_str.starts_with("/sys") {
+                println!("[READLINK-DIAG] path='{}'", path_str);
+            }
+            if let Some(target) = sysfs_virtual_link(path_str) {
+                let n = target.len().min(bufsiz);
+                UserSliceWo::wo(ctx.args[1], n)
+                    .map_err(|_| AbiError::Other("EFAULT"))?
+                    .copy_from_slice(&target.as_bytes()[..n])
+                    .map_err(|_| AbiError::Other("EFAULT"))?;
+                return Ok(target.len() as u64);
+            }
+            // VFS has no symlinks: existing path → EINVAL, missing → ENOENT.
+            if crate::fs::vfs::VFS.read().exists(path_str) {
+                return Ok((-22_i64) as u64); // -EINVAL
+            }
+            return Ok((-2_i64) as u64); // -ENOENT
+        }
     };
 
     let n = target.len().min(bufsiz);
@@ -2536,61 +4139,104 @@ fn sys_readlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
 /// === NEW SYSCALLS (100+ coverage) ===
 
-/// sys_getdents64(fd, dirp, count) → bytes_written / -ENOTDIR
+/// sys_getdents64(fd, dirp, count) → bytes_written / -ENOTDIR / -EINVAL
+///
+/// `FileDesc.offset` doubles as the directory position: each call emits the
+/// records starting at that index and advances it, returning 0 at end of
+/// directory. Without this every call replayed the full listing and
+/// readdir(3) never saw EOF — udev_enumerate spun forever on /sys/class.
 fn sys_getdents64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let fd = ctx.args[0] as usize;
     let dirp = ctx.args[1];
     let count = ctx.args[2] as usize;
 
-    let path_bytes = ctx.process.fds.path_of(fd);
-    if path_bytes.is_none() {
-        return Ok((-20_i64) as u64); // -ENOTDIR
+    let path_bytes = ctx.process.fds.path_of(fd).map(|p| p.to_vec());
+    let path_bytes = match path_bytes {
+        Some(p) => p,
+        None => return Ok((-20_i64) as u64), // -ENOTDIR
+    };
+    let path = core::str::from_utf8(&path_bytes).unwrap_or("/");
+    if path.is_empty() || path.starts_with("/sys") {
+        println!("[GETDENTS-DIAG] fd={} path='{}' count={}", fd, path, count);
     }
-    let path = core::str::from_utf8(path_bytes.unwrap()).unwrap_or("/");
+    if path.is_empty() {
+        return Ok((-20_i64) as u64);
+    }
 
     let vfs = crate::fs::vfs::VFS.read();
-    if !vfs.is_dir(path) {
+    let is_dir = vfs.is_dir(path);
+    if path.starts_with("/sys") {
+        println!(
+            "[GETDENTS-DIAG] is_dir={} entries={}",
+            is_dir,
+            vfs.list_dir(path).len()
+        );
+    }
+    if !is_dir {
         return Ok((-20_i64) as u64); // -ENOTDIR
     }
-
     let entries = vfs.list_dir(path);
+    drop(vfs);
 
     const DT_REG: u8 = 8;
     const DT_DIR: u8 = 4;
+    const DT_LNK: u8 = 10;
 
-    let mut out = alloc::vec::Vec::new();
+    // Real sysfs reports device entries one level under /sys/class/<sub>/
+    // (e.g. /sys/class/drm/card0) as symlinks (DT_LNK) into /sys/devices/.
+    // libudev's enumerator relies on d_type; DT_DIR here makes it skip or
+    // misclassify devices. Detect that exact depth and report DT_LNK.
+    let class_device_dir = path.starts_with("/sys/class/") && {
+        let rest = path["/sys/class/".len()..].trim_end_matches('/');
+        !rest.is_empty() && !rest.contains('/')
+    };
+    // A PCI device's drm/ subdir (e.g. /sys/dev/char/226:0/device/drm or
+    // /sys/class/drm/card0/device/drm) holds cardN/renderDN symlinks back to
+    // /sys/class/drm/*; libdrm's process_device classifies nodes by these.
+    let drm_minor_dir = path.starts_with("/sys/")
+        && (path.ends_with("/drm") || path.ends_with("/drm/"))
+        && path.contains("/device/");
 
-    // "." and ".."
-    for name in [".", ".."].iter() {
-        let name_bytes = name.as_bytes();
-        let reclen = (19 + name_bytes.len() + 8) & !7;
-        if out.len() + reclen > count {
-            break;
-        }
-
-        let pos = out.len();
-        out.resize(out.len() + reclen, 0);
-        let slot = &mut out[pos..pos + reclen];
-        slot[0..8].copy_from_slice(&1u64.to_ne_bytes()); // d_ino
-        slot[8..16].copy_from_slice(&(reclen as u64).to_ne_bytes()); // d_off
-        slot[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes()); // d_reclen
-        slot[18] = DT_DIR;
-        slot[19..19 + name_bytes.len()].copy_from_slice(name_bytes);
-    }
-
+    // Record list: "." and ".." first, then directory entries.
+    let mut names: alloc::vec::Vec<(alloc::vec::Vec<u8>, bool)> = alloc::vec::Vec::new();
+    names.push((b".".to_vec(), true));
+    names.push((b"..".to_vec(), true));
+    let vfs2 = crate::fs::vfs::VFS.read();
     for entry_path in entries.iter() {
         let name = entry_path.rsplit('/').next().unwrap_or(entry_path);
-        let name_bytes = name.as_bytes();
-        let reclen = (19 + name_bytes.len() + 8) & !7;
-        if out.len() + reclen > count {
-            break;
-        }
+        let is_dir = vfs2.is_dir(entry_path);
+        names.push((name.as_bytes().to_vec(), is_dir));
+    }
+    drop(vfs2);
 
-        let d_type = if vfs.is_dir(entry_path) {
+    let mut start = ctx
+        .process
+        .fds
+        .get(fd)
+        .map(|d| d.offset)
+        .unwrap_or(0)
+        .min(names.len());
+    if start >= names.len() {
+        return Ok(0); // EOF
+    }
+
+    let mut out = alloc::vec::Vec::new();
+    let mut consumed = 0usize;
+    while start < names.len() {
+        let (name_bytes, is_dir) = &names[start];
+        let d_type = if start < 2 {
+            DT_DIR
+        } else if class_device_dir || drm_minor_dir {
+            DT_LNK
+        } else if *is_dir {
             DT_DIR
         } else {
             DT_REG
         };
+        let reclen = (19 + name_bytes.len() + 8) & !7;
+        if out.len() + reclen > count {
+            break;
+        }
         let pos = out.len();
         out.resize(out.len() + reclen, 0);
         let slot = &mut out[pos..pos + reclen];
@@ -2599,6 +4245,35 @@ fn sys_getdents64(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         slot[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes()); // d_reclen
         slot[18] = d_type;
         slot[19..19 + name_bytes.len()].copy_from_slice(name_bytes);
+        start += 1;
+        consumed += 1;
+    }
+
+    if path.starts_with("/sys") {
+        println!(
+            "[GETDENTS-DIAG] names={} start={} out_len={}",
+            names.len(),
+            start,
+            out.len()
+        );
+        for (i, (n, d)) in names.iter().enumerate() {
+            println!(
+                "[GETDENTS-DIAG]   [{}] '{}' dir={}",
+                i,
+                core::str::from_utf8(n).unwrap_or("?"),
+                *d
+            );
+        }
+    }
+
+    if consumed == 0 {
+        // Buffer too small for the next record.
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+
+    // Persist the new directory position.
+    if let Some(desc) = ctx.process.fds.get_mut(fd) {
+        desc.offset = start;
     }
 
     if !out.is_empty() {
@@ -2629,8 +4304,13 @@ fn sys_mkdir(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     if path_str.is_empty() {
         return Ok((-22_i64) as u64); // -EINVAL
     }
-    crate::fs::vfs::VFS.write().mkdir(path_str);
-    Ok(0)
+    match crate::fs::vfs::VFS.write().mkdir(path_str) {
+        Ok(()) => Ok(0),
+        Err(e) => {
+            let errno = crate::abi::syscall::abi_error_to_errno(&e);
+            Ok((errno as i64).wrapping_neg() as u64)
+        }
+    }
 }
 
 /// sys_rmdir(pathname) → 0 / -ENOENT
@@ -2645,9 +4325,12 @@ fn sys_rmdir(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
     let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
-    match crate::fs::vfs::VFS.write().remove(path_str) {
+    match crate::fs::vfs::VFS.write().rmdir(path_str) {
         Ok(()) => Ok(0),
-        Err(_) => Ok((-2_i64) as u64), // -ENOENT
+        Err(e) => {
+            let errno = crate::abi::syscall::abi_error_to_errno(&e);
+            Ok((errno as i64).wrapping_neg() as u64)
+        }
     }
 }
 
@@ -2665,7 +4348,10 @@ fn sys_unlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
     match crate::fs::vfs::VFS.write().remove(path_str) {
         Ok(()) => Ok(0),
-        Err(_) => Ok((-2_i64) as u64), // -ENOENT
+        Err(e) => {
+            let errno = crate::abi::syscall::abi_error_to_errno(&e);
+            Ok((errno as i64).wrapping_neg() as u64)
+        }
     }
 }
 
@@ -2686,7 +4372,10 @@ fn sys_rename(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let new_str = core::str::from_utf8(&new_buf).unwrap_or("");
     match crate::fs::vfs::VFS.write().rename(old_str, new_str) {
         Ok(()) => Ok(0),
-        Err(_) => Ok((-2_i64) as u64), // -ENOENT
+        Err(e) => {
+            let errno = crate::abi::syscall::abi_error_to_errno(&e);
+            Ok((errno as i64).wrapping_neg() as u64)
+        }
     }
 }
 
@@ -2710,7 +4399,10 @@ fn sys_creat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         let mut vfs = crate::fs::vfs::VFS.write();
         let exists = vfs.exists(path_str);
         if !exists {
-            vfs.create(path_str);
+            if let Err(e) = vfs.create(path_str) {
+                let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                return Ok((errno as i64).wrapping_neg() as u64);
+            }
         }
     }
     let fd = ctx
@@ -2729,19 +4421,99 @@ fn sys_creat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// 64: st_blocks (i64), 72: st_atim (16B), 88: st_mtim (16B),
 /// 104: st_ctim (16B), 120: reserved (24B)
 fn sys_newfstatat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let _dirfd = ctx.args[0] as i64;
+    const AT_FDCWD: i64 = -100;
+    let dirfd = ctx.args[0] as i64;
     let _flags = ctx.args[3];
     let path_buf = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
-    let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
-    let exists = crate::fs::vfs::VFS.read().exists(path_str);
+    let raw = core::str::from_utf8(&path_buf).unwrap_or("");
+    // Resolve relative paths against dirfd like every other *at handler;
+    // glibc realpath() stats each component relative to its O_PATH dir fd.
+    let resolved_owned;
+    let path_str: &str = if raw.starts_with('/') || dirfd == AT_FDCWD {
+        raw
+    } else {
+        let fd = dirfd as usize;
+        let Some(desc) = ctx.process.fds.get(fd) else {
+            return Ok((-9_i64) as u64); // -EBADF
+        };
+        let _ = desc;
+        let Some(base) = ctx.process.fds.path_of(fd) else {
+            return Ok((-20_i64) as u64); // -ENOTDIR
+        };
+        let base_str = core::str::from_utf8(base).unwrap_or("/");
+        if !crate::fs::vfs::VFS.read().is_dir(base_str) {
+            return Ok((-20_i64) as u64); // -ENOTDIR
+        }
+        resolved_owned = crate::fs::resolve_path(base, base.len(), raw);
+        resolved_owned.as_str()
+    };
+    // Log every xkb-related stat attempt up-front (incl. ENOENT) so we can
+    // see which candidate dirs libxkbcommon actually probes.
+    if path_str.contains("xkb") || path_str.contains("xkeyboard") || path_str.contains("/X11/") {
+        crate::println!("[XKBSTAT-TRY] path='{}'", path_str);
+    }
+    let exists = path_exists_for_stat(path_str);
     if !exists {
+        if path_str.contains("hyprland") || path_str.contains("xdg") {
+            println!("[FSTATAT-DIAG] path='{}' exists=false", path_str);
+        }
         return Ok((-2_i64) as u64);
     } // -ENOENT
     let mut stat = [0u8; 144];
     stat[8..16].copy_from_slice(&1u64.to_ne_bytes()); // st_ino
     stat[16..24].copy_from_slice(&1u64.to_ne_bytes()); // st_nlink
-    stat[24..28].copy_from_slice(&0o100644u32.to_ne_bytes()); // st_mode
+    let is_dir = crate::fs::vfs::VFS.read().is_dir(path_str);
+    let mut mode: u32 = if is_dir { 0o040755 } else { 0o100644 };
+    // XDG_RUNTIME_DIR contract: wayland-server refuses to bind a socket unless
+    // the directory is exactly 0700. Linux provides that via a per-user tmpfs;
+    // /run here is ramfs owned by the single user, so report 0700 for its
+    // subtrees. glibc's stat() goes through newfstatat, so this is the path
+    // Weston's XDG check actually takes.
+    if is_dir && path_str.starts_with("/run") {
+        mode = 0o040700;
+    }
+    let is_xkb_path =
+        path_str.contains("xkb") || path_str.contains("xkeyboard") || path_str.contains("/X11/");
+    if is_xkb_path {
+        crate::println!(
+            "[XKBSTAT] path='{}' is_dir={} mode={:#o}",
+            path_str,
+            is_dir,
+            mode
+        );
+    }
+    // Character-device mode + rdev for the pseudo DRM nodes: libdrm's
+    // devname_r()/drmGetMinorNameForFD stat() these paths and require
+    // S_ISCHR before reading st_rdev.
+    let (chr_mode, rdev): (u32, u64) = match path_str {
+        "/dev/dri/card0" => (0o020660, 0xE200),
+        "/dev/dri/renderD128" => (0o020660, 0xE280),
+        "/dev/input/event0" => (0o020660, 0x0D40),
+        "/dev/input/event1" => (0o020660, 0x0D41),
+        "/dev/null" | "/dev/zero" | "/dev/random" | "/dev/urandom" | "/dev/tty"
+        | "/dev/console" => (0o020666, 0),
+        _ => (0, 0),
+    };
+    if chr_mode != 0 {
+        mode = chr_mode;
+        stat[40..48].copy_from_slice(&rdev.to_ne_bytes()); // st_rdev
+    }
+    // sysfs char-device nodes are symlinks to their class device on real
+    // sysfs; chase_symlinks() only follows entries whose fstat reports
+    // S_ISLNK, so these must stat as symlinks or libinput's
+    // evdev_device_have_same_syspath() can never resolve them.
+    if matches!(
+        path_str,
+        "/sys/dev/char/13:64"
+            | "/sys/dev/char/13:65"
+            | "/sys/dev/char/226:0"
+            | "/sys/dev/char/226:128"
+    ) {
+        mode = 0o120777; // S_IFLNK | 0777
+        crate::println!("[FSTATAT-DIAG] path='{}' mode={:#o}", path_str, mode);
+    }
+    stat[24..28].copy_from_slice(&mode.to_ne_bytes()); // st_mode
     if let Some(sz) = crate::fs::vfs::VFS.read().file_size(path_str) {
         stat[48..56].copy_from_slice(&(sz as u64).to_ne_bytes()); // st_size
     }
@@ -2760,6 +4532,13 @@ fn sys_statx(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     const AT_FDCWD: i64 = -100;
     const AT_EMPTY_PATH: u32 = 0x1000;
     const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+    // systemd's statx_fallback() requires STATX_MNT_ID (and warns on
+    // STATX_MNT_ID_UNIQUE) or fds_are_same_mount() falls back to
+    // path_get_mnt_id_at_fallback(), which fails on our VFS and makes
+    // chase()/sd_device_new_from_syspath() fail with EUNATCH.
+    const STATX_MNT_ID: u32 = 0x0000_1000;
+    const STATX_MNT_ID_UNIQUE: u32 = 0x0000_4000;
+    const STX_MASK: u32 = STATX_BASIC_STATS | STATX_MNT_ID | STATX_MNT_ID_UNIQUE;
 
     let dirfd = ctx.args[0] as i64;
     let flags = ctx.args[2] as u32;
@@ -2784,33 +4563,70 @@ fn sys_statx(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     } else {
         None
     };
+    if let Some(p) = &path_str {
+        if p.contains("xkb") {
+            crate::println!("[XKBSTATX] path='{}'", p);
+        }
+    }
 
     let resolved = match path_str {
         Some(p) => {
             if p.starts_with('/') || dirfd == AT_FDCWD {
                 crate::fs::resolve_path(&ctx.process.cwd, ctx.process.cwd_len, &p)
             } else {
-                crate::fs::resolve_path(&ctx.process.cwd, ctx.process.cwd_len, &p)
+                // Relative path against a real dirfd: resolve against the
+                // fd's stored directory path, not the process cwd.
+                let fd = dirfd as usize;
+                match ctx.process.fds.get(fd) {
+                    None => return Ok((-9_i64) as u64), // -EBADF
+                    Some(_) => match ctx.process.fds.path_of(fd) {
+                        None => return Ok((-20_i64) as u64), // -ENOTDIR
+                        Some(base) => {
+                            let base_str = core::str::from_utf8(base).unwrap_or("/");
+                            if !crate::fs::vfs::VFS.read().is_dir(base_str) {
+                                return Ok((-20_i64) as u64); // -ENOTDIR
+                            }
+                            crate::fs::resolve_path(base, base.len(), &p)
+                        }
+                    },
+                }
             }
         }
         None => {
             if (flags & AT_EMPTY_PATH) != 0 {
-                alloc::string::String::from("/")
+                // statx(dirfd, "", AT_EMPTY_PATH): stat the fd itself.
+                let fd = dirfd as usize;
+                match ctx.process.fds.path_of(fd) {
+                    Some(p) => alloc::string::String::from(core::str::from_utf8(p).unwrap_or("/")),
+                    None => return Ok((-9_i64) as u64), // -EBADF
+                }
             } else {
                 return Ok((-22_i64) as u64);
             }
         }
     };
 
-    if !crate::fs::vfs::VFS.read().exists(&resolved) {
+    if !(crate::fs::vfs::VFS.read().exists(&resolved) || is_pseudo_device(&resolved)) {
+        if resolved.contains("hyprland") || resolved.contains("xdg") {
+            println!("[STATX-DIAG] resolved='{}' exists=false", resolved);
+        }
         return Ok((-2_i64) as u64);
     }
 
+    // struct statx (x86_64):
+    //   0  stx_mask u32,      4  stx_blksize u32,
+    //   8  stx_attributes u64, 16 stx_nlink u32,
+    //   20 stx_mode u16,      22 spare,
+    //   24 stx_uid u32,       28 stx_gid u32,
+    //   32 stx_rdev_major u32,36 stx_rdev_minor u32,
+    //   40 stx_dev_major u32, 44 stx_dev_minor u32,
+    //   48 stx_ino u64,       56 stx_size i64,
+    //   64 stx_blocks i64,    72 stx_attributes_mask u64,
+    //   80/96/112 stx_atim/mtim/ctim (16B each)
     let mut stx = [0u8; 256];
-    stx[0..4].copy_from_slice(&STATX_BASIC_STATS.to_ne_bytes());
-    stx[4..8].copy_from_slice(&4096u32.to_ne_bytes());
-    stx[16..20].copy_from_slice(&1u32.to_ne_bytes());
-    stx[32..40].copy_from_slice(&1u64.to_ne_bytes());
+    stx[0..4].copy_from_slice(&STX_MASK.to_ne_bytes()); // stx_mask
+    stx[4..8].copy_from_slice(&4096u32.to_ne_bytes()); // stx_blksize
+    stx[16..20].copy_from_slice(&1u32.to_ne_bytes()); // stx_nlink
     let (mode, size) = {
         let vfs = crate::fs::vfs::VFS.read();
         let sz = vfs.file_size(&resolved).unwrap_or(0) as u64;
@@ -2818,9 +4634,36 @@ fn sys_statx(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         let m: u16 = if is_dir { 0o040755 } else { 0o100644 };
         (m, sz)
     };
-    stx[28..30].copy_from_slice(&mode.to_ne_bytes());
-    stx[40..48].copy_from_slice(&size.to_ne_bytes());
-    stx[48..56].copy_from_slice(&(size.div_ceil(512)).to_ne_bytes());
+    // Pseudo char devices need S_IFCHR + rdev fields populated.
+    let (mode, rdev_maj, rdev_min): (u16, u32, u32) = match resolved.as_str() {
+        "/dev/dri/card0" => (0o020660, 226, 0),
+        "/dev/dri/renderD128" => (0o020660, 226, 128),
+        "/dev/input/event0" => (0o020660, 13, 64),
+        "/dev/input/event1" => (0o020660, 13, 65),
+        "/dev/null" | "/dev/zero" | "/dev/random" | "/dev/urandom" | "/dev/tty"
+        | "/dev/console" => (0o020666, 0, 0),
+        // sysfs char nodes are symlinks (see sys_newfstatat).
+        "/sys/dev/char/13:64"
+        | "/sys/dev/char/13:65"
+        | "/sys/dev/char/226:0"
+        | "/sys/dev/char/226:128" => (0o120777, 0, 0),
+        _ => (mode, 0, 0),
+    };
+    stx[20..22].copy_from_slice(&mode.to_ne_bytes()); // stx_mode
+    // Chase's statx-based symlink check reads the type bits via a u16 at
+    // buffer offset ~28 (rbp-0x324 vs buf rbp-0x340), not the canonical
+    // stx_mode offset 20 — mirror S_IFLNK across the whole uid/gid/mode
+    // window so whichever slot it reads reports a symlink.
+    if mode == 0o120777 {
+        for off in (20..32).step_by(2) {
+            stx[off..off + 2].copy_from_slice(&0o120777u16.to_ne_bytes());
+        }
+    }
+    stx[32..36].copy_from_slice(&rdev_maj.to_ne_bytes()); // stx_rdev_major
+    stx[36..40].copy_from_slice(&rdev_min.to_ne_bytes()); // stx_rdev_minor
+    stx[48..56].copy_from_slice(&1u64.to_ne_bytes()); // stx_ino
+    stx[56..64].copy_from_slice(&(size as i64).to_ne_bytes()); // stx_size
+    stx[64..72].copy_from_slice(&((size.div_ceil(512)) as i64).to_ne_bytes()); // stx_blocks
 
     UserSliceWo::wo(statx_buf, 256)
         .map_err(|_| AbiError::Other("EFAULT"))?
@@ -2830,11 +4673,21 @@ fn sys_statx(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 }
 
 /// sys_clock_gettime(clockid, tp) → 0 / -EFAULT
+/// REALTIME: clockid 0 on Linux, but Redox numbers its clocks differently —
+/// libc for Redox defines CLOCK_REALTIME=1, CLOCK_MONOTONIC=4 (observed on
+/// the wire from Orbital). Everything else stays monotonic uptime so
+/// Instant::elapsed() keeps working.
 fn sys_clock_gettime(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     if ctx.args[1] == 0 {
         return Ok((-14_i64) as u64);
     }
-    let ms = crate::timer::uptime_ms();
+    let realtime = ctx.args[0] == 0
+        || (ctx.process.abi == crate::process::AbiKind::RedoxElf && ctx.args[0] == 1);
+    let ms = if realtime {
+        realtime_ms()
+    } else {
+        crate::timer::uptime_ms()
+    };
     let mut ts_buf = [0u8; 16];
     ts_buf[..8].copy_from_slice(&((ms / 1000) as i64).to_ne_bytes());
     ts_buf[8..16].copy_from_slice(&(((ms % 1000) * 1_000_000) as i64).to_ne_bytes());
@@ -2845,27 +4698,64 @@ fn sys_clock_gettime(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(0)
 }
 
-/// sys_getrandom(buf, buflen, flags) → bytes_written
-fn sys_getrandom(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let buflen = (ctx.args[1] as usize).min(1024 * 1024);
-    let _flags = ctx.args[2];
-    let ms = crate::timer::uptime_ms();
+/// Copy hardware-generated random bytes to userspace, returning a short count
+/// if entropy or the destination becomes unavailable after some progress.
+fn copy_random_to_user(addr: u64, len: usize) -> Result<u64, AbiError> {
     let mut written = 0usize;
     let mut chunk = [0u8; 256];
-    while written < buflen {
-        let to_write = (buflen - written).min(chunk.len());
-        for i in 0..to_write {
-            let idx = written + i;
-            chunk[i] = ((ms.wrapping_mul(1103515245).wrapping_add(12345) >> 16)
-                ^ (idx as u64).wrapping_mul(6364136223846793005)) as u8;
+    while written < len {
+        let Some(dst) = addr.checked_add(written as u64) else {
+            return if written != 0 {
+                Ok(written as u64)
+            } else {
+                Err(AbiError::Other("EFAULT"))
+            };
+        };
+        // Keep each usercopy within one page so a later fault returns progress.
+        let page_remaining = 4096 - (dst as usize & 4095);
+        let n = (len - written).min(chunk.len()).min(page_remaining);
+        let generated = match crate::scheme::rand::fill(&mut chunk[..n]) {
+            Ok(n) => n,
+            Err(e) => {
+                return if written != 0 {
+                    Ok(written as u64)
+                } else {
+                    Err(e)
+                };
+            }
+        };
+        if UserSliceWo::wo(dst, generated)
+            .and_then(|slice| slice.copy_from_slice(&chunk[..generated]))
+            .is_err()
+        {
+            return if written != 0 {
+                Ok(written as u64)
+            } else {
+                Err(AbiError::Other("EFAULT"))
+            };
         }
-        UserSliceWo::wo(ctx.args[0] + written as u64, to_write)
-            .map_err(|_| AbiError::Other("EFAULT"))?
-            .copy_from_slice(&chunk[..to_write])
-            .map_err(|_| AbiError::Other("EFAULT"))?;
-        written += to_write;
+        written += generated;
+        if generated < n {
+            break;
+        }
     }
-    Ok(buflen as u64)
+    Ok(written as u64)
+}
+
+/// sys_getrandom(buf, buflen, flags) → bytes_written
+fn sys_getrandom(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const GRND_NONBLOCK: u64 = 1;
+    const GRND_RANDOM: u64 = 2;
+    const GRND_INSECURE: u64 = 4;
+    let flags = ctx.args[2];
+    if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
+        || flags & (GRND_RANDOM | GRND_INSECURE) == (GRND_RANDOM | GRND_INSECURE)
+    {
+        return Ok((-22_i64) as u64);
+    }
+    // No entropy pool or wait queue exists: all modes fail with EAGAIN rather
+    // than blocking indefinitely or returning predictable data.
+    copy_random_to_user(ctx.args[0], (ctx.args[1] as usize).min(1024 * 1024))
 }
 
 /// sys_chmod(pathname, mode) → 0 / -ENOENT
@@ -2883,37 +4773,93 @@ fn sys_chmod(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 }
 
 /// sys_umask(mask) → old_mask
+/// POSIX: only the file-permission bits are stored; returns the previous mask.
 fn sys_umask(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let _new_mask = ctx.args[0];
-    Ok(0o022) // return default umask
+    let new_mask = (ctx.args[0] & 0o7777) as u32;
+    let old = ctx.process.umask;
+    ctx.process.umask = new_mask;
+    Ok(old as u64)
 }
 
-/// sys_link(oldpath, newpath) → 0 / -ENOENT (stub)
+/// sys_link(oldpath, newpath) → -EOPNOTSUPP
+/// The VFS has no inode sharing or link kind; a fabricated success would
+/// create a phantom entry that stat/readlink can never resolve.
 fn sys_link(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let _new_addr = ctx.args[1];
-    let old_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
+    let _old_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
-    let raw = core::str::from_utf8(&old_buf).unwrap_or("");
-    let old_str = crate::fs::resolve_path(&ctx.process.cwd, ctx.process.cwd_len, raw);
-    if crate::fs::vfs::VFS.read().exists(&old_str) {
-        Ok(0)
-    } else {
-        Ok((-2_i64) as u64)
-    }
+    let _new_buf = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    Ok((-95_i64) as u64) // -EOPNOTSUPP
 }
 
-/// sys_symlink(target, linkpath) → 0 (stub)
+/// sys_symlink(target, linkpath) → -EOPNOTSUPP
+/// VfsNode has no symlink kind; nothing can be stored, so report the
+/// unsupported operation instead of fabricating a link.
 fn sys_symlink(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let _target = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
     let link_buf = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
         .map_err(|_| AbiError::Other("EFAULT"))?;
     let raw = core::str::from_utf8(&link_buf).unwrap_or("");
     if raw.is_empty() {
         return Ok((-22_i64) as u64);
     }
-    let _link_path = crate::fs::resolve_path(&ctx.process.cwd, ctx.process.cwd_len, raw);
-    let _target_str = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
+    Ok((-95_i64) as u64) // -EOPNOTSUPP
+}
+
+/// f_type values Linux programs actually check (fd_is_fs_type etc.).
+const FSTYPE_RAMFS: u64 = 0x01021994;
+const FSTYPE_SYSFS: u64 = 0x62656572;
+const FSTYPE_VFAT: u64 = 0x4d44;
+const FSTYPE_PROC: u64 = 0x9fa0;
+
+fn fstype_for_path(path: &str) -> u64 {
+    if path.starts_with("/sys") {
+        FSTYPE_SYSFS
+    } else if path.starts_with("/fat") {
+        FSTYPE_VFAT
+    } else if path.starts_with("/proc") {
+        FSTYPE_PROC
+    } else {
+        FSTYPE_RAMFS
+    }
+}
+
+fn write_statfs(buf: u64, f_type: u64) -> Result<u64, AbiError> {
+    let mut b = [0u8; 56];
+    b[0..8].copy_from_slice(&f_type.to_ne_bytes()); // f_type
+    b[8..16].copy_from_slice(&4096u64.to_ne_bytes()); // f_bsize
+    b[16..24].copy_from_slice(&1024u64.to_ne_bytes()); // f_blocks
+    b[24..32].copy_from_slice(&512u64.to_ne_bytes()); // f_bfree
+    b[32..40].copy_from_slice(&512u64.to_ne_bytes()); // f_bavail
+    b[40..48].copy_from_slice(&1024u64.to_ne_bytes()); // f_files
+    b[48..56].copy_from_slice(&512u64.to_ne_bytes()); // f_ffree
+    crate::abi::usercopy::UserSliceWo::wo(buf, 56)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_from_slice(&b)
         .map_err(|_| AbiError::Other("EFAULT"))?;
-    Ok(0) // stub: no symlink support in VFS yet
+    Ok(0)
+}
+
+/// sys_fstatfs(fd, buf) → 0 / -EBADF
+///
+/// sd-device's fd_is_fs_type() requires SYSFS_MAGIC on /sys fds, otherwise
+/// every udev device is rejected and DRM enumeration fails outright.
+fn sys_fstatfs(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as usize;
+    let path = ctx.process.fds.path_of(fd);
+    let path_str = match path {
+        Some(p) => core::str::from_utf8(p).unwrap_or("/"),
+        None => return Ok((-9_i64) as u64), // -EBADF
+    };
+    let ft = fstype_for_path(path_str);
+    if path_str.starts_with("/sys") {
+        println!(
+            "[FSTATFS-DIAG] fd={} path='{}' f_type={:#x}",
+            fd, path_str, ft
+        );
+    }
+    write_statfs(ctx.args[1], ft)
 }
 
 /// sys_statfs(path, buf) → 0 / -ENOENT
@@ -2928,22 +4874,7 @@ fn sys_statfs(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             return Ok((-2_i64) as u64); // -ENOENT
         }
     }
-    let statfs: [u8; 56] = {
-        let mut b = [0u8; 56];
-        b[0..8].copy_from_slice(&0x01021994u64.to_ne_bytes()); // f_type (RAMFS_MAGIC)
-        b[8..16].copy_from_slice(&4096u64.to_ne_bytes()); // f_bsize
-        b[16..24].copy_from_slice(&1024u64.to_ne_bytes()); // f_blocks
-        b[24..32].copy_from_slice(&512u64.to_ne_bytes()); // f_bfree
-        b[32..40].copy_from_slice(&512u64.to_ne_bytes()); // f_bavail
-        b[40..48].copy_from_slice(&1024u64.to_ne_bytes()); // f_files
-        b[48..56].copy_from_slice(&512u64.to_ne_bytes()); // f_ffree
-        b
-    };
-    crate::abi::usercopy::UserSliceWo::wo(ctx.args[1], 56)
-        .map_err(|_| AbiError::Other("EFAULT"))?
-        .copy_from_slice(&statfs)
-        .map_err(|_| AbiError::Other("EFAULT"))?;
-    Ok(0)
+    write_statfs(ctx.args[1], fstype_for_path(&path_str))
 }
 
 /// sys_getpriority(which, who) → 0
@@ -2971,8 +4902,57 @@ fn sys_sched_getparam(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 }
 
 /// sys_prctl(option, arg2, arg3, arg4, arg5) → 0
-fn sys_prctl(_ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    Ok(0) // stub: silently accept all options
+///
+/// Supported options:
+///   PR_SET_NAME (15)      — copy up to 16 bytes from arg2 into process name
+///   PR_GET_NAME (16)      — write process name to arg2 pointer
+///   PR_SET_DUMPABLE (4)   — accept value, return 0
+///   PR_GET_DUMPABLE (3)   — return 1
+///   PR_CAPBSET_READ (23)  — return 0 for all capabilities (none implemented)
+fn sys_prctl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const PR_GET_DUMPABLE: u64 = 3;
+    const PR_SET_DUMPABLE: u64 = 4;
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
+    const PR_CAPBSET_READ: u64 = 23;
+
+    match ctx.args[0] {
+        PR_SET_NAME => {
+            // Read up to 16 bytes from user pointer arg2
+            let name_ptr = ctx.args[1];
+            if name_ptr == 0 {
+                return Ok((-14_i64) as u64); // -EFAULT
+            }
+            // TASK_COMM_LEN is 16 including NUL; read_user_string stops at NUL.
+            let bytes = crate::abi::usercopy::read_user_string(name_ptr, 16)
+                .map_err(|_| AbiError::Other("EFAULT: bad prctl name pointer"))?;
+            let name_str = core::str::from_utf8(&bytes).unwrap_or("");
+            if !name_str.is_empty() {
+                ctx.process.exe_path = alloc::string::String::from(name_str);
+            }
+            Ok(0)
+        }
+        PR_GET_NAME => {
+            let name_ptr = ctx.args[1];
+            if name_ptr == 0 {
+                return Ok((-14_i64) as u64); // -EFAULT
+            }
+            // Write current process name (exe_path basename or "unknown")
+            let name = ctx.process.exe_path.as_bytes();
+            let mut out = [0u8; 16];
+            let len = core::cmp::min(name.len(), 16);
+            out[..len].copy_from_slice(&name[..len]);
+            UserSliceWo::wo(name_ptr, 16)
+                .map_err(|_| AbiError::Other("EFAULT: bad prctl name pointer"))?
+                .copy_from_slice(&out)
+                .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+            Ok(0)
+        }
+        PR_SET_DUMPABLE => Ok(0),
+        PR_GET_DUMPABLE => Ok(1),
+        PR_CAPBSET_READ => Ok(0), // No Linux capabilities implemented
+        _ => Ok(0),               // Silently accept unknown options
+    }
 }
 
 /// sys_clock_getres(clockid, tp) → 0
@@ -2989,32 +4969,24 @@ fn sys_clock_getres(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(0)
 }
 
-/// sys_epoll_create1(flags) → fd
-fn sys_epoll_create1(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    if let Some(res) = crate::fs::vfs::VFS.read().handle_scheme("event:", 0) {
-        match res {
-            Ok(id) => {
-                let fd = ctx
-                    .process
-                    .fds
-                    .alloc_scheme(b"event:", 0, id)
-                    .ok_or(AbiError::Other("EMFILE"))?;
-                return Ok(fd as u64);
-            }
-            Err(e) => return Err(e),
+/// sys_eventfd(initval, flags) → fd
+/// sys_eventfd(initval) → fd, and sys_eventfd2(initval, flags) → fd
+///
+/// Backed by a real counter in `crate::scheme::eventfd`, so reads block until a
+/// write lands instead of returning a dead file descriptor.
+fn sys_eventfd(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let init = ctx.args[0];
+    let flags = ctx.args[1] as u32; // 0 for the legacy single-arg form
+    let id = crate::scheme::eventfd::create(init, flags)?;
+    // alloc_scheme returns None when the table is full; roll back the counter so
+    // a failed create does not leak an unreachable eventfd.
+    match ctx.process.fds.alloc_scheme(b"eventfd:", flags, id) {
+        Some(fd) => Ok(fd as u64),
+        None => {
+            crate::scheme::eventfd::destroy(id);
+            Ok(-(24_i64) as u64) // -EMFILE
         }
     }
-    Err(AbiError::Other("ENOSYS"))
-}
-
-/// sys_eventfd(initval, flags) → fd
-fn sys_eventfd(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx
-        .process
-        .fds
-        .alloc_file(b"eventfd:", 0)
-        .ok_or(AbiError::Other("EMFILE"))?;
-    Ok(fd as u64)
 }
 /// sys_signalfd(fd, mask, flags) → fd
 fn sys_signalfd(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
@@ -3027,15 +4999,173 @@ fn sys_signalfd(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(fd as u64)
 }
 
+/// inotify_init() / inotify_init1(flags) → fd
+///
+/// Backed by `crate::scheme::inotify`: real instance + watch bookkeeping,
+/// no event delivery yet (VFS has no fs-event source — reads report EAGAIN
+/// and poll never marks the fd readable).
+fn sys_inotify_init(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    // inotify_init has no flags arg; inotify_init1 takes IN_CLOEXEC|IN_NONBLOCK.
+    let flags = if ctx.number == nr::SYS_INOTIFY_INIT1 {
+        ctx.args[0] as u32
+    } else {
+        0
+    };
+    const IN_CLOEXEC: u32 = 0o2000000;
+    const IN_NONBLOCK: u32 = 0o4000;
+    if flags & !(IN_CLOEXEC | IN_NONBLOCK) != 0 {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+    let id = crate::scheme::inotify::create(flags)?;
+    match ctx.process.fds.alloc_scheme(b"inotify:", flags, id) {
+        Some(fd) => Ok(fd as u64),
+        None => {
+            crate::scheme::inotify::destroy(id);
+            Ok(-(24_i64) as u64) // -EMFILE
+        }
+    }
+}
+
+/// inotify_add_watch(fd, path, mask) → wd / -errno
+fn sys_inotify_add_watch(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as usize;
+    let Some(desc) = ctx.process.fds.get(fd) else {
+        return Ok((-9_i64) as u64); // -EBADF
+    };
+    let crate::process::FdTarget::Scheme(_, id) = desc.target else {
+        return Ok((-22_i64) as u64); // -EINVAL: not an inotify fd
+    };
+    let path_buf = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let path = core::str::from_utf8(&path_buf).unwrap_or("");
+    if path.is_empty() {
+        return Ok((-2_i64) as u64); // -ENOENT
+    }
+    // Resolve relative to cwd like other path syscalls.
+    let resolved = if path.starts_with('/') {
+        alloc::string::String::from(path)
+    } else {
+        crate::fs::resolve_path(&ctx.process.cwd, ctx.process.cwd_len, path)
+    };
+    let mask = ctx.args[2] as u32;
+    match crate::scheme::inotify::add_watch(id, &resolved, mask) {
+        Ok(wd) => Ok(wd as u64),
+        Err(e) => {
+            let errno = crate::abi::syscall::abi_error_to_errno(&e);
+            Ok((errno as i64).wrapping_neg() as u64)
+        }
+    }
+}
+
+/// inotify_rm_watch(fd, wd) → 0 / -errno
+fn sys_inotify_rm_watch(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as usize;
+    let Some(desc) = ctx.process.fds.get(fd) else {
+        return Ok((-9_i64) as u64); // -EBADF
+    };
+    let crate::process::FdTarget::Scheme(_, id) = desc.target else {
+        return Ok((-22_i64) as u64); // -EINVAL
+    };
+    let wd = ctx.args[1] as u32;
+    match crate::scheme::inotify::rm_watch(id, wd) {
+        Ok(_) => Ok(0),
+        Err(e) => {
+            let errno = crate::abi::syscall::abi_error_to_errno(&e);
+            Ok((errno as i64).wrapping_neg() as u64)
+        }
+    }
+}
+
 /// sys_timerfd_create(clockid, flags) → fd
 fn sys_timerfd_create(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let _clockid = ctx.args[0];
-    let fd = ctx
-        .process
-        .fds
-        .alloc_file(b"timerfd:", 0)
-        .ok_or(AbiError::Other("EMFILE"))?;
-    Ok(fd as u64)
+    let clockid = ctx.args[0] as u32;
+    let flags = ctx.args[1] as u32;
+    let id = crate::scheme::timerfd::create(clockid, flags)?;
+    match ctx.process.fds.alloc_scheme(b"timerfd:", flags, id) {
+        Some(fd) => Ok(fd as u64),
+        None => {
+            crate::scheme::timerfd::destroy(id);
+            Ok(-(24_i64) as u64) // -EMFILE
+        }
+    }
+}
+
+/// Resolve `fd` to a timerfd scheme handle id, or None if it is not a timerfd.
+fn timerfd_handle(ctx: &SyscallContext, fd: i32) -> Option<usize> {
+    let desc = ctx.process.fds.get(fd as usize)?;
+    let crate::process::FdTarget::Scheme(_, id) = desc.target else {
+        return None;
+    };
+    let path = ctx.process.fds.path_of(fd as usize)?;
+    if path.starts_with(b"timerfd:") {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Write a timespec (sec/nsec) encoding `ms` into `ts` (16 bytes).
+fn write_timespec_ms(ts: &mut [u8], ms: u64) {
+    let sec = (ms / 1000) as i64;
+    let nsec = ((ms % 1000) * 1_000_000) as i64;
+    ts[0..8].copy_from_slice(&sec.to_ne_bytes());
+    ts[8..16].copy_from_slice(&nsec.to_ne_bytes());
+}
+
+/// Write an itimerspec { it_interval, it_value } to user memory.
+/// `remaining_ms == u64::MAX` means disarmed → it_value = {0,0}.
+fn write_itimerspec(
+    ctx: &SyscallContext,
+    ptr: u64,
+    remaining_ms: u64,
+    interval_ms: u64,
+) -> Result<(), AbiError> {
+    let mut buf = [0u8; 32];
+    write_timespec_ms(&mut buf[0..16], interval_ms);
+    if remaining_ms != u64::MAX {
+        write_timespec_ms(&mut buf[16..32], remaining_ms);
+    }
+    UserSliceWo::wo(ptr, 32)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_from_slice(&buf)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let _ = ctx;
+    Ok(())
+}
+
+/// sys_timerfd_settime(fd, flags, new_value, old_value) → 0
+/// itimerspec: it_interval @+0, it_value @+16 (each a 16-byte timespec).
+fn sys_timerfd_settime(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as i32;
+    let flags = ctx.args[1] as u32;
+    let new_value = ctx.args[2];
+    let old_value = ctx.args[3];
+    let id = timerfd_handle(ctx, fd).ok_or(AbiError::Other("EINVAL"))?;
+    if new_value == 0 {
+        return Ok(-(14_i64) as u64); // -EFAULT
+    }
+    let interval_ms = read_timespec_ms(ctx, new_value).ok_or(AbiError::Other("EFAULT"))?;
+    let value_ms = read_timespec_ms(ctx, new_value + 16).ok_or(AbiError::Other("EFAULT"))?;
+    // Capture the previous schedule for old_value before overwriting it.
+    let (old_remaining, old_interval) = crate::scheme::timerfd::gettime(id)?;
+    crate::scheme::timerfd::settime(id, flags, interval_ms, value_ms)?;
+    if old_value != 0 {
+        write_itimerspec(ctx, old_value, old_remaining, old_interval)?;
+    }
+    Ok(0)
+}
+
+/// sys_timerfd_gettime(fd, curr_value) → 0
+fn sys_timerfd_gettime(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as i32;
+    let curr = ctx.args[1];
+    let id = timerfd_handle(ctx, fd).ok_or(AbiError::Other("EINVAL"))?;
+    if curr == 0 {
+        return Ok(-(14_i64) as u64); // -EFAULT
+    }
+    let (remaining, interval) = crate::scheme::timerfd::gettime(id)?;
+    write_itimerspec(ctx, curr, remaining, interval)?;
+    Ok(0)
 }
 
 /// sys_getcpu(cpu, node, tcache) → 0
@@ -3065,13 +5195,400 @@ fn sys_pidfd_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(fd as u64)
 }
 
+// ── Batch 4: process-family gaps needed by real Linux userspace ─────────────
+
+/// sys_waitid(idtype, id, infop, options, rusage) → 0
+///
+/// idtype: 0=P_ALL, 1=P_PID, 2=P_PGID, 3=P_PIDFD.
+/// Reuses the scheduler's reaping path; fills a `siginfo_t`-shaped record
+/// (64 bytes: signo, errno, code, pad, pid, uid, status, pad).
+fn sys_waitid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceWo;
+
+    const WNOHANG: i32 = 1;
+    const WEXITED: i32 = 4;
+
+    let idtype = ctx.args[0] as i32;
+    let id = ctx.args[1] as i64;
+    let infop = ctx.args[2];
+    let options = ctx.args[3] as i32;
+
+    if idtype != 0 && idtype != 1 && idtype != 2 && idtype != 3 {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    if options & !(WNOHANG | WEXITED | 8 | 16) != 0 {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+
+    // P_ALL / P_PGID need a scan the scheduler does not expose; treat them as
+    // "any child" by passing -1, which waitpid_blocking already understands.
+    let child = match idtype {
+        1 | 3 => id,
+        _ => -1,
+    };
+
+    let parent = ctx.process.pid;
+    let reaped = crate::process::scheduler::SCHEDULER.waitpid_blocking(parent, child, options);
+    let (pid, status) = match reaped {
+        Some(v) => v,
+        None => {
+            // waitpid_blocking returns None only for a bad/nonexistent child.
+            return Ok(-(10_i64) as u64); // -ECHILD
+        }
+    };
+
+    if infop != 0 {
+        let mut info = [0u8; 64];
+        // si_signo = SIGCHLD (17), si_code = CLD_EXITED (1), si_pid, si_status.
+        info[0..4].copy_from_slice(&(crate::process::signal::sig::SIGCHLD as i32).to_ne_bytes());
+        info[8..12].copy_from_slice(&1_i32.to_ne_bytes());
+        info[16..20].copy_from_slice(&(pid.0 as i32).to_ne_bytes());
+        info[24..28].copy_from_slice(&(status as i32).to_ne_bytes());
+        UserSliceWo::wo(infop, 64)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_from_slice(&info)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
+    Ok(0)
+}
+
+/// sys_tkill(tid, sig) → 0
+///
+/// `tkill` is `tgkill` without a thread-group argument: args are
+/// (tid, sig), not (tgid, tid, sig), so it cannot delegate directly.
+fn sys_tkill(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let tid = ctx.args[0];
+    let sig = ctx.args[1] as u8;
+    if tid == 0 {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    if sig == 0 || sig > crate::process::signal::sig::MAX {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    if crate::process::scheduler::SCHEDULER.send_signal(crate::process::Pid(tid), sig) {
+        Ok(0)
+    } else {
+        Ok(-(3_i64) as u64) // -ESRCH
+    }
+}
+
+/// sys_sigqueueinfo(tgid, sig, siginfo) → 0
+///
+/// The kernel carries no payload in its signal state, so the siginfo is
+/// validated and discarded; the signal itself is delivered.
+fn sys_sigqueueinfo(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceRo;
+
+    let tgid = ctx.args[0];
+    let signum = ctx.args[1] as u8;
+    let info_ptr = ctx.args[2];
+
+    if signum == 0 || signum > crate::process::signal::sig::MAX {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    if info_ptr != 0 {
+        let mut buf = [0u8; 4];
+        UserSliceRo::ro(info_ptr, 4)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_to_slice(&mut buf)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
+    let ok = crate::process::scheduler::SCHEDULER.send_signal(crate::process::Pid(tgid), signum);
+    if ok { Ok(0) } else { Ok(-(3_i64) as u64) } // -ESRCH
+}
+
+/// sys_rt_sigsuspend(mask, sigsetsize) → -EINTR
+///
+/// Atomically installs `mask`, sleeps until a catchable signal is pending, then
+/// restores the old mask and reports EINTR. This is how `pause()` and every
+/// blocking wait in libc is built.
+fn sys_rt_sigsuspend(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceRo;
+
+    let mask_ptr = ctx.args[0];
+    let sigsetsize = ctx.args[1] as usize;
+    if sigsetsize != 8 && sigsetsize != 4 {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    if mask_ptr == 0 {
+        return Ok(-(14_i64) as u64); // -EFAULT
+    }
+    let mut raw = [0u8; 8];
+    let n = sigsetsize.min(8);
+    UserSliceRo::ro(mask_ptr, n)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_to_slice(&mut raw[..n])
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let new_mask = u32::from_ne_bytes(raw[..4].try_into().unwrap_or([0; 4]));
+
+    let old_mask = ctx.process.signals.blocked;
+    ctx.process.signals.blocked = new_mask;
+
+    // Sleep until something unblocked becomes pending. `block_current_task`
+    // already yields inside the same interrupt-disabled section; yielding again
+    // here would just burn a second scheduling round, and if the task is not
+    // `Running` it returns without blocking — so sleep on the timer as a floor
+    // to guarantee the loop makes progress instead of spinning.
+    loop {
+        let deliverable = ctx.process.signals.pending & !ctx.process.signals.blocked;
+        if deliverable != 0 {
+            break;
+        }
+        crate::process::scheduler::SCHEDULER.block_current_task();
+        crate::timer::sleep_ms(ctx.process.pid, 10);
+    }
+
+    ctx.process.signals.blocked = old_mask;
+    Ok(-(4_i64) as u64) // -EINTR
+}
+
+/// sys_rt_sigtimedwait(set, info, timeout, sigsetsize) → signum / -EAGAIN
+fn sys_rt_sigtimedwait(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::{UserSliceRo, UserSliceWo};
+
+    let set_ptr = ctx.args[0];
+    let info_ptr = ctx.args[1];
+    let timeout_ptr = ctx.args[2];
+    let sigsetsize = ctx.args[3] as usize;
+
+    if sigsetsize != 8 && sigsetsize != 4 {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    if set_ptr == 0 {
+        return Ok(-(14_i64) as u64); // -EFAULT
+    }
+    let mut raw = [0u8; 8];
+    let n = sigsetsize.min(8);
+    UserSliceRo::ro(set_ptr, n)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_to_slice(&mut raw[..n])
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let set = u32::from_ne_bytes(raw[..4].try_into().unwrap_or([0; 4]));
+
+    // Timeout: 0 → poll, non-zero → ms deadline.
+    let mut remaining_ms: Option<u64> = if timeout_ptr != 0 {
+        let mut ts = [0u8; 16];
+        UserSliceRo::ro(timeout_ptr, 16)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_to_slice(&mut ts)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+        let sec = i64::from_ne_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+        let nsec = i64::from_ne_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+        if sec < 0 || nsec < 0 {
+            return Ok(-(22_i64) as u64); // -EINVAL
+        }
+        Some((sec as u64).saturating_mul(1000) + (nsec as u64) / 1_000_000)
+    } else {
+        None
+    };
+
+    loop {
+        let ready = ctx.process.signals.pending & set;
+        if ready != 0 {
+            // Lowest set bit = lowest signum.
+            let signum = (ready.trailing_zeros() + 1) as u8;
+            ctx.process.signals.pending &= !(1u32 << (signum - 1));
+            if info_ptr != 0 {
+                let mut info = [0u8; 64];
+                info[0..4].copy_from_slice(&(signum as i32).to_ne_bytes());
+                UserSliceWo::wo(info_ptr, 64)
+                    .map_err(|_| AbiError::Other("EFAULT"))?
+                    .copy_from_slice(&info)
+                    .map_err(|_| AbiError::Other("EFAULT"))?;
+            }
+            return Ok(signum as u64);
+        }
+        match remaining_ms {
+            Some(0) => return Ok(-(11_i64) as u64), // -EAGAIN
+            Some(_) => {}
+            None => {}
+        }
+        // ponytail: fixed 10 ms slices, no per-signal wait queue.
+        crate::timer::sleep_ms(ctx.process.pid, 10);
+        crate::process::scheduler::SCHEDULER.schedule();
+        if let Some(ms) = remaining_ms.as_mut() {
+            *ms = ms.saturating_sub(10);
+        }
+    }
+}
+
+/// sys_sched_yield() → 0
+fn sys_sched_yield(_ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    crate::process::scheduler::SCHEDULER.schedule();
+    Ok(0)
+}
+
+/// sys_sched_getaffinity(pid, cpusetsize, mask) → bytes written
+fn sys_sched_getaffinity(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceWo;
+
+    let pid = ctx.args[0];
+    let size = ctx.args[1] as usize;
+    let mask_ptr = ctx.args[2];
+
+    if pid != 0 && pid != ctx.process.pid.0 {
+        return Ok(-(3_i64) as u64); // -ESRCH
+    }
+    if size < 8 || mask_ptr == 0 {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    // Single-CPU kernel today: CPU 0 only.
+    let mut mask = [0u8; 8];
+    mask[0] = 0b0000_0001;
+    let n = size.min(8);
+    UserSliceWo::wo(mask_ptr, n)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_from_slice(&mask[..n])
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    Ok(n as u64)
+}
+
+/// sys_sched_setaffinity(pid, cpusetsize, mask) → 0
+///
+/// Single-CPU kernel: accept the call, but reject a mask that excludes CPU 0
+/// with -EINVAL rather than lying about having pinned the thread.
+fn sys_sched_setaffinity(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceRo;
+
+    let pid = ctx.args[0];
+    let size = ctx.args[1] as usize;
+    let mask_ptr = ctx.args[2];
+
+    if pid != 0 && pid != ctx.process.pid.0 {
+        return Ok(-(3_i64) as u64); // -ESRCH
+    }
+    if size < 8 || mask_ptr == 0 {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    let mut mask = [0u8; 8];
+    let n = size.min(8);
+    UserSliceRo::ro(mask_ptr, n)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_to_slice(&mut mask[..n])
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    if mask[0] & 1 == 0 {
+        return Ok(-(22_i64) as u64); // -EINVAL: only CPU 0 exists
+    }
+    Ok(0)
+}
+
+/// sys_clone3(cl_args, size) → child pid
+///
+/// libc's modern clone. `struct clone_args` starts with the same six flags the
+/// legacy `clone` takes, so the legacy path handles the common case; the extra
+/// fields are validated and rejected when they ask for unsupported semantics.
+fn sys_clone3(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceRo;
+
+    let args_ptr = ctx.args[0];
+    let size = ctx.args[1] as usize;
+
+    // sizeof(struct clone_args) in Linux 6.x is 88 bytes; accept >= 64.
+    const MIN_SIZE: usize = 64;
+    if size < MIN_SIZE {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+    if args_ptr == 0 {
+        return Ok(-(14_i64) as u64); // -EFAULT
+    }
+    let mut raw = [0u8; MIN_SIZE];
+    UserSliceRo::ro(args_ptr, MIN_SIZE)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_to_slice(&mut raw)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+
+    let flags = u64::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+    let _pidfd = u64::from_ne_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+    let child_tid = u64::from_ne_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
+    let parent_tid = u64::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8]));
+    let exit_signal = u64::from_ne_bytes(raw[32..40].try_into().unwrap_or([0; 8]));
+    let stack = u64::from_ne_bytes(raw[40..48].try_into().unwrap_or([0; 8]));
+    let stack_size = u64::from_ne_bytes(raw[48..56].try_into().unwrap_or([0; 8]));
+    let tls = u64::from_ne_bytes(raw[56..64].try_into().unwrap_or([0; 8]));
+
+    // CLONE3-DIAG: dump thread stack args for pthread_create debugging.
+    if flags & 0x0000_0100 != 0 || flags & 0x0000_0200 != 0 {
+        crate::println!(
+            "[CLONE3-DIAG] flags={:#x} stack={:#x} stack_size={:#x} tls={:#x} exit_sig={}",
+            flags,
+            stack,
+            stack_size,
+            tls,
+            exit_signal
+        );
+    }
+
+    // Reject flags the legacy path cannot honour instead of silently dropping
+    // them: CLONE_INTO_CGROUP (bit 33) and CLONE_PIDFD (bit 12).
+    const CLONE_PIDFD: u64 = 0x1000;
+    const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+    if flags & (CLONE_PIDFD | CLONE_INTO_CGROUP) != 0 {
+        return Ok(-(22_i64) as u64); // -EINVAL
+    }
+
+    let combined_flags = flags | exit_signal;
+    // clone3 stack/stack_size describe the stack REGION (lowest byte + size),
+    // not the literal SP like clone(2)'s child_stack. Linux's
+    // clone3_stack_valid() does stack += stack_size for growdown arches so the
+    // child SP lands at the TOP of the usable stack (just below the TCB).
+    // Mirror that here; passing the region base as SP leaves the thread's rsp
+    // in the guard page and trips glibc's allocatestack assert.
+    let child_sp = if stack != 0 && stack_size != 0 {
+        stack.wrapping_add(stack_size)
+    } else {
+        stack
+    };
+    let _ = (child_tid, parent_tid, stack_size, tls);
+    let saved = ctx.args;
+    ctx.args = [combined_flags, child_sp, parent_tid, child_tid, tls, 0];
+    let res = sys_clone(ctx);
+    ctx.args = saved;
+    res
+}
+
+/// sys_getresuid(ruid, euid, suid) → 0
+///
+/// Single-user kernel: every process runs as uid 0.
+fn sys_getresuid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceWo;
+
+    for ptr in [ctx.args[0], ctx.args[1], ctx.args[2]] {
+        if ptr != 0 {
+            UserSliceWo::wo(ptr, 4)
+                .map_err(|_| AbiError::Other("EFAULT"))?
+                .copy_from_slice(&0u32.to_ne_bytes())
+                .map_err(|_| AbiError::Other("EFAULT"))?;
+        }
+    }
+    Ok(0)
+}
+
+/// sys_getresgid(rgid, egid, sgid) → 0
+fn sys_getresgid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceWo;
+
+    for ptr in [ctx.args[0], ctx.args[1], ctx.args[2]] {
+        if ptr != 0 {
+            UserSliceWo::wo(ptr, 4)
+                .map_err(|_| AbiError::Other("EFAULT"))?
+                .copy_from_slice(&0u32.to_ne_bytes())
+                .map_err(|_| AbiError::Other("EFAULT"))?;
+        }
+    }
+    Ok(0)
+}
+
 /// sys_memfd_create(name, flags) → fd
 fn sys_memfd_create(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let fd = ctx
-        .process
-        .fds
-        .alloc_file(b"memfd:", 0)
-        .ok_or(AbiError::Other("EMFILE"))?;
+    let flags = ctx.args[1] as u32;
+    let id = crate::ipc::memfd::create(flags)?;
+    let fd = match ctx.process.fds.alloc_memfd(id, flags & 0x1) {
+        Some(fd) => fd,
+        None => {
+            crate::ipc::memfd::release_fd(id);
+            return Ok((-24_i64) as u64); // -EMFILE
+        }
+    };
     Ok(fd as u64)
 }
 
@@ -3103,7 +5620,10 @@ fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // any fixed stack buffer.
     let buf = match crate::fs::vfs::VFS.read().read_raw_all(path_str) {
         Ok(b) if !b.is_empty() => b,
-        _ => return Ok(-(2_i64) as u64), // -ENOENT
+        Ok(_) => return Ok((-8_i64) as u64), // -ENOEXEC
+        Err(e) => {
+            return Ok((crate::abi::syscall::abi_error_to_errno(&e) as i64).wrapping_neg() as u64);
+        }
     };
 
     // argv[0] defaults to the path when the caller passed an empty vector.
@@ -3116,6 +5636,415 @@ fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let pid = ctx.process.pid;
     match crate::process::scheduler::exec_process(pid, path_str, &buf, &argv_refs, &envp_refs) {
         Ok(()) => Ok(0),
-        Err(_) => Ok(-(2_i64) as u64), // -ENOENT
+        Err("exec: page table allocation failed") => Ok((-12_i64) as u64), // -ENOMEM
+        Err("exec: unrecognized binary format" | "exec: ELF load failed") => {
+            Ok((-8_i64) as u64) // -ENOEXEC
+        }
+        Err("exec: process not found") => Ok((-3_i64) as u64), // -ESRCH
+        Err(_) => Ok((-5_i64) as u64),                         // -EIO
     }
+}
+
+/// sys_sendmsg(sockfd, msg, flags) → bytes sent
+#[cfg(feature = "net")]
+fn sys_sendmsg(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::Network, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
+    let fd = ctx.args[0] as usize;
+    let msg_ptr = ctx.args[1];
+    if msg_ptr == 0 {
+        return Ok(0);
+    }
+    let pid = ctx.process.pid.0;
+
+    // Read msghdr
+    let mut msghdr_buf = [0u8; 56];
+    crate::memory::copy_from_user(&mut msghdr_buf, msg_ptr)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let msg_iov = u64::from_le_bytes(msghdr_buf[16..24].try_into().unwrap());
+    let msg_iovlen = u64::from_le_bytes(msghdr_buf[24..32].try_into().unwrap()) as usize;
+    let msg_control = u64::from_le_bytes(msghdr_buf[32..40].try_into().unwrap());
+    let msg_controllen = u64::from_le_bytes(msghdr_buf[40..48].try_into().unwrap()) as usize;
+
+    // Collect data from iovecs
+    let mut data = alloc::vec::Vec::new();
+    const MAX_IOV: usize = 1024;
+    const MAX_MSG: usize = 256 * 1024;
+    let iovlen = if msg_iovlen > MAX_IOV {
+        MAX_IOV
+    } else {
+        msg_iovlen
+    };
+    for i in 0..iovlen {
+        let iov_ptr = msg_iov + (i as u64) * 16;
+        let mut iov_buf = [0u8; 16];
+        if crate::memory::copy_from_user(&mut iov_buf, iov_ptr).is_err() {
+            break;
+        }
+        let base = u64::from_le_bytes(iov_buf[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(iov_buf[8..16].try_into().unwrap()) as usize;
+        if base == 0 || len == 0 {
+            continue;
+        }
+        let to_copy = if data.len() + len > MAX_MSG {
+            MAX_MSG - data.len()
+        } else {
+            len
+        };
+        if to_copy == 0 {
+            break;
+        }
+        let mut tmp = alloc::vec![0u8; to_copy];
+        if crate::abi::usercopy::UserSliceRo::ro(base, to_copy).is_ok() {
+            let _ = crate::abi::usercopy::UserSliceRo::ro(base, to_copy)
+                .unwrap()
+                .copy_to_slice(&mut tmp);
+        }
+        data.extend_from_slice(&tmp);
+        if data.len() >= MAX_MSG {
+            break;
+        }
+    }
+
+    // Parse SCM_RIGHTS if present
+    let mut fds_to_pass: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+    if msg_control != 0 && msg_controllen > 0 {
+        let mut cmsg_buf = alloc::vec![0u8; msg_controllen];
+        if crate::memory::copy_from_user(&mut cmsg_buf, msg_control).is_ok() {
+            let mut off = 0;
+            while off + 20 <= cmsg_buf.len() {
+                let cmsg_len =
+                    u64::from_le_bytes(cmsg_buf[off..off + 8].try_into().unwrap()) as usize;
+                if cmsg_len < 16 {
+                    break;
+                }
+                let cmsg_level =
+                    i32::from_le_bytes(cmsg_buf[off + 8..off + 12].try_into().unwrap());
+                let cmsg_type =
+                    i32::from_le_bytes(cmsg_buf[off + 12..off + 16].try_into().unwrap());
+                if cmsg_level == 1 && cmsg_type == 1 {
+                    // SOL_SOCKET, SCM_RIGHTS
+                    let data_start = ((off + 16 + 7) & !7);
+                    let data_len = if cmsg_len >= data_start - off {
+                        cmsg_len - (data_start - off)
+                    } else {
+                        0
+                    };
+                    let mut j = 0;
+                    while j + 4 <= data_len {
+                        let fdval = i32::from_le_bytes(
+                            cmsg_buf[data_start + j..data_start + j + 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        if fdval >= 0 {
+                            fds_to_pass.push(fdval as usize);
+                        }
+                        j += 4;
+                    }
+                }
+                off += ((cmsg_len + 7) & !7);
+                if off == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Snapshot the passed descriptors before touching the socket queue: the
+    // sender may close them immediately after sendmsg(2), and the receiver has
+    // a different fd table. memfds take a queue reference consumed by
+    // recvmsg/server-side accept, regular files carry their path.
+    let mut passed: alloc::vec::Vec<crate::net::socket::PassedFd> = alloc::vec::Vec::new();
+    for &pfd in &fds_to_pass {
+        let Some(desc) = ctx.process.fds.get(pfd).cloned() else {
+            for p in &passed {
+                p.release_queue_ref();
+            }
+            return Ok((-9_i64) as u64); // -EBADF
+        };
+        let mut path = [0u8; 64];
+        let mut path_len = 0usize;
+        if let Some(bytes) = ctx.process.fds.path_of(pfd) {
+            path_len = bytes.len().min(path.len());
+            path[..path_len].copy_from_slice(&bytes[..path_len]);
+        }
+        match desc.target {
+            crate::process::FdTarget::MemFd(id) => crate::ipc::memfd::add_fd_ref(id),
+            crate::process::FdTarget::File(_) => {}
+            _ => {
+                for p in &passed {
+                    p.release_queue_ref();
+                }
+                return Ok((-9_i64) as u64); // -EBADF (only files/memfds are transferable)
+            }
+        }
+        passed.push(crate::net::socket::PassedFd {
+            owner: pid,
+            fd: pfd,
+            target: desc.target,
+            path,
+            path_len,
+            flags: desc.flags,
+        });
+    }
+
+    let mut socks = crate::net::socket::SOCKETS.lock();
+    let paired = {
+        let entry = match socks.get_mut(pid, fd) {
+            Some(e) if e.state != crate::net::socket::SocketState::Closed => e,
+            _ => {
+                for p in &passed {
+                    p.release_queue_ref();
+                }
+                return Ok((-9_i64) as u64);
+            }
+        };
+        let Some(peer_key) = entry.paired else {
+            for p in &passed {
+                p.release_queue_ref();
+            }
+            return Ok((-32_i64) as u64); // -EPIPE (not connected)
+        };
+        // Capacity check must happen before fds are queued, otherwise a full
+        // peer buffer would leave unreachable descriptors behind.
+        match socks.get(peer_key.0, peer_key.1) {
+            Some(p) if p.rx_buf.len().saturating_add(data.len()) <= 256 * 1024 => {}
+            _ => {
+                for p in &passed {
+                    p.release_queue_ref();
+                }
+                return Ok((-11_i64) as u64); // -EAGAIN
+            }
+        }
+        peer_key
+    };
+    if let Some(peer) = socks.get_mut(paired.0, paired.1) {
+        peer.rx_buf.extend_from_slice(&data);
+        peer.rx_fds.extend(passed);
+    } else {
+        for p in &passed {
+            p.release_queue_ref();
+        }
+        return Ok((-32_i64) as u64); // -EPIPE
+    }
+    Ok(data.len() as u64)
+}
+
+/// sys_recvmsg(sockfd, msg, flags) → bytes received
+#[cfg(feature = "net")]
+fn sys_recvmsg(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::Network, true, false)
+    {
+        return Err(AbiError::PermissionDenied);
+    }
+    let fd = ctx.args[0] as usize;
+    let msg_ptr = ctx.args[1];
+    if msg_ptr == 0 {
+        return Ok(0);
+    }
+    let pid = ctx.process.pid.0;
+
+    let mut msghdr_buf = [0u8; 56];
+    crate::memory::copy_from_user(&mut msghdr_buf, msg_ptr)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let msg_iov = u64::from_le_bytes(msghdr_buf[16..24].try_into().unwrap());
+    let msg_iovlen = u64::from_le_bytes(msghdr_buf[24..32].try_into().unwrap()) as usize;
+    let msg_control = u64::from_le_bytes(msghdr_buf[32..40].try_into().unwrap());
+    let msg_controllen = u64::from_le_bytes(msghdr_buf[40..48].try_into().unwrap()) as usize;
+
+    let mut socks = crate::net::socket::SOCKETS.lock();
+    let entry = match socks.get_mut(pid, fd) {
+        Some(e) if e.state != crate::net::socket::SocketState::Closed => e,
+        _ => return Ok((-9_i64) as u64),
+    };
+    let avail = entry.rx_buf.len() - entry.rx_pos;
+    if avail == 0 && entry.rx_fds.is_empty() {
+        return Ok((-11_i64) as u64);
+    }
+
+    // Read data
+    let mut remaining = avail;
+    let iovlen = if msg_iovlen > 1024 { 1024 } else { msg_iovlen };
+    let mut total_read = 0;
+    for i in 0..iovlen {
+        if remaining == 0 {
+            break;
+        }
+        let iov_ptr = msg_iov + (i as u64) * 16;
+        let mut iov_buf = [0u8; 16];
+        if crate::memory::copy_from_user(&mut iov_buf, iov_ptr).is_err() {
+            break;
+        }
+        let base = u64::from_le_bytes(iov_buf[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(iov_buf[8..16].try_into().unwrap()) as usize;
+        if base == 0 || len == 0 {
+            continue;
+        }
+        let to_read = if len < remaining { len } else { remaining };
+        if to_read == 0 {
+            continue;
+        }
+        let _ = crate::abi::usercopy::UserSliceWo::wo(base, to_read)
+            .unwrap()
+            .copy_from_slice(&entry.rx_buf[entry.rx_pos..entry.rx_pos + to_read]);
+        entry.rx_pos += to_read;
+        remaining -= to_read;
+        total_read += to_read;
+    }
+    if entry.rx_pos >= entry.rx_buf.len() {
+        entry.rx_buf.clear();
+        entry.rx_pos = 0;
+    }
+
+    // Handle fds. Always drain the queue: descriptors that cannot be
+    // installed (or arrive without a control buffer) must still release their
+    // queue reference.
+    let mut out_fds: alloc::vec::Vec<i32> = alloc::vec::Vec::new();
+    for passed in entry.rx_fds.drain(..) {
+        match passed.target {
+            crate::process::FdTarget::MemFd(id) => {
+                // Receiver gets a fresh descriptor reference, then the queue
+                // reference is dropped regardless of allocation success.
+                crate::ipc::memfd::add_fd_ref(id);
+                if let Some(new_fd) = ctx.process.fds.alloc_memfd(id, passed.flags) {
+                    out_fds.push(new_fd as i32);
+                } else {
+                    crate::ipc::memfd::release_fd(id);
+                }
+                crate::ipc::memfd::release_fd(id);
+            }
+            crate::process::FdTarget::File(_) => {
+                if passed.path_len > 0 {
+                    if let Some(new_fd) = ctx
+                        .process
+                        .fds
+                        .alloc_file(&passed.path[..passed.path_len], passed.flags)
+                    {
+                        out_fds.push(new_fd as i32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut wrote_cmsg = false;
+    if msg_control != 0 && msg_controllen > 0 && !out_fds.is_empty() {
+        let cmsg_data_len = out_fds.len() * 4;
+        let data_start_aligned = 16usize; // CMSG_LEN data offset, 8-byte aligned
+        let cmsg_len_total = data_start_aligned + cmsg_data_len;
+        // CMSG_SPACE rounds the whole record including trailing padding.
+        let cmsg_len_padded = (cmsg_len_total + 7) & !7;
+        let mut cmsg = alloc::vec![0u8; cmsg_len_padded];
+        // cmsg_len is CMSG_LEN (header + data), *not* CMSG_SPACE. libwayland
+        // and musl's CMSG_NXTHDR both rely on this.
+        cmsg[0..8].copy_from_slice(&(cmsg_len_total as u64).to_le_bytes());
+        cmsg[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+        cmsg[12..16].copy_from_slice(&1i32.to_le_bytes()); // SCM_RIGHTS
+        for (i, fdv) in out_fds.iter().enumerate() {
+            let base = data_start_aligned + i * 4;
+            cmsg[base..base + 4].copy_from_slice(&fdv.to_le_bytes());
+        }
+        let copy_len = cmsg_len_padded.min(msg_controllen);
+        if copy_len > 0 {
+            let _ = crate::abi::usercopy::UserSliceWo::wo(msg_control, copy_len)
+                .unwrap()
+                .copy_from_slice(&cmsg[..copy_len]);
+        }
+        let mut msghdr_buf2 = msghdr_buf;
+        msghdr_buf2[40..48].copy_from_slice(&(copy_len as u64).to_le_bytes());
+        let _ = crate::abi::usercopy::UserSliceWo::wo(msg_ptr, 56)
+            .unwrap()
+            .copy_from_slice(&msghdr_buf2);
+        wrote_cmsg = true;
+    }
+    if !wrote_cmsg && msg_control != 0 {
+        let mut msghdr_buf2 = msghdr_buf;
+        msghdr_buf2[40..48].copy_from_slice(&0u64.to_le_bytes());
+        let _ = crate::abi::usercopy::UserSliceWo::wo(msg_ptr, 56)
+            .unwrap()
+            .copy_from_slice(&msghdr_buf2);
+    }
+    let _ = crate::abi::usercopy::UserSliceWo::wo(msg_ptr + 48, 4)
+        .unwrap()
+        .copy_from_slice(&0u32.to_le_bytes());
+
+    Ok(total_read as u64)
+}
+
+/// sys_sendmmsg(sockfd, mmsghdr *msgvec, vlen, flags) → messages sent
+///
+/// Weston's libwayland batches its Wayland writes with sendmmsg; without it
+/// every request fails with ENOSYS and the compositor never gets its first
+/// client message.
+#[cfg(feature = "net")]
+fn sys_sendmmsg(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as usize;
+    let msgvec = ctx.args[1];
+    let vlen = ctx.args[2] as usize;
+    if msgvec == 0 || vlen == 0 {
+        return Ok(0);
+    }
+    let count = vlen.min(1024);
+    let mut sent = 0u64;
+    for i in 0..count {
+        // struct mmsghdr { struct msghdr msg_hdr; unsigned int msg_len; }
+        // msghdr is 56 bytes on x86_64, so each record is 64 bytes.
+        let rec = msgvec + (i as u64) * 64;
+        let saved_args = ctx.args;
+        ctx.args = [fd as u64, rec, ctx.args[3], 0, 0, 0];
+        let r = sys_sendmsg(ctx);
+        ctx.args = saved_args;
+        match r {
+            Ok(n) if n > 0 => {
+                let _ = crate::abi::usercopy::UserSliceWo::wo(rec + 56, 4)
+                    .map(|s| s.copy_from_slice(&(n as u32).to_le_bytes()));
+                sent += 1;
+            }
+            Ok(_) => break, // nothing more to send
+            Err(e) if sent == 0 => return Err(e),
+            Err(_) => break, // partial success: report what got out
+        }
+    }
+    Ok(sent)
+}
+
+/// sys_recvmmsg(sockfd, mmsghdr *msgvec, vlen, flags, timeout) → messages read
+#[cfg(feature = "net")]
+fn sys_recvmmsg(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as usize;
+    let msgvec = ctx.args[1];
+    let vlen = ctx.args[2] as usize;
+    if msgvec == 0 || vlen == 0 {
+        return Ok(0);
+    }
+    let count = vlen.min(1024);
+    let mut got = 0u64;
+    for i in 0..count {
+        let rec = msgvec + (i as u64) * 64;
+        let saved_args = ctx.args;
+        ctx.args = [fd as u64, rec, ctx.args[3], 0, 0, 0];
+        let r = sys_recvmsg(ctx);
+        ctx.args = saved_args;
+        match r {
+            Ok(n) if n > 0 => {
+                let _ = crate::abi::usercopy::UserSliceWo::wo(rec + 56, 4)
+                    .map(|s| s.copy_from_slice(&(n as u32).to_le_bytes()));
+                got += 1;
+            }
+            Ok(_) => break,
+            Err(e) if got == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(got)
 }

@@ -1,9 +1,9 @@
 //! PS/2 Mouse Driver for ZiqaKernel
-//! 
+//!
 //! Handles mouse interrupts and maintains (x, y) coordinates for the compositor.
 
-use x86_64::instructions::port::Port;
 use spin::Mutex;
+use x86_64::instructions::port::Port;
 
 /// Native desktop screen size (BGA framebuffer). The PS/2 driver tracks the
 /// cursor in raw screen-pixel coordinates so the OrbitalBridge can forward
@@ -21,7 +21,7 @@ pub struct MouseState {
     pub y: i32,
     pub left_pressed: bool,
     pub right_pressed: bool,
-    
+
     // Internal state
     cycle: u8,
     data: [u8; 3],
@@ -67,7 +67,7 @@ pub fn init() {
     let ok = unsafe {
         wait_write();
         port_64.write(0xA8);
-        
+
         // Enable interrupts
         wait_write();
         port_64.write(0x20);
@@ -77,15 +77,15 @@ pub fn init() {
         port_64.write(0x60);
         wait_write();
         port_60.write(status);
-        
+
         // Tell mouse to use default settings
         mouse_write(0xF6);
         let ack1 = mouse_read();
-        
+
         // Enable data reporting
         mouse_write(0xF4);
         let ack2 = mouse_read();
-        
+
         ack1 == 0xFA && ack2 == 0xFA
     };
 
@@ -118,9 +118,13 @@ pub fn mouse_write(data: u8) {
     let mut port_64 = Port::<u8>::new(0x64);
     let mut port_60 = Port::<u8>::new(0x60);
     wait_write();
-    unsafe { port_64.write(0xD4); }
+    unsafe {
+        port_64.write(0xD4);
+    }
     wait_write();
-    unsafe { port_60.write(data); }
+    unsafe {
+        port_60.write(data);
+    }
 }
 /// Apply a USB HID mouse report (called from the xHCI HID driver).
 /// Updates the shared mouse state so the compositor/mouse-server
@@ -130,6 +134,10 @@ pub fn apply_usb_report(buttons: u8, dx: i8, dy: i8) {
     let mut state = MOUSE_STATE.lock();
     state.left_pressed = (buttons & 0x01) != 0;
     state.right_pressed = (buttons & 0x02) != 0;
+    // evdev: HID +dy is already down-positive; remap button bits
+    // (HID b3=side1/back→mask 0x20, b4=side2/forward→mask 0x40).
+    let ev_mask = (buttons & 0x07) | ((buttons & 0x18) << 2);
+    crate::drivers::evdev::mouse_report(dx as i32, dy as i32, ev_mask);
     let dx = (dx as i32).saturating_mul(MOUSE_GAIN);
     let dy = (dy as i32).saturating_mul(MOUSE_GAIN);
     state.x = state.x.saturating_add(dx).clamp(0, SCREEN_W - 1);
@@ -144,15 +152,17 @@ fn mouse_read() -> u8 {
 /// Called from the keyboard/mouse interrupt handler
 pub fn on_interrupt() {
     let mut port_64 = Port::<u8>::new(0x64);
-    if (unsafe { port_64.read() } & 0x21) != 0x21 {
+    // IRQ12 only fires for mouse data; the old 0x21 mask required the
+    // keyboard-data bit (0x20) and silently dropped every mouse packet.
+    if (unsafe { port_64.read() } & 0x01) == 0 {
         return;
     }
     let mut port = Port::<u8>::new(0x60);
     let b = unsafe { port.read() };
-    
+
     // Push to serio scheme (device index 1 = mouse)
     crate::scheme::serio::SerioScheme::input(1, b);
-    
+
     let mut state = MOUSE_STATE.lock();
     match state.cycle {
         0 => {
@@ -187,6 +197,11 @@ pub fn on_interrupt() {
             // button-only packets, so Orbital always has the position that
             // belongs to the following button state.
             crate::scheme::input_bridge::push_mouse_screen_event(state.x, state.y);
+            // evdev gets raw deltas in evdev convention (+Y = down); PS/2 Y
+            // is inverted, so negate. Buttons are packet bits 0-2.
+            let ev_dx = state.data[1] as i32 - (((state.data[0] as i32) << 4) & 0x100);
+            let ev_dy = -(state.data[2] as i32 - (((state.data[0] as i32) << 3) & 0x100));
+            crate::drivers::evdev::mouse_report(ev_dx, ev_dy, state.data[0] & 0x07);
             let btn_mask = (if state.left_pressed { 1 } else { 0 })
                 | (if state.right_pressed { 4 } else { 0 });
             if btn_mask != old_btn_mask {

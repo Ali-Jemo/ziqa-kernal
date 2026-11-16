@@ -12,16 +12,68 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::{Mutex, RwLock};
+
+// Boot-local IDs avoid exposing kernel addresses and remain stable across rename.
+static NEXT_VFS_INODE: AtomicU64 = AtomicU64::new(4);
+
+#[cfg(test)]
+mod scheme_lock_tests {
+    use super::*;
+    use crate::scheme::{SCHEME_REGISTRY, Scheme, SchemeResult};
+
+    struct RegistryProbe;
+    impl Scheme for RegistryProbe {
+        fn open(&self, _: &str, _: usize) -> SchemeResult<usize> {
+            SCHEME_REGISTRY
+                .try_lock()
+                .map(|_| 1)
+                .ok_or(AbiError::Other("registry locked"))
+        }
+        fn read(&self, _: usize, _: &mut [u8]) -> SchemeResult<usize> {
+            SCHEME_REGISTRY
+                .try_lock()
+                .map(|_| 0)
+                .ok_or(AbiError::Other("registry locked"))
+        }
+        fn write(&self, _: usize, _: &[u8]) -> SchemeResult<usize> {
+            SCHEME_REGISTRY
+                .try_lock()
+                .map(|_| 0)
+                .ok_or(AbiError::Other("registry locked"))
+        }
+        fn close(&self, _: usize) -> SchemeResult<()> {
+            SCHEME_REGISTRY
+                .try_lock()
+                .map(|_| ())
+                .ok_or(AbiError::Other("registry locked"))
+        }
+    }
+
+    #[test]
+    fn scheme_calls_do_not_hold_registry_lock() {
+        SCHEME_REGISTRY
+            .lock()
+            .register_test("zdp-registry-probe", alloc::sync::Arc::new(RegistryProbe));
+        let vfs = Vfs::new();
+        let handle = vfs.open("zdp-registry-probe:", 0).unwrap();
+        assert!(vfs.read_handle(&handle, &mut [0], 0).is_ok());
+        assert!(vfs.write_handle(&handle, &[0], 0).is_ok());
+        assert!(vfs.close_handle(&handle).is_ok());
+    }
+}
 
 /// A node in the VFS tree
 pub enum VfsNode {
     Directory {
+        inode: u64,
         children: BTreeMap<String, Arc<RwLock<VfsNode>>>,
     },
     File {
+        inode: u64,
         handle: Arc<Mutex<dyn File + Send>>,
     },
 }
@@ -29,7 +81,14 @@ pub enum VfsNode {
 impl VfsNode {
     pub fn new_dir() -> Self {
         VfsNode::Directory {
+            inode: NEXT_VFS_INODE.fetch_add(1, Ordering::Relaxed),
             children: BTreeMap::new(),
+        }
+    }
+
+    pub fn inode(&self) -> u64 {
+        match self {
+            VfsNode::Directory { inode, .. } | VfsNode::File { inode, .. } => *inode,
         }
     }
 
@@ -61,17 +120,27 @@ impl Vfs {
     pub fn handle_scheme(&self, path: &str, flags: usize) -> Option<Result<usize, AbiError>> {
         if let Some(pos) = path.find(':') {
             let scheme_name = &path[..pos];
-            crate::println!("[VFS::handle_scheme] path='{}' -> scheme='{}'", path, scheme_name);
-            let registry = crate::scheme::SCHEME_REGISTRY.lock();
-            let result = registry.get(scheme_name).map(|scheme| scheme.open(path, flags));
+            crate::println!(
+                "[VFS::handle_scheme] path='{}' -> scheme='{}'",
+                path,
+                scheme_name
+            );
+            let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(scheme_name);
+            let result = scheme.map(|scheme| scheme.open(path, flags));
             if result.is_some() {
                 crate::println!("[VFS::handle_scheme] scheme '{}' handled OK", scheme_name);
             } else {
-                crate::println!("[VFS::handle_scheme] scheme '{}' NOT FOUND in registry", scheme_name);
+                crate::println!(
+                    "[VFS::handle_scheme] scheme '{}' NOT FOUND in registry",
+                    scheme_name
+                );
             }
             result
         } else {
-            crate::println!("[VFS::handle_scheme] path='{}' has no colon, not a scheme path", path);
+            crate::println!(
+                "[VFS::handle_scheme] path='{}' has no colon, not a scheme path",
+                path
+            );
             None
         }
     }
@@ -93,18 +162,18 @@ impl Vfs {
             if part.is_empty() || part == "." {
                 continue;
             }
-            
+
             let next = {
                 let guard = current.read();
                 match &*guard {
-                    VfsNode::Directory { children } => children.get(part).cloned(),
-                    VfsNode::File { .. } => return Err(AbiError::Other("Not a directory")),
+                    VfsNode::Directory { children, .. } => children.get(part).cloned(),
+                    VfsNode::File { .. } => return Err(AbiError::Other("ENOTDIR")),
                 }
             };
 
             match next {
                 Some(n) => current = n,
-                None => return Err(AbiError::Other("File not found")),
+                None => return Err(AbiError::Other("ENOENT")),
             }
         }
         Ok(current)
@@ -127,22 +196,30 @@ impl Vfs {
         let mut current = self.get_root();
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
-        if parts.is_empty() { return; }
+        if parts.is_empty() {
+            return;
+        }
 
         for (i, part) in parts.iter().enumerate() {
             let is_last = i == parts.len() - 1;
-            
+
             let next = {
                 let mut guard = current.write();
                 match &mut *guard {
-                    VfsNode::Directory { children } => {
+                    VfsNode::Directory { children, .. } => {
                         if is_last {
-                            let node = Arc::new(RwLock::new(VfsNode::File { handle: file.clone() }));
+                            let node = Arc::new(RwLock::new(VfsNode::File {
+                                inode: NEXT_VFS_INODE.fetch_add(1, Ordering::Relaxed),
+                                handle: file.clone(),
+                            }));
                             children.insert(part.to_string(), node.clone());
                             Some(node)
                         } else {
                             if !children.contains_key(*part) {
-                                children.insert(part.to_string(), Arc::new(RwLock::new(VfsNode::new_dir())));
+                                children.insert(
+                                    part.to_string(),
+                                    Arc::new(RwLock::new(VfsNode::new_dir())),
+                                );
                             }
                             children.get(*part).cloned()
                         }
@@ -180,24 +257,28 @@ impl Vfs {
         let node = self.resolve_node(path)?;
         let guard = node.read();
         match &*guard {
-            VfsNode::File { handle } => handle.lock().read(buf, offset),
-            VfsNode::Directory { .. } => Err(AbiError::Other("Is a directory")),
+            VfsNode::File { handle, .. } => handle.lock().read(buf, offset),
+            VfsNode::Directory { .. } => Err(AbiError::Other("EISDIR")),
         }
     }
 
     /// Read an entire file into memory (kernel-internal use)
-     pub fn read_raw_all(&self, path: &str) -> Result<Vec<u8>, AbiError> {
-         let size = self.file_size(path).ok_or(AbiError::Other("File not found"))?;
-         let mut buf = vec![0u8; size];
-         let mut total_read = 0;
-         while total_read < size {
-             let n = self.read_raw(path, &mut buf[total_read..], total_read)?;
-             if n == 0 { break; }
-             total_read += n;
-         }
-         buf.truncate(total_read);
-         Ok(buf)
-     }
+    pub fn read_raw_all(&self, path: &str) -> Result<Vec<u8>, AbiError> {
+        let size = self
+            .file_size(path)
+            .ok_or(AbiError::Other("File not found"))?;
+        let mut buf = vec![0u8; size];
+        let mut total_read = 0;
+        while total_read < size {
+            let n = self.read_raw(path, &mut buf[total_read..], total_read)?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+        }
+        buf.truncate(total_read);
+        Ok(buf)
+    }
 
     /// Write to a file, checking for a valid Write-enabled File capability
     pub fn write(
@@ -222,8 +303,8 @@ impl Vfs {
         let node = self.resolve_node(path)?;
         let guard = node.read();
         match &*guard {
-            VfsNode::File { handle } => handle.lock().write(buf, offset),
-            VfsNode::Directory { .. } => Err(AbiError::Other("Is a directory")),
+            VfsNode::File { handle, .. } => handle.lock().write(buf, offset),
+            VfsNode::Directory { .. } => Err(AbiError::Other("EISDIR")),
         }
     }
 
@@ -242,7 +323,7 @@ impl Vfs {
     fn list_recursive(&self, node: &Arc<RwLock<VfsNode>>, prefix: &str, out: &mut Vec<String>) {
         let guard = node.read();
         match &*guard {
-            VfsNode::Directory { children } => {
+            VfsNode::Directory { children, .. } => {
                 for (name, child) in children {
                     let path = if prefix == "/" {
                         alloc::format!("/{}", name)
@@ -258,22 +339,42 @@ impl Vfs {
     }
 
     /// Create a new empty file at the given path (kernel-internal)
-    pub fn create(&mut self, path: &str) {
-        if self.exists(path) { return; }
-        
+    pub fn create(&mut self, path: &str) -> Result<(), AbiError> {
+        if self.exists(path) {
+            return Err(AbiError::Other("EEXIST"));
+        }
+        let (parent, leaf) = self.resolve_parent(path)?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(AbiError::Other("EINVAL"));
+        }
+        if !parent.read().is_dir() {
+            return Err(AbiError::Other("ENOTDIR"));
+        }
+
+        if path.starts_with("/disk/") {
+            #[cfg(feature = "ziqafs")]
+            {
+                let handle = crate::fs::ziqafs::create_handle(path)?;
+                self.mount(path, handle);
+                return Ok(());
+            }
+            #[cfg(not(feature = "ziqafs"))]
+            return Err(AbiError::Other("ZiqaFS unavailable"));
+        }
         if path.starts_with("/fat/") {
             #[cfg(feature = "fat32")]
             {
-                use crate::fs::fat32;
-                if let Ok(fat_file) = fat32::create_file_on_disk(path) {
-                    self.mount(path, Arc::new(Mutex::new(fat_file)));
-                    return;
-                }
+                let file = crate::fs::fat32::create_file_on_disk(path).map_err(AbiError::Other)?;
+                self.mount(path, Arc::new(Mutex::new(file)));
+                return Ok(());
             }
+            #[cfg(not(feature = "fat32"))]
+            return Err(AbiError::Other("FAT32 unavailable"));
         }
 
         use crate::fs::ramfs::RamFile;
         self.mount(path, Arc::new(Mutex::new(RamFile::new())));
+        Ok(())
     }
 
     /// Get the type of a file
@@ -282,7 +383,7 @@ impl Vfs {
         let guard = node.read();
         match &*guard {
             VfsNode::Directory { .. } => Some(crate::fs::FileType::Directory),
-            VfsNode::File { handle } => Some(handle.lock().file_type()),
+            VfsNode::File { handle, .. } => Some(handle.lock().file_type()),
         }
     }
 
@@ -291,7 +392,7 @@ impl Vfs {
         let node = self.resolve_node(path).ok()?;
         let guard = node.read();
         match &*guard {
-            VfsNode::File { handle } => Some(handle.lock().size()),
+            VfsNode::File { handle, .. } => Some(handle.lock().size()),
             VfsNode::Directory { .. } => None,
         }
     }
@@ -313,9 +414,16 @@ impl Vfs {
 
         let guard = node.read();
         match &*guard {
-            VfsNode::Directory { children } => {
-                let prefix = if path == "/" || path.is_empty() { "" } else { path.trim_end_matches('/') };
-                children.keys().map(|name| alloc::format!("{}/{}", prefix, name)).collect()
+            VfsNode::Directory { children, .. } => {
+                let prefix = if path == "/" || path.is_empty() {
+                    ""
+                } else {
+                    path.trim_end_matches('/')
+                };
+                children
+                    .keys()
+                    .map(|name| alloc::format!("{}/{}", prefix, name))
+                    .collect()
             }
             VfsNode::File { .. } => Vec::new(),
         }
@@ -323,6 +431,16 @@ impl Vfs {
 
     /// Remove a file from VFS
     pub fn remove(&mut self, path: &str) -> Result<(), AbiError> {
+        let node = self.resolve_node(path)?;
+        if node.read().is_dir() {
+            return Err(AbiError::Other("EISDIR"));
+        }
+        if path.starts_with("/disk/") {
+            #[cfg(feature = "ziqafs")]
+            crate::fs::ziqafs::remove_path(path)?;
+            #[cfg(not(feature = "ziqafs"))]
+            return Err(AbiError::Other("ZiqaFS unavailable"));
+        }
         if path.starts_with("/fat/") {
             #[cfg(feature = "fat32")]
             {
@@ -336,7 +454,7 @@ impl Vfs {
         let (parent_node, leaf) = self.resolve_parent(path)?;
         let mut guard = parent_node.write();
         match &mut *guard {
-            VfsNode::Directory { children } => {
+            VfsNode::Directory { children, .. } => {
                 if children.remove(&leaf).is_some() {
                     Ok(())
                 } else {
@@ -350,26 +468,67 @@ impl Vfs {
     /// Rename/move a file
     pub fn rename(&mut self, old: &str, new: &str) -> Result<(), AbiError> {
         let node = self.resolve_node(old)?;
+        if old == new {
+            return Ok(());
+        }
         let (old_parent, old_leaf) = self.resolve_parent(old)?;
         let (new_parent, new_leaf) = self.resolve_parent(new)?;
-
-        // Remove from old
+        if old_leaf.is_empty()
+            || new_leaf.is_empty()
+            || old_leaf == "."
+            || old_leaf == ".."
+            || new_leaf == "."
+            || new_leaf == ".."
+        {
+            return Err(AbiError::Other("EINVAL"));
+        }
+        if !new_parent.read().is_dir() {
+            return Err(AbiError::Other("ENOTDIR"));
+        }
+        if self.exists(new) {
+            return Err(AbiError::Other("EEXIST"));
+        }
+        if node.read().is_dir()
+            && (new.starts_with(old) && new.as_bytes().get(old.len()) == Some(&b'/'))
+        {
+            return Err(AbiError::Other("EINVAL"));
+        }
+        if old.starts_with("/disk/") || new.starts_with("/disk/") {
+            if !old.starts_with("/disk/") || !new.starts_with("/disk/") {
+                return Err(AbiError::Other("EXDEV"));
+            }
+            #[cfg(feature = "ziqafs")]
+            crate::fs::ziqafs::rename_path(old, new)?;
+            #[cfg(not(feature = "ziqafs"))]
+            return Err(AbiError::Other("ZiqaFS unavailable"));
+        }
+        if old.starts_with("/fat/") || new.starts_with("/fat/") {
+            if !old.starts_with("/fat/") || !new.starts_with("/fat/") {
+                return Err(AbiError::Other("EXDEV"));
+            }
+            #[cfg(feature = "fat32")]
+            crate::fs::fat32::rename_on_disk(old, new).map_err(AbiError::Other)?;
+            #[cfg(not(feature = "fat32"))]
+            return Err(AbiError::Other("FAT32 unavailable"));
+        }
         {
             let mut guard = old_parent.write();
-            if let VfsNode::Directory { children } = &mut *guard {
-                children.remove(&old_leaf);
+            match &mut *guard {
+                VfsNode::Directory { children, .. } => {
+                    children
+                        .remove(&old_leaf)
+                        .ok_or(AbiError::Other("ENOENT"))?;
+                }
+                VfsNode::File { .. } => return Err(AbiError::Other("ENOTDIR")),
             }
         }
-
-        // Add to new
-        {
-            let mut guard = new_parent.write();
-            if let VfsNode::Directory { children } = &mut *guard {
-                children.insert(new_leaf, node);
-            }
+        let mut guard = new_parent.write();
+        if let VfsNode::Directory { children, .. } = &mut *guard {
+            children.insert(new_leaf, node);
+            Ok(())
+        } else {
+            Err(AbiError::Other("ENOTDIR"))
         }
-
-        Ok(())
     }
 
     /// Truncate a file to `new_size` bytes.
@@ -377,7 +536,7 @@ impl Vfs {
         let node = self.resolve_node(path)?;
         let guard = node.read();
         match &*guard {
-            VfsNode::File { handle } => handle.lock().truncate(new_size),
+            VfsNode::File { handle, .. } => handle.lock().truncate(new_size),
             VfsNode::Directory { .. } => Err(AbiError::Other("Is a directory")),
         }
     }
@@ -385,37 +544,70 @@ impl Vfs {
     /// Remove a directory
     pub fn rmdir(&mut self, path: &str) -> Result<(), AbiError> {
         let p = path.trim_end_matches('/');
-        
-        if p.starts_with("/fat/") {
-            #[cfg(feature = "fat32")]
-            {
-                use crate::fs::fat32;
-                if let Err(e) = fat32::rmdir_on_disk(p) {
-                    return Err(AbiError::Other(e));
-                }
+        if p.is_empty() || p == "/fat" || p == "/disk" {
+            return Err(AbiError::Other("EBUSY"));
+        }
+        let node = self.resolve_node(p)?;
+        {
+            let guard = node.read();
+            match &*guard {
+                VfsNode::Directory { children, .. } if children.is_empty() => {}
+                VfsNode::Directory { .. } => return Err(AbiError::Other("ENOTEMPTY")),
+                VfsNode::File { .. } => return Err(AbiError::Other("ENOTDIR")),
             }
         }
-
-        self.remove(p)
+        if p.starts_with("/disk/") {
+            return Err(AbiError::Other("ZiqaFS VFS rmdir unsupported"));
+        }
+        let (parent, leaf) = self.resolve_parent(p)?;
+        if p.starts_with("/fat/") {
+            #[cfg(feature = "fat32")]
+            crate::fs::fat32::rmdir_on_disk(p).map_err(AbiError::Other)?;
+            #[cfg(not(feature = "fat32"))]
+            return Err(AbiError::Other("FAT32 unavailable"));
+        }
+        let mut guard = parent.write();
+        match &mut *guard {
+            VfsNode::Directory { children, .. } => {
+                children.remove(&leaf).ok_or(AbiError::Other("ENOENT"))?;
+                Ok(())
+            }
+            VfsNode::File { .. } => Err(AbiError::Other("ENOTDIR")),
+        }
     }
 
     /// Create a directory marker in VFS
-    pub fn mkdir(&mut self, path: &str) {
+    pub fn mkdir(&mut self, path: &str) -> Result<(), AbiError> {
         let p = path.trim_end_matches('/');
-        if p.is_empty() || self.exists(p) { return; }
+        if p.is_empty() || self.exists(p) {
+            return Err(AbiError::Other("EEXIST"));
+        }
+        let (parent, leaf) = self.resolve_parent(p)?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(AbiError::Other("EINVAL"));
+        }
+        if !parent.read().is_dir() {
+            return Err(AbiError::Other("ENOTDIR"));
+        }
 
+        if p.starts_with("/disk/") {
+            #[cfg(feature = "ziqafs")]
+            crate::fs::ziqafs::create_dir_path(p)?;
+            #[cfg(not(feature = "ziqafs"))]
+            return Err(AbiError::Other("ZiqaFS unavailable"));
+        }
         if p.starts_with("/fat/") {
             #[cfg(feature = "fat32")]
-            {
-                use crate::fs::fat32;
-                let _ = fat32::mkdir_on_disk(p);
-            }
+            crate::fs::fat32::mkdir_on_disk(p).map_err(AbiError::Other)?;
+            #[cfg(not(feature = "fat32"))]
+            return Err(AbiError::Other("FAT32 unavailable"));
         }
 
         self.mount_dir(p);
+        Ok(())
     }
 
-    fn mount_dir(&mut self, path: &str) {
+    pub(crate) fn mount_dir(&mut self, path: &str) {
         self.init();
         let path = path.trim_start_matches('/');
         let mut current = self.get_root();
@@ -423,16 +615,21 @@ impl Vfs {
             let next = {
                 let mut guard = current.write();
                 match &mut *guard {
-                    VfsNode::Directory { children } => {
+                    VfsNode::Directory { children, .. } => {
                         if !children.contains_key(part) {
-                            children.insert(part.to_string(), Arc::new(RwLock::new(VfsNode::new_dir())));
+                            children.insert(
+                                part.to_string(),
+                                Arc::new(RwLock::new(VfsNode::new_dir())),
+                            );
                         }
                         children.get(part).cloned()
                     }
                     VfsNode::File { .. } => return,
                 }
             };
-            if let Some(n) = next { current = n; }
+            if let Some(n) = next {
+                current = n;
+            }
         }
     }
 
@@ -440,8 +637,8 @@ impl Vfs {
     pub fn open(&self, path: &str, flags: usize) -> Result<VfsHandle, AbiError> {
         if let Some(pos) = path.find(':') {
             let scheme_name = &path[..pos];
-            let registry = crate::scheme::SCHEME_REGISTRY.lock();
-            if let Some(scheme) = registry.get(scheme_name) {
+            let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(scheme_name);
+            if let Some(scheme) = scheme {
                 let handle_id = scheme.open(path, flags)?;
                 return Ok(VfsHandle::Scheme {
                     scheme: scheme_name.to_string(),
@@ -453,18 +650,23 @@ impl Vfs {
         let node = self.resolve_node(path)?;
         let guard = node.read();
         match &*guard {
-            VfsNode::File { handle } => Ok(VfsHandle::File(handle.clone())),
-            VfsNode::Directory { .. } => Err(AbiError::Other("Is a directory")),
+            VfsNode::File { handle, .. } => Ok(VfsHandle::File(handle.clone())),
+            VfsNode::Directory { .. } => Err(AbiError::Other("EISDIR")),
         }
     }
 
     /// Read from a unified VfsHandle.
-    pub fn read_handle(&self, handle: &VfsHandle, buf: &mut [u8], offset: usize) -> Result<usize, AbiError> {
+    pub fn read_handle(
+        &self,
+        handle: &VfsHandle,
+        buf: &mut [u8],
+        offset: usize,
+    ) -> Result<usize, AbiError> {
         match handle {
             VfsHandle::File(file) => file.lock().read(buf, offset),
             VfsHandle::Scheme { scheme, handle_id } => {
-                let registry = crate::scheme::SCHEME_REGISTRY.lock();
-                if let Some(s) = registry.get(scheme) {
+                let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(scheme);
+                if let Some(s) = scheme {
                     s.read(*handle_id, buf)
                 } else {
                     Err(AbiError::Other("Scheme not found"))
@@ -474,12 +676,17 @@ impl Vfs {
     }
 
     /// Write to a unified VfsHandle.
-    pub fn write_handle(&self, handle: &VfsHandle, buf: &[u8], offset: usize) -> Result<usize, AbiError> {
+    pub fn write_handle(
+        &self,
+        handle: &VfsHandle,
+        buf: &[u8],
+        offset: usize,
+    ) -> Result<usize, AbiError> {
         match handle {
             VfsHandle::File(file) => file.lock().write(buf, offset),
             VfsHandle::Scheme { scheme, handle_id } => {
-                let registry = crate::scheme::SCHEME_REGISTRY.lock();
-                if let Some(s) = registry.get(scheme) {
+                let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(scheme);
+                if let Some(s) = scheme {
                     s.write(*handle_id, buf)
                 } else {
                     Err(AbiError::Other("Scheme not found"))
@@ -493,8 +700,8 @@ impl Vfs {
         match handle {
             VfsHandle::File(_) => Ok(()),
             VfsHandle::Scheme { scheme, handle_id } => {
-                let registry = crate::scheme::SCHEME_REGISTRY.lock();
-                if let Some(s) = registry.get(scheme) {
+                let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(scheme);
+                if let Some(s) = scheme {
                     s.close(*handle_id)
                 } else {
                     Err(AbiError::Other("Scheme not found"))
@@ -507,12 +714,8 @@ impl Vfs {
 #[derive(Clone)]
 pub enum VfsHandle {
     File(Arc<Mutex<dyn File + Send>>),
-    Scheme {
-        scheme: String,
-        handle_id: usize,
-    },
+    Scheme { scheme: String, handle_id: usize },
 }
-
 
 /// Global VFS instance
 pub static VFS: RwLock<Vfs> = RwLock::new(Vfs::new());

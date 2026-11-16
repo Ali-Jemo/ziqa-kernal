@@ -4,23 +4,7 @@
 //! them to the GPU framebuffer. Runs as a kernel thread.
 
 use alloc::vec::Vec;
-#[cfg(not(feature = "zig-hotpaths"))]
 use core::ptr;
-#[cfg(feature = "zig-hotpaths")]
-unsafe extern "C" {
-    fn zig_blit_bitmap(
-        dst: *mut u8,
-        dst_pitch: u32,
-        src: *const u8,
-        src_pitch: u32,
-        sx: u32,
-        sy: u32,
-        sw: u32,
-        sh: u32,
-        dx: u32,
-        dy: u32,
-    );
-}
 /// Typed identifier for a render surface.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 pub struct SurfaceId(pub u32);
@@ -219,8 +203,9 @@ pub struct Surface {
     pub height: u32,
     pub shm_id: ShmId,
     pub event_channel_id: EventChannelId,
-    /// Kernel-virtual address of the SHM mapping.
-    pub shm_addr: u64,
+    /// Compositor-owned copy of the client's most recently committed pixels.
+    /// The client's mapping is never dereferenced or retained across calls.
+    pub pixels: Vec<u8>,
     pub dirty: bool,
     pub dirty_rect: Rect,
     pub kind: WindowKind,
@@ -259,7 +244,23 @@ impl Compositor {
         shm_id: ShmId,
         shm_addr: u64,
     ) -> SurfaceId {
-        // Surface starts clean — shm_addr is set later via BufferAttach
+        // Immediate kernel callers may pass a kernel-visible mapping. It is
+        // copied now; the address is not retained, and no client mapping is used.
+        let size = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        let pixels = if shm_addr != 0 {
+            let mut pixels = alloc::vec![0u8; size];
+            // SAFETY: callers passing a non-zero address use a kernel-mapped
+            // buffer of at least `size` bytes valid for this call.
+            unsafe {
+                core::ptr::copy_nonoverlapping(shm_addr as *const u8, pixels.as_mut_ptr(), size)
+            };
+            pixels
+        } else {
+            Vec::new()
+        };
+        let present = !pixels.is_empty();
         self.surfaces.push(Surface {
             id,
             x: 0,
@@ -267,24 +268,15 @@ impl Compositor {
             width,
             height,
             shm_id,
-            shm_addr,
+            pixels,
             event_channel_id: EventChannelId::default(),
-            dirty: shm_addr != 0,
-            dirty_rect: if shm_addr != 0 {
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: width,
-                    h: height,
-                }
-            } else {
-                Rect::default()
-            },
+            dirty: false,
+            dirty_rect: Rect::default(),
             kind: WindowKind::Floating,
             restore_rect: None,
             cursor_shape: CursorShape::Default,
         });
-        if shm_addr != 0 {
+        if present {
             let sr = Rect {
                 x: 0,
                 y: 0,
@@ -356,6 +348,26 @@ impl Compositor {
         }
     }
 
+    /// Change a surface's role and repaint it.
+    ///
+    /// `kind` drives shadow, stacking (`should_raise_surface`) and fullscreen
+    /// behaviour, so a role change must damage the surface or the new role is
+    /// only reflected on some later unrelated redraw.
+    pub fn set_window_kind(&mut self, id: SurfaceId, kind: WindowKind) {
+        let size = self
+            .surfaces
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.width, s.height));
+        if let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) {
+            s.kind = kind;
+        }
+        // `mark_dirty` works in surface-local coordinates.
+        if let Some((w, h)) = size {
+            self.mark_dirty(id, Rect { x: 0, y: 0, w, h });
+        }
+    }
+
     /// Resize a surface. Marks old and new bounds as damaged.
     /// The caller must re-allocate SHM and re-attach the buffer.
     pub fn resize_surface(&mut self, id: SurfaceId, new_w: u32, new_h: u32) {
@@ -369,6 +381,10 @@ impl Compositor {
                     h: s.height,
                 });
             }
+            // Pixels were sized for the previous dimensions; drop them until a
+            // matching buffer is attached.
+            s.shm_id = ShmId(0);
+            s.pixels.clear();
             s.width = new_w;
             s.height = new_h;
             s.dirty = true;
@@ -447,7 +463,7 @@ impl Compositor {
 
         // Expand damage to cover all per-surface dirty rects too
         for s in &self.surfaces {
-            if s.dirty && !s.dirty_rect.is_empty() && s.shm_addr != 0 && s.x >= 0 && s.y >= 0 {
+            if s.dirty && !s.dirty_rect.is_empty() && !s.pixels.is_empty() && s.x >= 0 && s.y >= 0 {
                 let world = Rect {
                     x: (s.x as u32).wrapping_add(s.dirty_rect.x),
                     y: (s.y as u32).wrapping_add(s.dirty_rect.y),
@@ -475,7 +491,7 @@ impl Compositor {
         // ponytail: skip clear when union of visible surfaces covers damage.
         let mut uncovered = self.damage;
         for s in &self.surfaces {
-            if s.shm_addr != 0 && s.x >= 0 && s.y >= 0 {
+            if !s.pixels.is_empty() && s.x >= 0 && s.y >= 0 {
                 let sr = Rect {
                     x: s.x as u32,
                     y: s.y as u32,
@@ -504,7 +520,11 @@ impl Compositor {
             h: fb_h,
         };
         for s in &self.surfaces {
-            if s.shm_addr == 0 || s.x < 0 || s.y < 0 {
+            if s.pixels.is_empty() || s.x < 0 || s.y < 0 {
+                continue;
+            }
+            let expected = s.width as usize * s.height as usize * 4;
+            if s.pixels.len() < expected {
                 continue;
             }
             let src_stride = s.width as usize * 4;
@@ -527,35 +547,22 @@ impl Compositor {
                 continue;
             }
 
-            #[cfg(feature = "zig-hotpaths")]
-            unsafe {
-                zig_blit_bitmap(
-                    fb.as_mut_ptr(),
-                    fb_stride as u32,
-                    s.shm_addr as *const u8,
-                    src_stride as u32,
-                    repaint.x - sx,
-                    repaint.y - sy,
-                    repaint.w,
-                    repaint.h,
-                    repaint.x,
-                    repaint.y,
-                );
-            }
-            #[cfg(not(feature = "zig-hotpaths"))]
+            // Surface blit: always the checked Rust copy. The Zig FFI blit
+            // faulted against the kernel heap ceiling inside the frame loop
+            // with constant arguments; the bounds-checked path cannot walk
+            // off the surface/framebuffer and self-evidently renders.
             {
-                let src_base = s.shm_addr as usize;
                 for row in 0..repaint.h {
                     let fb_y = repaint.y + row;
-                    let src_y = repaint.y - sy + row;
-                    let src_x = repaint.x - sx;
-                    let src_off = (src_y as usize) * src_stride + (src_x as usize) * 4;
+                    let src_y = (repaint.y - sy) as usize + row as usize;
+                    let src_x = (repaint.x - sx) as usize;
+                    let src_off = src_y * src_stride + src_x * 4;
                     let dst_off = (fb_y as usize) * fb_stride + (repaint.x as usize) * bpp;
                     let n = repaint.w as usize * 4;
-                    if dst_off + n <= fb.len() {
+                    if src_off + n <= s.pixels.len() && dst_off + n <= fb.len() {
                         unsafe {
                             ptr::copy_nonoverlapping(
-                                src_base.wrapping_add(src_off) as *const u8,
+                                s.pixels.as_ptr().add(src_off),
                                 fb.as_mut_ptr().add(dst_off),
                                 n,
                             );
@@ -769,6 +776,7 @@ fn apply_vignette_to_clip(fb: &mut [u8], stride: usize, clip: &Rect, fb_w: u32, 
 /// Runs in kernel mode — accesses GPU globals and IPC directly.
 
 pub fn compositor_main(_arg: *const ()) {
+    crate::println!("[Compositor] thread started");
     // 1. Get framebuffer info (try VirtIO GPU, fall back to BGA)
     // 1b. Get GPU IPC channel (optional, only needed for VirtIO GPU)
     let gpu_chan = *crate::drivers::virtio_gpu::GPU_IPC_CHANNEL.lock();
@@ -791,10 +799,9 @@ pub fn compositor_main(_arg: *const ()) {
         }
     };
 
-    crate::klog!(
-        crate::klog::Level::Info,
-        "[Compositor] started on channel 3, fb={:p} {}x{}",
-        fb_virt as *const u8,
+    crate::println!(
+        "[Compositor] started on channel 3, fb={:#x} {}x{}",
+        fb_virt,
         fb_w,
         fb_h,
     );
@@ -881,15 +888,65 @@ pub fn compositor_main(_arg: *const ()) {
                     }
                 }
                 3 => {
-                    // Flush — mark a surface region as dirty
+                    // Flush: refresh compositor-owned pixels from the pixel source
+                    // before marking damage. Copied pixels are the only input to
+                    // composition; no client mapping is read here.
                     if msg.len >= 1 + core::mem::size_of::<crate::ipc::gui::FlushMsg>() {
                         let payload = unsafe {
                             core::ptr::read_unaligned(
                                 msg.data.as_ptr().add(1) as *const crate::ipc::gui::FlushMsg
                             )
                         };
+                        let sid = SurfaceId(payload.surface_id);
+                        let target = comp
+                            .surfaces
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .map(|s| (s.shm_id, s.width, s.height));
+                        if let Some((shm_id, w, h)) = target {
+                            let owner = crate::ipc::shm::SHM.lock().get_region_owner(shm_id.0);
+                            if let Some(owner) = owner {
+                                // Reuse the surface's pixel buffer across refreshes —
+                                // allocating a fresh multi‑MB Vec per flush peaks the
+                                // 128MB kernel heap and faults at its ceiling page.
+                                let target_len = (w as usize)
+                                    .saturating_mul(h as usize)
+                                    .saturating_mul(4);
+                                if let Some(s) = comp.surfaces.iter_mut().find(|s| s.id == sid) {
+                                    if s.pixels.len() != target_len {
+                                        s.pixels = alloc::vec![0u8; target_len];
+                                    }
+                                    if crate::ipc::shm::SHM
+                                        .lock()
+                                        .copy_surface(
+                                            shm_id.0,
+                                            owner,
+                                            w,
+                                            h,
+                                            w.saturating_mul(4),
+                                            &mut s.pixels,
+                                        )
+                                        .is_ok()
+                                    {
+                                        crate::scheme::display::note_buffer_refreshed(
+                                            payload.surface_id,
+                                        );
+                                        crate::println!(
+                                            "[Compositor] refreshed pixels for surface {}",
+                                            payload.surface_id
+                                        );
+                                    } else {
+                                        crate::println!(
+                                            "[Compositor] refresh copy failed for surface {} (shm {})",
+                                            payload.surface_id,
+                                            shm_id.0
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         comp.mark_dirty(
-                            SurfaceId(payload.surface_id),
+                            sid,
                             Rect {
                                 x: payload.x,
                                 y: payload.y,
@@ -900,29 +957,52 @@ pub fn compositor_main(_arg: *const ()) {
                     }
                 }
                 5 => {
-                    // BufferAttach
+                    // BufferAttach: copy pixels into compositor-owned storage.
+                    // The client address space and its frames are never retained.
                     if msg.len >= 1 + core::mem::size_of::<crate::ipc::gui::BufferAttachMsg>() {
                         let payload = unsafe {
                             core::ptr::read_unaligned(
                                 msg.data.as_ptr().add(1) as *const crate::ipc::gui::BufferAttachMsg
                             )
                         };
-                        let shm = crate::ipc::shm::SHM.lock();
-                        if let Ok(addr) = shm.attach(payload.shm_id, crate::process::Pid(0)) {
-                            crate::klog!(
-                                crate::klog::Level::Info,
-                                "[Compositor] BufferAttach surface={} shm={} addr=0x{:x}",
+                        let sid = SurfaceId(payload.surface_id);
+                        if payload.shm_id == 0 {
+                            // Release ends the SHM claim. Copied pixels stay until
+                            // replaced or the surface is destroyed.
+                            if let Some(s) = comp.surfaces.iter_mut().find(|s| s.id == sid) {
+                                s.shm_id = ShmId(0);
+                            }
+                            continue;
+                        }
+                        let dims_ok = comp.surfaces.iter().any(|s| {
+                            s.id == sid && s.width == payload.width && s.height == payload.height
+                        });
+                        let owner = crate::ipc::shm::SHM.lock().get_region_owner(payload.shm_id);
+                        if !dims_ok || owner.is_none() {
+                            crate::println!(
+                                "[Compositor] BufferAttach rejected surface={} shm={} dims_ok={} owner={:?}",
                                 payload.surface_id,
                                 payload.shm_id,
-                                addr,
+                                dims_ok,
+                                owner.map(|p| p.0)
                             );
-                            if let Some(s) = comp
-                                .surfaces
-                                .iter_mut()
-                                .find(|s| s.id == SurfaceId(payload.surface_id))
-                            {
+                            continue;
+                        }
+                        let owner = owner.unwrap();
+                        let mut pixels = alloc::vec![0u8; (payload.width as usize)
+                            .saturating_mul(payload.height as usize).saturating_mul(4)];
+                        let result = crate::ipc::shm::SHM.lock().copy_surface(
+                            payload.shm_id,
+                            owner,
+                            payload.width,
+                            payload.height,
+                            payload.width.saturating_mul(4),
+                            &mut pixels,
+                        );
+                        if result.is_ok() {
+                            if let Some(s) = comp.surfaces.iter_mut().find(|s| s.id == sid) {
                                 s.shm_id = ShmId(payload.shm_id);
-                                s.shm_addr = addr;
+                                s.pixels = pixels;
                                 s.dirty = true;
                                 s.dirty_rect = Rect {
                                     x: 0,
@@ -930,12 +1010,21 @@ pub fn compositor_main(_arg: *const ()) {
                                     w: s.width,
                                     h: s.height,
                                 };
+                                if s.x >= 0 && s.y >= 0 {
+                                    comp.damage = comp.damage.union(Rect {
+                                        x: s.x as u32,
+                                        y: s.y as u32,
+                                        w: s.width,
+                                        h: s.height,
+                                    });
+                                }
                             }
+                            crate::scheme::display::note_buffer_refreshed(payload.surface_id);
                         } else {
                             crate::klog!(
                                 crate::klog::Level::Warn,
-                                "[Compositor] BufferAttach failed for shm {}",
-                                payload.shm_id,
+                                "[Compositor] BufferAttach rejected for surface {}",
+                                payload.surface_id
                             );
                         }
                     }
@@ -1040,13 +1129,8 @@ pub fn compositor_main(_arg: *const ()) {
                             3 => WindowKind::Popup,
                             _ => WindowKind::Floating,
                         };
-                        if let Some(s) = comp
-                            .surfaces
-                            .iter_mut()
-                            .find(|s| s.id == SurfaceId(payload.surface_id))
-                        {
-                            s.kind = kind;
-                        }
+                        let sid = SurfaceId(payload.surface_id);
+                        comp.set_window_kind(sid, kind);
                     }
                 }
                 13 => {
@@ -1112,6 +1196,15 @@ pub fn compositor_main(_arg: *const ()) {
                 ) {
                     let _ = crate::ipc::send(chan.0, crate::process::Pid(0), &buf[..1 + n]);
                 }
+                // Ziqa-native ZDP seat bridge (novel): key event for zdp: sessions.
+                crate::scheme::display::push_seat_event(crate::ipc::zdp::ZdpSeatEvent {
+                    seat_kind: 1, // key
+                    _pad: [0; 3],
+                    global_surface_id: comp.focused_surface_id.0,
+                    code,
+                    x: 0,
+                    y: 0,
+                });
             }
         }
 
@@ -1184,6 +1277,15 @@ pub fn compositor_main(_arg: *const ()) {
                     if let Some(chan) = surface_event_channel(&comp.surfaces, hit.3) {
                         let _ = crate::ipc::send(chan.0, crate::process::Pid(0), &buf[..1 + n]);
                     }
+                    // Ziqa-native ZDP seat bridge (novel): publish focus to zdp: sessions.
+                    crate::scheme::display::push_seat_event(crate::ipc::zdp::ZdpSeatEvent {
+                        seat_kind: 3, // focus
+                        _pad: [0; 3],
+                        global_surface_id: hit.3.0,
+                        code: 1,
+                        x: mx,
+                        y: my,
+                    });
                     // Also notify the previously focused surface (lost focus)
                     if prev_focus != SurfaceId(0) {
                         let lost_notify = crate::ipc::gui::FocusNotifyMsg { focused_id: 0 };
@@ -1204,6 +1306,14 @@ pub fn compositor_main(_arg: *const ()) {
                                 &lost_buf[..1 + n2],
                             );
                         }
+                        crate::scheme::display::push_seat_event(crate::ipc::zdp::ZdpSeatEvent {
+                            seat_kind: 3,
+                            _pad: [0; 3],
+                            global_surface_id: prev_focus.0,
+                            code: 0,
+                            x: mx,
+                            y: my,
+                        });
                     }
                 }
                 if drag_surface_id == SurfaceId(0) {
@@ -1248,6 +1358,15 @@ pub fn compositor_main(_arg: *const ()) {
                 {
                     let _ = crate::ipc::send(chan.0, crate::process::Pid(0), &buf[..1 + n]);
                 }
+                // Ziqa-native ZDP seat bridge (novel): pointer event for zdp: sessions.
+                crate::scheme::display::push_seat_event(crate::ipc::zdp::ZdpSeatEvent {
+                    seat_kind: 2, // pointer
+                    _pad: [0; 3],
+                    global_surface_id: hit.3.0,
+                    code: mb as u32,
+                    x: hit.1,
+                    y: hit.2,
+                });
             }
             last_mouse_x = mx;
             last_mouse_y = my;
@@ -1262,6 +1381,17 @@ pub fn compositor_main(_arg: *const ()) {
         }
 
         if needs_redraw {
+            // Start from the last completed frame so damage-only updates never
+            // resurrect stale pixels from a rotated swapchain buffer.
+            if swapchain.pending_idx != swapchain.draw_idx {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        swapchain.buffers[swapchain.pending_idx].as_ptr(),
+                        swapchain.buffers[swapchain.draw_idx].as_mut_ptr(),
+                        fb_size,
+                    );
+                }
+            }
             let mut frame_damage = comp.damage;
 
             if comp.surfaces.is_empty()
@@ -1335,7 +1465,7 @@ pub fn compositor_main(_arg: *const ()) {
                 {
                     let start = clip.y as usize * stride + (clip.x * 4) as usize;
                     let sub_fb = unsafe {
-                        swapchain.buffers[swapchain.pending_idx]
+                        swapchain.buffers[swapchain.draw_idx]
                             .as_mut_ptr()
                             .add(start)
                     };
@@ -1354,7 +1484,7 @@ pub fn compositor_main(_arg: *const ()) {
                     }
                     if comp.vignette_effect {
                         apply_vignette_to_clip(
-                            &mut swapchain.buffers[swapchain.pending_idx],
+                            &mut swapchain.buffers[swapchain.draw_idx],
                             stride,
                             &clip,
                             fb_w,
@@ -1369,7 +1499,7 @@ pub fn compositor_main(_arg: *const ()) {
                     if start + total <= fb_size {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
-                                swapchain.buffers[swapchain.pending_idx].as_ptr().add(start),
+                                swapchain.buffers[swapchain.draw_idx].as_ptr().add(start),
                                 fb_slice.as_mut_ptr().add(start),
                                 total,
                             );
@@ -1384,7 +1514,7 @@ pub fn compositor_main(_arg: *const ()) {
                         if off + row_bytes <= fb_size {
                             unsafe {
                                 core::ptr::copy_nonoverlapping(
-                                    swapchain.buffers[swapchain.pending_idx].as_ptr().add(off),
+                                    swapchain.buffers[swapchain.draw_idx].as_ptr().add(off),
                                     fb_slice.as_mut_ptr().add(off),
                                     row_bytes,
                                 );
@@ -1395,6 +1525,10 @@ pub fn compositor_main(_arg: *const ()) {
             }
 
             swapchain.advance();
+            // A frame counts as presented only after pixels reached a framebuffer.
+            if crate::drivers::framebuffer::is_bga_available() || gpu_chan.is_some() {
+                crate::scheme::display::note_frame_presented();
+            }
 
             if let Some(chan) = gpu_chan {
                 let flush_cmd = [1u8];
@@ -1756,6 +1890,50 @@ const _: () = {
         None
     )); // Extra mod doesn't match
 };
+
+#[cfg(test)]
+mod zdp_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn resize_drops_old_pixels_before_compositing() {
+        let mut comp = Compositor::new();
+        let mut pixels = [0x55u8; 16];
+        comp.create_surface(SurfaceId(7), 2, 2, ShmId(1), pixels.as_mut_ptr() as u64);
+        assert_eq!(comp.surfaces[0].pixels.len(), 16);
+        comp.resize_surface(SurfaceId(7), 4, 4);
+        assert!(comp.surfaces[0].pixels.is_empty());
+        assert_eq!(comp.surfaces[0].shm_id, ShmId(0));
+        let mut fb = [0u8; 64];
+        comp.composite(&mut fb, 4, 4, 32);
+    }
+
+    #[test]
+    fn attached_pixels_are_copied_not_retained() {
+        let mut comp = Compositor::new();
+        let mut pixels = [0x11u8, 0x22, 0x33, 0x44];
+        comp.create_surface(SurfaceId(3), 1, 1, ShmId(9), pixels.as_mut_ptr() as u64);
+        pixels[0] = 0xFF;
+        assert_eq!(comp.surfaces[0].pixels, [0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn role_change_repaints_the_surface() {
+        let mut comp = Compositor::new();
+        let mut pixels = [0x7Fu8; 16];
+        comp.create_surface(SurfaceId(5), 2, 2, ShmId(1), pixels.as_mut_ptr() as u64);
+        comp.damage = Rect::default();
+        assert!(comp.damage.is_empty());
+
+        comp.set_window_kind(SurfaceId(5), WindowKind::Popup);
+        assert_eq!(comp.surfaces[0].kind, WindowKind::Popup);
+        assert!(
+            comp.surfaces[0].dirty,
+            "changing the role must mark the surface dirty for repaint"
+        );
+        assert!(comp.surfaces[0].dirty_rect.w > 0 && comp.surfaces[0].dirty_rect.h > 0);
+    }
+}
 
 /// Draw a proper arrow cursor at the mouse position.
 /// Black outline + white fill, fully clipped to framebuffer bounds.

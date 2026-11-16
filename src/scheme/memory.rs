@@ -67,6 +67,22 @@ impl Scheme for MemoryScheme {
             return Err(AbiError::PermissionDenied);
         }
 
+        // `memory:physical` exposes arbitrary physical RAM — kernel memory,
+        // other processes' frames, MMIO. Every user process holds a
+        // write-capable Memory grant, so Memory alone cannot gate it; require
+        // DeviceIo, the same capability that guards raw port/MMIO access.
+        // Only init/kernel-side processes hold it.
+        if path == "physical" {
+            let has_devio = with_current_task(|proc| {
+                proc.capabilities
+                    .has_permission(ResourceKind::DeviceIo, false, false)
+            })
+            .unwrap_or(false);
+            if !has_devio {
+                return Err(AbiError::PermissionDenied);
+            }
+        }
+
         let mem_type = match path {
             "physical" => MemoryType::Physical,
             _ => return Err(AbiError::Other("Invalid memory type")),

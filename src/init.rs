@@ -133,6 +133,9 @@ pub fn init_abi_registry() -> abi::AbiRegistry {
     registry.register(&abi::redox::REDOX_PLUGIN).ok();
     #[cfg(feature = "wasm")]
     registry.register(&abi::wasm::WASM_PLUGIN).ok();
+    // ZiqaNative: registered for dispatch by AbiKind, not ELF detection —
+    // linux::LINUX_PLUGIN is registered first and wins every ELF64 match.
+    registry.register(&abi::ziqa::ZIQA_PLUGIN).ok();
 
     registry
 }

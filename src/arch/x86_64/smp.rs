@@ -385,8 +385,16 @@ pub extern "C" fn ap_entry() -> ! {
     unsafe {
         use x86_64::registers::control::{Cr4, Cr4Flags};
         let mut cr4 = Cr4::read();
-        cr4 |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE;
+        cr4 |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE;
         Cr4::write(cr4);
+        // XCR0 must be set per-CPU: xgetbv/xsave in userspace #GPs without
+        // it. Same policy as BSP — x87+SSE, AVX only if CPUID advertises.
+        let cpuid1 = core::arch::x86_64::__cpuid(1);
+        let mut xcr0: u32 = 0x3;
+        if cpuid1.ecx & (1 << 27) != 0 && cpuid1.ecx & (1 << 28) != 0 {
+            xcr0 |= 0x4;
+        }
+        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0, in("edx") 0u32);
     }
 
     crate::klog!(
