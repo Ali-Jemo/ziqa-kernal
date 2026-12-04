@@ -1,59 +1,88 @@
 # ZiqaKernel / YOU OS
 
-ZiqaKernel is an experimental bare-metal operating-system kernel, primarily
-written in Rust with Zig hot paths. Its main target is `x86_64-unknown-none`.
-YOU OS is the surrounding desktop and userspace exploration. This is research
-software, not a production or security-hardened operating system.
+**An experimental capability-based bare-metal x86_64 kernel in Rust and Zig**
 
-## What has actually been exercised
+ZiqaKernel is a research operating system kernel exploring pluggable ABI
+architectures (Linux, Redox, ZiqaNative, WASM), capability-based security, and
+Redox-inspired scheme resources (`tcp://`, `pipe://`, etc.). The kernel is
+primarily written in Rust (`no_std`) with optional Zig hot paths for performance
+-critical operations. YOU OS is the surrounding userspace and desktop exploration,
+including experimental GUI paths (YOU Shell, Orbital compositor).
 
-On 2026-12-04, a fresh **default-feature release** image built from the local
-working tree booted under headless x86-64 QEMU (512 MiB, VirtIO block and
-network devices). Its serial log reported `[TEST] Results: 80/80 passed` and
-`ZiqaKernel v1.0 ready`; QEMU was stopped after the observation period. This
-demonstrates that boot and the in-kernel tests
-completed in that configuration; it does not prove physical hardware, all
-syscalls, a GUI session, or other architectures. The working tree used for this
-measurement included uncommitted changes and is not necessarily identical to a
-published commit.
+**Status:** Early research / experimental. Not production-ready or security-hardened.
 
-There are separate experimental display paths: YOU Shell, Orbital, the kernel
-compositor, and Linux-userspace Weston. Weston has prior QEMU bring-up evidence;
-Hyprland and Omarchy remain compatibility targets, not a verified working
-Omarchy desktop. See [GUI paths](gui/LIVE_PATH.md).
+**License:** Dual-licensed under MIT OR Apache-2.0
 
-## Build and run
+## Quick Start
 
-Prerequisites include Rust nightly with `rust-src`, `llvm-tools-preview`, the
-`x86_64-unknown-none` target, `cargo-bootimage`, Zig, QEMU, and make. Creating a
-FAT image also requires `parted`, `mkfs.vfat`, and mtools. The toolchain is
-specified in `rust-toolchain.toml`. On systems where distro Cargo shadows rustup:
+**Prerequisites:** Rust nightly with `rust-src` and `llvm-tools-preview`, the
+`x86_64-unknown-none` target, `cargo-bootimage`, Zig (for `zig-hotpaths` feature),
+QEMU, and make. See [`rust-toolchain.toml`](rust-toolchain.toml) for the toolchain.
 
 ```sh
+# Build and run in QEMU with serial console
+make run
+
+# Build only (debug kernel ELF)
+make build
+
+# Release build with tests
+make test
+```
+
+**Warning:** `make run*` targets call `pkill -9 qemu-system-x86_64` and can kill
+unrelated QEMU instances. `make fat-disk` overwrites `disk.img`. Use private copies
+in shared environments.
+
+## Verification Status
+
+**Last tested:** 2026-12-04
+
+A default-feature release image built from a local working tree (with uncommitted
+changes) booted under headless x86-64 QEMU (512 MiB, VirtIO block and network
+devices). The serial log reported `[TEST] Results: 80/80 passed` and
+`ZiqaKernel v1.0 ready`; QEMU was stopped after the observation period.
+
+**What this demonstrates:**
+- Boot sequence and in-kernel self-tests complete in that QEMU configuration
+- VirtIO device drivers initialize
+
+**What this does NOT prove:**
+- Physical hardware compatibility
+- Complete Linux/Redox syscall coverage or semantic correctness
+- GUI session functionality (Orbital, YOU Shell, kernel compositor, Wayland)
+- Other architectures (aarch64, riscv64, i686)
+- Production stability or security
+
+**GUI paths:** There are separate experimental display stacks: YOU Shell, Orbital,
+the kernel compositor, and Linux-userspace Weston. Weston has prior QEMU bring-up
+evidence; Hyprland and Omarchy remain compatibility targets, not verified working
+desktops. See [GUI paths](gui/LIVE_PATH.md).
+
+## Building
+
+**Additional prerequisites for FAT disk images:** `parted`, `mkfs.vfat`, mtools
+
+```sh
+# On systems where distro Cargo shadows rustup
 export PATH="$HOME/.cargo/bin:$PATH"
+
+# Build targets
 make build       # debug kernel ELF
 make boot        # bootable debug image
 make run         # headless QEMU with serial console
 ```
 
-**Shared-host warning:** `make run`, `make run-gui`, `make run-headless`, and
-`make run-vnc` run `pkill -9 qemu-system-x86_64`; they can kill unrelated QEMU
-instances. `make fat-disk` deletes and recreates `disk.img`; `make run-gui`
-refreshes its contents. Preserve your disk and run QEMU with private image
-copies when other work is active. `make clean` removes the entire `target/`
-build directory.
-
-The `full` feature set is enabled by default and includes Zig hot paths, but
-not Orbital. To actually select the smaller development feature set, disable
-defaults:
+**Feature sets:** The `full` feature set is enabled by default and includes Zig
+hot paths, but not Orbital. To select a smaller development feature set:
 
 ```sh
 cargo check --target x86_64-unknown-none --bin ziqa-kernel \
   --no-default-features --features fast-dev
 ```
 
-`make run-gui` builds Orbital and needs additional Redox build tools; it does
-not start YOU Shell. Feature definitions are authoritative in
+**GUI build:** `make run-gui` builds Orbital and requires additional Redox build
+tools; it does not start YOU Shell. Feature definitions are in
 [`Cargo.toml`](Cargo.toml). For profiles and build options see
 [build configuration](BUILD_OPTIMIZATION.md).
 
@@ -113,6 +142,19 @@ plans or past observations, not guarantees about a fresh build.
 
 ## License
 
-The package metadata declares `MIT OR Apache-2.0`; individual vendored
-components have their own licenses. Verify the repository's license files and
-component terms before redistribution.
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+
+at your option.
+
+Individual vendored components in `third_party/` and `userspace/` have their own
+licenses. Verify component license files before redistribution.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
