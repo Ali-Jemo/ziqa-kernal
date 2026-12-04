@@ -68,8 +68,7 @@ make wayland-smoke    # experimental Wayland client/compositor smoke test
 
 These harnesses have different feature sets and prerequisites; a passing boot
 self-test is not equivalent to passing userspace or graphics tests. See
-[userspace probes](userspace/probes/README.md); `docs/TESTING.md` describes
-additional harnesses when present in the local working tree.
+[testing](docs/TESTING.md) and [userspace probes](userspace/probes/README.md).
 Several harnesses build into the same default target directory or manipulate
 disk images; isolate artifacts before concurrent runs.
 

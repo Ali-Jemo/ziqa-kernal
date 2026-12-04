@@ -5,7 +5,7 @@
 1. **Boot-time `test!()` self-tests** — `make test` → release bootimage → headless QEMU → `[TEST] Results:`. Suites: `src/tests.rs`, `tests_fixed.rs`, `tests_sched.rs`, `tests_mem.rs`, `tests_security.rs`, `tests_net.rs`.
 2. **Userspace probes** — `make ul-probe` / `make ul-test` / `scripts/sysfuzz.sh` / `scripts/fs-consistency.sh`.
 3. **Soak** — `make soak` (`SOAK_TIMEOUT=600` for a short run). Feature `soak` (+ `skip-self-tests`) prints `[SOAK] heartbeat`. Default `SOAK_SMP=1` (TCG AP bring-up can stall; set `SOAK_SMP=2` to stress APs).
-4. **CI configuration** — the local `.github/workflows/nightly.yml` specifies pushes to `main`, pull requests, and a schedule. It is currently untracked in this working tree, so it is not present in a checkout unless published separately; its existence does not prove a successful CI run. Some smoke steps are explicitly non-gating.
+4. **CI configuration** — `.github/workflows/nightly.yml` specifies pushes to `main`, pull requests, and a schedule. Its existence does not prove a successful CI run; some smoke steps are explicitly non-gating.
 
 ## Fault injection
 

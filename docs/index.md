@@ -5,7 +5,7 @@ Welcome to the ZiqaKernel architecture and developer documentation.
 ## Core System Architecture & Setup
 - [Project overview and quickstart](../README.md) - Feature selection, prerequisites, and limitations.
 - [Build configuration](../BUILD_OPTIMIZATION.md) - Current Cargo profiles and target-specific commands.
-- `docs/TESTING.md` (when present) - Boot tests, userspace probes, and experimental test tooling.
+- [Testing](TESTING.md) - Boot tests, userspace probes, and experimental test tooling.
 - [Build Configuration & Targets](../conductor/docs/ARCHITECTURE_TARGET.md) - Details target JSON, linker scripts, and bootimage configuration.
 - [Memory Layout & Transitions](../conductor/docs/MEMORY_LAYOUT.md) - Maps physical and virtual layouts, page tables, and privilege stacks.
 - [Physical Memory Management](PHYSICAL_MEMORY.md) - Documents Redox Memory Manager (RMM) integration and boot handoff.
