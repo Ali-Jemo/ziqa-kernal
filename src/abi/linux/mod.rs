@@ -76,11 +76,12 @@ pub(crate) mod nr {
     pub const SYS_SOCKET: u64 = 41;
     pub const SYS_CONNECT: u64 = 42;
     pub const SYS_ACCEPT: u64 = 43;
+    pub const SYS_ACCEPT4: u64 = 288;
     pub const SYS_SENDTO: u64 = 44;
     pub const SYS_RECVFROM: u64 = 45;
     pub const SYS_SENDMSG: u64 = 46;
     pub const SYS_RECVMSG: u64 = 47;
-    pub const SYS_SENDMMSG: u64 = 307;
+    pub const SYS_SENDMMSG: u64 = 206;
     pub const SYS_RECVMMSG: u64 = 299;
     pub const SYS_SETSOCKOPT: u64 = 54;
     pub const SYS_GETSOCKOPT: u64 = 55;
@@ -349,29 +350,36 @@ fn sys_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         if let Some(entry) = socks.get_mut(pid, fd) {
             let peer = entry.paired;
             let closed = entry.state == crate::net::socket::SocketState::Closed;
+            let state = entry.state;
+            let is_unix =
+                entry.unix_path.is_some() || entry.domain == crate::net::socket::SockDomain::Unix;
             if let Some(peer_key) = peer {
                 if closed {
                     return Ok((-32_i64) as u64); // -EPIPE
                 }
                 const MAX_SOCK_BUF: usize = 256 * 1024;
-                let ok = match socks.get_mut(peer_key.0, peer_key.1) {
+                // Distinguish "peer buffer full" (EAGAIN) from "stale pairing
+                // after a failed rehome" (EPIPE). Masking the latter as
+                // EAGAIN made socketpair parent→child look like a soft stall.
+                return match socks.get_mut(peer_key.0, peer_key.1) {
                     Some(p) if p.rx_buf.len().saturating_add(buf.len()) <= MAX_SOCK_BUF => {
                         p.rx_buf.extend_from_slice(&buf);
-                        true
+                        Ok(buf.len() as u64)
                     }
-                    _ => false,
-                };
-                return if ok {
-                    Ok(buf.len() as u64)
-                } else {
-                    Ok((-11_i64) as u64) // -EAGAIN (peer buffer full)
+                    Some(_) => Ok((-11_i64) as u64), // -EAGAIN (peer buffer full)
+                    None => Ok((-32_i64) as u64),    // -EPIPE (peer gone)
                 };
             }
-            // Unix stream that finished connect() but has not been accepted yet:
-            // Linux buffers those bytes on the connection. Falling through
-            // would drop them (or leak them to the console), losing the first
-            // Wayland request — exactly the roundtrip that hangs clients.
-            if entry.unix_path.is_some() || entry.domain == crate::net::socket::SockDomain::Unix {
+            // Connected/Closed with no peer: the other end hung up → EPIPE.
+            // Only buffer on tx_buf while still waiting for accept(); dumping
+            // Connected writes there silently "succeeds" and Weston's parent
+            // never delivers events to the forked client.
+            if is_unix {
+                if state == crate::net::socket::SocketState::Connected
+                    || state == crate::net::socket::SocketState::Closed
+                {
+                    return Ok((-32_i64) as u64); // -EPIPE
+                }
                 let ok = entry.tx_buf.len().saturating_add(buf.len()) <= 256 * 1024;
                 if ok {
                     entry.tx_buf.extend_from_slice(&buf);
@@ -515,6 +523,10 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     if count == 0 {
         return Ok(0);
     }
+    // POSIX: bad user buffer → EFAULT before fd/VFS work (otherwise a missing
+    // path can surface ENOENT and skip the buffer check entirely).
+    let rcount = count.min(1024 * 1024);
+    UserSliceWo::wo(ctx.args[1], rcount).map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?;
 
     // Determine fd target first (avoid borrow conflict)
     let target = ctx.process.fds.get(fd).map(|d| d.target);
@@ -564,11 +576,31 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                     return Ok(0);
                 }
                 drop(socks);
-                spins += 1;
-                if spins > 30_000 {
-                    return Ok((-11_i64) as u64); // -EAGAIN: ~30s at 1ms
+                // Honour O_NONBLOCK: Wayland and probes set it on the
+                // display socket. Blocking here turned every empty read into
+                // a multi-second stall and starved the peer after fork.
+                const O_NONBLOCK: u32 = 0x800;
+                if ctx
+                    .process
+                    .fds
+                    .get(fd)
+                    .map(|d| d.flags & O_NONBLOCK != 0)
+                    .unwrap_or(false)
+                {
+                    return Ok((-11_i64) as u64); // -EAGAIN
                 }
+                spins += 1;
+                if spins > 5_000 {
+                    return Ok((-11_i64) as u64); // -EAGAIN: ~5s at 1ms
+                }
+                // sleep_ms only marks Blocked — without schedule() this loop
+                // busy-spins and the peer (e.g. socketpair parent after fork)
+                // never runs, so parent→child replies time out as EAGAIN.
                 crate::timer::sleep_ms(ctx.process.pid, 1);
+                crate::process::scheduler::SCHEDULER.schedule();
+                if ctx.process.state == crate::process::ProcessState::Blocked {
+                    ctx.process.state = crate::process::ProcessState::Running;
+                }
                 socks = crate::net::socket::SOCKETS.lock();
             }
         }
@@ -586,19 +618,22 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             }
             return Ok(n as u64);
         }
-        Some(crate::process::FdTarget::PipeRead(chan_id)) => match crate::ipc::recv(chan_id) {
-            Ok(msg) => {
-                let n = msg.len.min(count);
-                if n > 0 {
-                    UserSliceWo::wo(ctx.args[1], n)
-                        .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
-                        .copy_from_slice(&msg.data[..n])
-                        .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+        Some(crate::process::FdTarget::PipeRead(chan_id)) => {
+            match crate::ipc::recv_pipe_blocking(chan_id) {
+                Ok(Some(msg)) => {
+                    let n = msg.len.min(count);
+                    if n > 0 {
+                        UserSliceWo::wo(ctx.args[1], n)
+                            .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
+                            .copy_from_slice(&msg.data[..n])
+                            .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+                    }
+                    return Ok(n as u64);
                 }
-                return Ok(n as u64);
+                Ok(None) => return Ok(0), // EOF: no writers left
+                Err(_) => return Ok((-9_i64) as u64), // -EBADF
             }
-            Err(_) => return Ok(0),
-        },
+        }
         Some(crate::process::FdTarget::MemFd(id)) => {
             let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
             let rcount = count.min(1024 * 1024);
@@ -710,6 +745,23 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             {
                 return Err(AbiError::PermissionDenied);
             }
+            // O_NONBLOCK pty: must not enter the blocking WaitCondition in
+            // PtyScheme::read — that hung weston-terminal's io_handler when
+            // epoll spuriously reported the empty master readable.
+            const O_NONBLOCK: u32 = 0x800;
+            if ctx
+                .process
+                .fds
+                .get(fd)
+                .map(|d| d.flags & O_NONBLOCK != 0)
+                .unwrap_or(false)
+            {
+                if let Some(id) = ctx.process.fds.scheme_id_of(fd, b"pty:") {
+                    if crate::scheme::pty::poll_readable(id) != Some(true) {
+                        return Ok((-11_i64) as u64); // -EAGAIN
+                    }
+                }
+            }
             let handle = match ctx.process.get_vfs_handle(fd) {
                 Some(h) => h,
                 None => return Ok((-9_i64) as u64), // -EBADF
@@ -717,10 +769,19 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
             let rcount = count.min(1024 * 1024);
             let mut tmp = alloc::vec![0u8; rcount];
-            match crate::fs::vfs::VFS
-                .read()
-                .read_handle(&handle, &mut tmp, offset)
-            {
+            // Never hold the VFS read guard across a scheme read: `irq:` blocks
+            // until an interrupt, and a blocked task holding a reader starves
+            // every VFS writer (file creation never completes).
+            let read_result = match &handle {
+                crate::fs::vfs::VfsHandle::Scheme { scheme, handle_id } => {
+                    crate::fs::vfs::drop_scheme_read(scheme, *handle_id, &mut tmp)
+                }
+                _ => {
+                    let vfs = crate::fs::vfs::VFS.read();
+                    vfs.read_handle(&handle, &mut tmp, offset)
+                }
+            };
+            match read_result {
                 Ok(n) => {
                     if let Some(desc) = ctx.process.fds.get_mut(fd) {
                         desc.offset += n;
@@ -1451,6 +1512,16 @@ fn sys_close(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         let _ = crate::fs::vfs::VFS.read().close_handle(&handle);
     }
 
+    // Drop pipe endpoint refs before removing the fd so the last writer can
+    // wake blocked readers with EOF (weston-terminal pace_pipe).
+    if let Some(desc) = ctx.process.fds.get(fd) {
+        match desc.target {
+            crate::process::FdTarget::PipeRead(id) => crate::ipc::pipe_drop_reader(id),
+            crate::process::FdTarget::PipeWrite(id) => crate::ipc::pipe_drop_writer(id),
+            _ => {}
+        }
+    }
+
     // FdTable::close drops the memfd descriptor reference for every target.
     let result = ctx.process.fds.close(fd);
     if result {
@@ -1607,8 +1678,16 @@ fn sys_ioctl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
 
     // Safe ioctls (no capability check required)
-    if request == 0x5413 || request == 0x5414 || request == 0x5401 || request == 0x5402 {
-        // ... (terminal query implementation) ...
+    // 0x540E TIOCSCTTY: glibc login_tty aborts without dup2 on failure.
+    // Succeed even when the fd did not resolve as a pty scheme handle so
+    // forkpty can still attach the open slave onto stdio.
+    if request == 0x5413
+        || request == 0x5414
+        || request == 0x5401
+        || request == 0x5402
+        || request == 0x540E
+    {
+        // ... (terminal query / TIOCSCTTY bring-up) ...
         return Ok(0);
     }
 
@@ -1708,24 +1787,31 @@ fn sys_writev(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                     return Ok((-32_i64) as u64); // -EPIPE
                 }
                 const MAX_SOCK_BUF: usize = 256 * 1024;
-                let ok = match socks.get_mut(peer_key.0, peer_key.1) {
+                return match socks.get_mut(peer_key.0, peer_key.1) {
                     Some(p) if p.rx_buf.len().saturating_add(data.len()) <= MAX_SOCK_BUF => {
                         p.rx_buf.extend_from_slice(&data);
-                        true
+                        Ok(data.len() as u64)
                     }
-                    _ => false,
+                    Some(_) => Ok((-11_i64) as u64), // -EAGAIN
+                    None => Ok((-32_i64) as u64),    // -EPIPE
                 };
-                return if ok {
-                    Ok(data.len() as u64)
-                } else {
-                    Ok((-11_i64) as u64)
-                };
+            }
+            if entry.domain == crate::net::socket::SockDomain::Unix || entry.unix_path.is_some() {
+                return Ok((-32_i64) as u64); // -EPIPE (no peer)
             }
         }
     }
 
-    // Console fast path.
-    if fd == 1 || fd == 2 {
+    // Console fast path — ONLY when fd 1/2 still target the real console.
+    // After forkpty/login_tty, 0/1/2 are Scheme(pty) and must not bypass
+    // into SERIAL1 (busybox ash writev's the prompt; that used to vanish
+    // onto the UART while weston-terminal's master stayed empty).
+    let target = ctx.process.fds.get(fd).map(|d| d.target);
+    let is_console = matches!(
+        target,
+        Some(crate::process::FdTarget::Stdout) | Some(crate::process::FdTarget::Stderr) | None
+    ) && (fd == 1 || fd == 2);
+    if is_console {
         use x86_64::instructions::interrupts;
         if let Ok(s) = core::str::from_utf8(&data) {
             crate::print!("{}", s);
@@ -1743,7 +1829,6 @@ fn sys_writev(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
     // Generic fd: delegate per-byte-equivalent to the existing write path by
     // synthesizing into a temp buffer and reusing the same logic as sys_write.
-    let target = ctx.process.fds.get(fd).map(|d| d.target);
     match target {
         Some(crate::process::FdTarget::MemFd(id)) => {
             let offset = ctx.process.fds.get(fd).map(|d| d.offset).unwrap_or(0);
@@ -1847,6 +1932,20 @@ fn sys_writev(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// Paths backed by the VFS, including directories and empty files.
 fn known_path(path: &str) -> bool {
     crate::fs::vfs::VFS.read().exists(path)
+}
+
+/// Map Linux PTY device paths onto the in-kernel `pty:` scheme.
+/// glibc `forkpty` opens `/dev/ptmx` then `/dev/pts/N` after `TIOCGPTN`.
+fn map_dev_pty_path(path: &str) -> alloc::string::String {
+    if path == "/dev/ptmx" {
+        return alloc::string::String::from("pty:ptmx");
+    }
+    if let Some(rest) = path.strip_prefix("/dev/pts/") {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return alloc::format!("pty:pts/{}", rest);
+        }
+    }
+    alloc::string::String::from(path)
 }
 
 /// Device/pseudo paths that `open` special-cases but the VFS tree does not
@@ -2011,12 +2110,30 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     } else {
         translated_path
     };
+    let translated_path = map_dev_pty_path(&translated_path);
 
     // NEW: Check for Redox-style Scheme prefix first (e.g. "debug:", "pipe:")
-    if let Some(res) = crate::fs::vfs::VFS
-        .read()
-        .handle_scheme(&translated_path, flags as usize)
-    {
+    // Schemes are a separate registry, so consult them without any VFS guard.
+    // A scheme open may block, and holding the VFS lock there starved writers.
+    let scheme_result = crate::fs::vfs::handle_scheme_unlocked(&translated_path, flags as usize);
+    if (flags & 0x40) != 0 && scheme_result.is_none() {
+        if !ctx
+            .process
+            .capabilities
+            .has_permission(ResourceKind::File, true, false)
+        {
+            return Err(AbiError::PermissionDenied);
+        }
+        let mut vfs = crate::fs::vfs::VFS.write();
+        if !vfs.exists(&translated_path) {
+            let r = vfs.create(&translated_path);
+            if let Err(e) = r {
+                let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                return Ok((errno as i64).wrapping_neg() as u64);
+            }
+        }
+    }
+    if let Some(res) = scheme_result {
         match res {
             Ok(id) => {
                 let fd = ctx
@@ -2049,24 +2166,6 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 | "/etc/passwd"
                 | "/etc/localtime"
         );
-    let o_creat = (flags & 0x40) != 0;
-    if o_creat {
-        if !ctx
-            .process
-            .capabilities
-            .has_permission(ResourceKind::File, true, false)
-        {
-            return Err(AbiError::PermissionDenied);
-        }
-        let mut vfs = crate::fs::vfs::VFS.write();
-        if !vfs.exists(&translated_path) {
-            if let Err(e) = vfs.create(&translated_path) {
-                let errno = crate::abi::syscall::abi_error_to_errno(&e);
-                return Ok((errno as i64).wrapping_neg() as u64);
-            }
-        }
-    }
-
     // Directories are openable read-only (O_PATH, O_RDONLY) — glibc realpath
     // and openat2 component walks depend on it. Write opens on a directory
     // must fail EISDIR. The old read_raw probe rejected dirs outright, which
@@ -2076,12 +2175,16 @@ fn sys_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let is_dir = !is_known && vfs.is_dir(&translated_path);
     let wants_write = (flags & 0x3) != 0; // O_WRONLY=1, O_RDWR=2
     if node_ok && !(is_dir && wants_write) {
-        let fd = ctx
+        match ctx
             .process
             .fds
             .alloc_file(translated_path.as_bytes(), flags)
-            .ok_or(AbiError::Other("EMFILE"))?;
-        return Ok(fd as u64);
+        {
+            Some(fd) => return Ok(fd as u64),
+            // Return -EMFILE as Ok(neg), not Err(Other): Err paths have been
+            // observed to surface as EPERM=1 in userspace after the table fills.
+            None => return Ok((-24_i64) as u64),
+        }
     }
     if is_dir && wants_write {
         return Ok((-21_i64) as u64); // -EISDIR
@@ -2242,8 +2345,13 @@ fn sys_lseek(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_dup(oldfd) → newfd
 fn sys_dup(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let oldfd = ctx.args[0] as usize;
+    let pid = ctx.process.pid.0;
     match ctx.process.fds.dup(oldfd, None) {
-        Some(newfd) => Ok(newfd as u64),
+        Some(newfd) => {
+            #[cfg(feature = "net")]
+            crate::net::socket::clone_socket_for(pid, oldfd, newfd);
+            Ok(newfd as u64)
+        }
         None => Ok((-9_i64) as u64), // -EBADF
     }
 }
@@ -2260,9 +2368,37 @@ fn sys_dup2(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             Ok((-9_i64) as u64)
         };
     }
+    let pid = ctx.process.pid.0;
+    let old_tgt = ctx.process.fds.get(oldfd).map(|d| d.target);
     match ctx.process.fds.dup(oldfd, Some(newfd)) {
-        Some(fd) => Ok(fd as u64),
-        None => Ok((-9_i64) as u64), // -EBADF
+        Some(fd) => {
+            #[cfg(feature = "net")]
+            crate::net::socket::clone_socket_for(pid, oldfd, fd);
+            if newfd < 3 {
+                let new_tgt = ctx.process.fds.get(fd).map(|d| d.target);
+                crate::println!(
+                    "[dup2] pid={} {} → {} old={:?} new={:?}",
+                    pid,
+                    oldfd,
+                    fd,
+                    old_tgt,
+                    new_tgt
+                );
+            }
+            Ok(fd as u64)
+        }
+        None => {
+            if newfd < 3 {
+                crate::println!(
+                    "[dup2] FAIL pid={} {} → {} old={:?}",
+                    pid,
+                    oldfd,
+                    newfd,
+                    old_tgt
+                );
+            }
+            Ok((-9_i64) as u64) // -EBADF
+        }
     }
 }
 
@@ -2303,6 +2439,8 @@ fn sys_pipe(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
     match (read_fd, write_fd) {
         (Some(rfd), Some(wfd)) => {
+            crate::ipc::pipe_add_reader(chan_id);
+            crate::ipc::pipe_add_writer(chan_id);
             let mut pipe_buf = [0u8; 8];
             pipe_buf[..4].copy_from_slice(&(rfd as u32).to_ne_bytes());
             pipe_buf[4..8].copy_from_slice(&(wfd as u32).to_ne_bytes());
@@ -2312,7 +2450,10 @@ fn sys_pipe(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 .map_err(|_| AbiError::Other("EFAULT"))?;
             Ok(0)
         }
-        _ => Ok((-24_i64) as u64), // -EMFILE
+        _ => {
+            crate::ipc::destroy_channel(chan_id);
+            Ok((-24_i64) as u64) // -EMFILE
+        }
     }
 }
 
@@ -2516,7 +2657,18 @@ fn read_timespec_ms(ctx: &SyscallContext, ptr: u64) -> Option<u64> {
     } else {
         i64::from_le_bytes(ts[8..16].try_into().unwrap())
     };
-    Some((sec.max(0) as u64 * 1000) + (nsec.max(0) as u64 / 1_000_000))
+    let sec = sec.max(0) as u64;
+    let nsec = nsec.max(0) as u64;
+    let ms = sec.saturating_mul(1000).saturating_add(nsec / 1_000_000);
+    // Weston arms the repaint timer with a 1 ns relative delay so multiple
+    // finish_frame calls coalesce. Truncating that to 0 ms made timerfd_settime
+    // treat it as {0,0} and *disarm*, so KMS never got a single atomic commit.
+    // Round any positive sub-millisecond duration up to one tick.
+    if ms == 0 && (sec > 0 || nsec > 0) {
+        Some(1)
+    } else {
+        Some(ms)
+    }
 }
 
 /// sys_nanosleep(req: *timespec, rem: *timespec) → 0
@@ -2552,6 +2704,31 @@ fn sys_nanosleep(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// readiness per FdTarget: stdin → keyboard buffer, pipes → IPC ring state,
 /// files → always ready, stdout/stderr → always writable.
 fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    // poll(2)/select(2) pass the timeout as an int millisecond count.
+    sys_poll_with_timeout(ctx, ctx.args[2] as i32)
+}
+
+/// Decode the `struct timespec *` that ppoll(2)/pselect6(2) take in place of
+/// poll's int milliseconds. A null pointer means wait forever, which is the
+/// common case for event loops (libwayland polls with no deadline).
+fn sys_ppoll_timeout_ms(ptr: u64) -> i32 {
+    if ptr == 0 {
+        return -1;
+    }
+    let mut raw = [0u8; 16];
+    if UserSliceRo::ro(ptr, raw.len())
+        .and_then(|s| s.copy_to_slice(&mut raw))
+        .is_err()
+    {
+        return -1;
+    }
+    let secs = i64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+    let nsecs = i64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+    let ms = secs.saturating_mul(1000).saturating_add(nsecs / 1_000_000);
+    ms.clamp(0, i32::MAX as i64) as i32
+}
+
+fn sys_poll_with_timeout(ctx: &mut SyscallContext, timeout_ms: i32) -> Result<u64, AbiError> {
     use crate::process::FdTarget;
 
     const POLLIN: u16 = 0x001;
@@ -2562,7 +2739,6 @@ fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
     let fds_ptr = ctx.args[0];
     let nfds = (ctx.args[1] as usize).min(MAX_POLL_FDS);
-    let timeout_ms = ctx.args[2] as i32;
     if nfds == 0 {
         return Ok(0);
     }
@@ -2597,7 +2773,14 @@ fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                                 mask |= POLLOUT;
                             }
                             FdTarget::PipeRead(chan) => {
-                                if !crate::ipc::channel_is_empty(chan) {
+                                // Empty + no writers is still readable (EOF),
+                                // matching Linux pipe poll semantics.
+                                let eof = crate::ipc::IPC
+                                    .read()
+                                    .get(chan)
+                                    .map(|c| c.writer_count() == 0)
+                                    .unwrap_or(true);
+                                if !crate::ipc::channel_is_empty(chan) || eof {
                                     mask |= POLLIN;
                                 }
                             }
@@ -2621,8 +2804,17 @@ fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                                     .path_of(fd as usize)
                                     .map(|p| p.starts_with(b"inotify:"))
                                     .unwrap_or(false);
+                                // signal: never queues; POLLIN would make
+                                // libwayland treat SIGTERM/SIGUSR2 as fired.
+                                let is_signalfd = ctx
+                                    .process
+                                    .fds
+                                    .scheme_id_of(fd as usize, b"signal:")
+                                    .is_some();
                                 if is_inotify {
                                     mask |= POLLOUT;
+                                } else if is_signalfd {
+                                    // not readable
                                 } else {
                                     // evdev nodes are readable only while
                                     // events are queued — reporting them
@@ -2669,27 +2861,58 @@ fn sys_poll(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                                             // Socket fds also carry File targets; report
                                             // real readiness so a Wayland-style dispatch
                                             // loop blocks instead of spinning.
-                                            #[cfg(feature = "net")]
                                             {
-                                                let sock = crate::net::socket::SOCKETS
-                                                    .lock()
-                                                    .socket_readiness(
-                                                        ctx.process.pid.0,
-                                                        fd as usize,
-                                                    );
-                                                match sock {
-                                                    Some((buffered, peer_open)) => {
-                                                        if buffered > 0 || !peer_open {
-                                                            mask |= POLLIN;
-                                                        }
-                                                        mask |= POLLOUT;
+                                                // timerfd readiness is driven by
+                                                // expirations; treating it as an
+                                                // always-ready file made event
+                                                // loops spin then read EAGAIN.
+                                                let timer_id = ctx
+                                                    .process
+                                                    .fds
+                                                    .scheme_id_of(fd as usize, b"timerfd:");
+                                                if let Some(id) = timer_id {
+                                                    if crate::scheme::timerfd::poll_readable(id)
+                                                        == Some(true)
+                                                    {
+                                                        mask |= POLLIN;
                                                     }
-                                                    None => mask |= POLLIN | POLLOUT,
+                                                } else if let Some(id) = ctx
+                                                    .process
+                                                    .fds
+                                                    .scheme_id_of(fd as usize, b"pty:")
+                                                {
+                                                    if crate::scheme::pty::poll_readable(id)
+                                                        == Some(true)
+                                                    {
+                                                        mask |= POLLIN;
+                                                    }
+                                                    mask |= POLLOUT;
+                                                } else {
+                                                    #[cfg(feature = "net")]
+                                                    {
+                                                        let sock = crate::net::socket::SOCKETS
+                                                            .lock()
+                                                            .socket_readiness(
+                                                                ctx.process.pid.0,
+                                                                fd as usize,
+                                                            );
+                                                        match sock {
+                                                            Some((buffered, peer_open)) => {
+                                                                if buffered > 0 || !peer_open {
+                                                                    mask |= POLLIN;
+                                                                }
+                                                                mask |= POLLOUT;
+                                                            }
+                                                            // Not a socket: a plain
+                                                            // file is always ready.
+                                                            None => mask |= POLLIN | POLLOUT,
+                                                        }
+                                                    }
+                                                    #[cfg(not(feature = "net"))]
+                                                    {
+                                                        mask |= POLLIN | POLLOUT;
+                                                    }
                                                 }
-                                            }
-                                            #[cfg(not(feature = "net"))]
-                                            {
-                                                mask |= POLLIN | POLLOUT;
                                             }
                                         }
                                     }
@@ -3050,13 +3273,18 @@ fn sys_rt_sigprocmask(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let how = ctx.args[0] as u32;
     let set_ptr = ctx.args[1];
     let oldset_ptr = ctx.args[2];
+    let _sigsetsize = ctx.args[3];
 
     let old_mask = ctx.process.signals.blocked;
 
     if oldset_ptr != 0 {
+        // Linux rt_sigprocmask writes `sigsetsize` bytes (musl: 8). Our
+        // blocked mask is u32; zero-pad to 8 so UserSliceWo len matches.
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&old_mask.to_ne_bytes());
         UserSliceWo::wo(oldset_ptr, 8)
             .map_err(|_| AbiError::Other("EFAULT"))?
-            .copy_from_slice(&old_mask.to_ne_bytes())
+            .copy_from_slice(&out)
             .map_err(|_| AbiError::Other("EFAULT"))?;
     }
 
@@ -3361,17 +3589,43 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         resolved_owned.as_str()
     };
 
+    // The guest root filesystem is the FAT volume mounted at /fat, but
+    // upstream code asks for canonical FHS paths (`/usr/share/X11/xkb`,
+    // `/usr/share/libinput`). Without this prefix map those opens fail ENOENT
+    // even though the data is present, which is what stopped Weston's DRM
+    // backend from building a keymap.
+    let mapped_owned;
+    let path_str: &str = if let Some(rest) = path_str
+        .strip_prefix("/usr/")
+        .or_else(|| path_str.strip_prefix("/etc/"))
+        .or_else(|| path_str.strip_prefix("/var/"))
+    {
+        let prefix = &path_str[1..5]; // "usr/", "etc/", "var/"
+        mapped_owned = alloc::format!("/fat/{}{}", prefix, rest);
+        mapped_owned.as_str()
+    } else {
+        path_str
+    };
+
     // TEMP DEBUG: redirect Hyprland's LFN log/crash-report paths (which the
     // guest FAT cannot enumerate via mtools) to short 8.3-safe paths so the
     // crash reason is recoverable. Catches every open mechanism (libc, raw
     // syscall, openat2) since it sits at the syscall path-resolution layer.
+    // Also: older weston helpers were built with prefix=/tmp/weston-drm-install;
+    // map that baked-in data dir onto the FAT copy under /fat/share/weston.
+    let mapped_weston;
     let path_str: &str = if path_str.contains("hyprlandCrash") {
         "/fat/xdg/crash.txt"
     } else if path_str.contains("hyprland.log") || path_str.contains("/xdg/hypr/") {
         "/fat/xdg/hlog.txt"
+    } else if let Some(rest) = path_str.strip_prefix("/tmp/weston-drm-install/share/weston") {
+        mapped_weston = alloc::format!("/fat/share/weston{}", rest);
+        mapped_weston.as_str()
     } else {
         path_str
     };
+    let mapped_pty = map_dev_pty_path(path_str);
+    let path_str: &str = mapped_pty.as_str();
 
     // /proc/self/fd/N: Linux exposes each open descriptor as a symlink;
     // opening it duplicates the file with the *requested* access mode. This
@@ -3436,10 +3690,14 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         alloc::string::String::from(path_str)
     };
 
-    if let Some(res) = crate::fs::vfs::VFS
-        .read()
-        .handle_scheme(&translated_path, flags as usize)
-    {
+    // Scope the read guard so it is released before any write lock below:
+    // holding it across `VFS.write()` deadlocks this syscall. Creating the
+    // Wayland lockfile hit exactly that.
+    let scheme_result = {
+        let vfs = crate::fs::vfs::VFS.read();
+        vfs.handle_scheme(&translated_path, flags as usize)
+    };
+    if let Some(res) = scheme_result {
         match res {
             Ok(id) => {
                 let fd = ctx
@@ -3480,11 +3738,16 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         {
             return Err(AbiError::PermissionDenied);
         }
-        let mut vfs = crate::fs::vfs::VFS.write();
-        if !vfs.exists(path_str) {
-            if let Err(e) = vfs.create(path_str) {
-                let errno = crate::abi::syscall::abi_error_to_errno(&e);
-                return Ok((errno as i64).wrapping_neg() as u64);
+        // Scoped block is load-bearing: releasing this write guard before the
+        // read guard at the `openat` tail below is what prevents a self-
+        // deadlock on the VFS spin lock (creating /run/wayland-0.lock hung).
+        {
+            let mut vfs = crate::fs::vfs::VFS.write();
+            if !vfs.exists(path_str) {
+                if let Err(e) = vfs.create(path_str) {
+                    let errno = crate::abi::syscall::abi_error_to_errno(&e);
+                    return Ok((errno as i64).wrapping_neg() as u64);
+                }
             }
         }
     }
@@ -3495,7 +3758,9 @@ fn sys_openat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let node_ok = is_known || vfs.exists(path_str);
     let is_dir = !is_known && vfs.is_dir(path_str);
     let wants_write = (flags & 0x3) != 0;
-    if path_str.starts_with("/sys") {
+    // ponytail: /sys openat spam dominated serial under libinput probe and
+    // made the live desktop feel multi-second laggy. Re-enable when debugging udev.
+    if false && path_str.starts_with("/sys") {
         println!(
             "[OPENAT-DIAG] path='{}' known={} exists={} is_dir={} flags={:#x}",
             path_str, is_known, node_ok, is_dir, flags
@@ -3890,8 +4155,13 @@ fn sys_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     match cmd {
         0 => {
             // F_DUPFD
+            let pid = ctx.process.pid.0;
             match ctx.process.fds.dup(fd, None) {
-                Some(newfd) => Ok(newfd as u64),
+                Some(newfd) => {
+                    #[cfg(feature = "net")]
+                    crate::net::socket::clone_socket_for(pid, fd, newfd);
+                    Ok(newfd as u64)
+                }
                 None => Ok((-9_i64) as u64),
             }
         }
@@ -3931,11 +4201,14 @@ fn sys_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
         1030 => {
             // F_DUPFD_CLOEXEC
+            let pid = ctx.process.pid.0;
             match ctx.process.fds.dup(fd, None) {
                 Some(newfd) => {
                     if let Some(desc) = ctx.process.fds.get_mut(newfd) {
                         desc.flags |= 0x1;
                     }
+                    #[cfg(feature = "net")]
+                    crate::net::socket::clone_socket_for(pid, fd, newfd);
                     Ok(newfd as u64)
                 }
                 None => Ok((-9_i64) as u64),
@@ -3976,8 +4249,10 @@ fn sys_recvfrom(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         .copy_from_slice(&entry.rx_buf[entry.rx_pos..entry.rx_pos + to_read])
         .map_err(|_| AbiError::Other("EFAULT"))?;
     entry.rx_pos += to_read;
-    if entry.rx_pos >= entry.rx_buf.len() {
-        entry.rx_buf.clear();
+    // See sys_recvfrom: compaction keeps `rx_buf.len()` a true measure of
+    // unconsumed data, which the Wayland server's back-pressure relies on.
+    if entry.rx_pos > 0 {
+        entry.rx_buf.drain(..entry.rx_pos);
         entry.rx_pos = 0;
     }
     Ok(to_read as u64)
@@ -4753,8 +5028,8 @@ fn sys_getrandom(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     {
         return Ok((-22_i64) as u64);
     }
-    // No entropy pool or wait queue exists: all modes fail with EAGAIN rather
-    // than blocking indefinitely or returning predictable data.
+    // scheme::rand::fill prefers RDRAND and falls back to a TSC-seeded PRNG
+    // so glibc arc4random does not SIGABRT under QEMU TCG.
     copy_random_to_user(ctx.args[0], (ctx.args[1] as usize).min(1024 * 1024))
 }
 
@@ -4989,14 +5264,27 @@ fn sys_eventfd(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
 }
 /// sys_signalfd(fd, mask, flags) → fd
+///
+/// ZiqaKernel does not deliver POSIX signals through signalfd, but libwayland
+/// and glibc still open one (for SIGCHLD child reaping) and treat a hard
+/// ENOENT read error as fatal. Back it with the signal scheme so reads report
+/// "nothing pending" (EAGAIN) instead of failing.
 fn sys_signalfd(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
-    let _fd = ctx.args[0] as i32;
-    let fd = ctx
+    let flags = ctx.args[3] as u32;
+    const SFD_CLOEXEC: u32 = 0o2000000;
+    const SFD_NONBLOCK: u32 = 0o4000;
+    let id = crate::scheme::signal::signal_scheme_create()?;
+    match ctx
         .process
         .fds
-        .alloc_file(b"signalfd:", 0)
-        .ok_or(AbiError::Other("EMFILE"))?;
-    Ok(fd as u64)
+        .alloc_scheme(b"signal:", flags & (SFD_CLOEXEC | SFD_NONBLOCK), id)
+    {
+        Some(fd) => Ok(fd as u64),
+        None => {
+            crate::scheme::signal::signal_scheme_destroy(id);
+            Ok(-(24_i64) as u64) // -EMFILE
+        }
+    }
 }
 
 /// inotify_init() / inotify_init1(flags) → fd
@@ -5595,33 +5883,97 @@ fn sys_memfd_create(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 /// sys_execve(pathname, argv, envp) → -errno
 /// Replaces the current process with a new executable.
 fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    // Log before any usercopy so a hung path/argv/envp read is still visible.
+    println!(
+        "[execve] enter pid={} path_ptr={:#x} argv={:#x} envp={:#x}",
+        ctx.process.pid.0, ctx.args[0], ctx.args[1], ctx.args[2]
+    );
+    let path_buf_early = crate::abi::usercopy::read_user_string(ctx.args[0], 4096).ok();
+    let path_hint = path_buf_early
+        .as_ref()
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .unwrap_or("?");
+    println!("[execve] path pid={} path={}", ctx.process.pid.0, path_hint);
     if !ctx
         .process
         .capabilities
         .has_permission(ResourceKind::ProcessCreate, false, false)
     {
+        println!(
+            "[execve] EPERM ProcessCreate pid={} path={}",
+            ctx.process.pid.0, path_hint
+        );
+        return Ok(-(1_i64) as u64); // -EPERM
+    }
+    // The image is read through read_raw_all(), which bypasses VFS capability
+    // checks; enforce the File read right at this boundary.
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::File, false, false)
+    {
+        println!(
+            "[execve] EPERM File pid={} path={}",
+            ctx.process.pid.0, path_hint
+        );
         return Ok(-(1_i64) as u64); // -EPERM
     }
 
-    let path_buf = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
-        .map_err(|_| AbiError::Other("EFAULT"))?;
-    if path_buf.is_empty() {
-        return Ok(-(14_i64) as u64); // -EFAULT
-    }
-    let path_str = core::str::from_utf8(&path_buf).unwrap_or("");
+    let path_buf = match path_buf_early {
+        Some(b) if !b.is_empty() => b,
+        _ => {
+            println!("[execve] EFAULT path pid={}", ctx.process.pid.0);
+            return Ok(-(14_i64) as u64); // -EFAULT
+        }
+    };
+    let path_raw = core::str::from_utf8(&path_buf).unwrap_or("");
+    // Same FHS→FAT map as open(): panel launchers exec `/usr/local/bin/...`
+    // while the image lives under `/fat/usr/...` (terminal click was ENOENT).
+    let path_mapped;
+    let path_str: &str = if let Some(rest) = path_raw
+        .strip_prefix("/usr/")
+        .or_else(|| path_raw.strip_prefix("/etc/"))
+        .or_else(|| path_raw.strip_prefix("/var/"))
+    {
+        let prefix = &path_raw[1..5]; // "usr/", "etc/", "var/"
+        path_mapped = alloc::format!("/fat/{}{}", prefix, rest);
+        path_mapped.as_str()
+    } else {
+        path_raw
+    };
 
     // Parse argv/envp pointer vectors from userspace.
-    let argv_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[1])
-        .map_err(|_| AbiError::Other("EFAULT"))?;
-    let envp_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[2])
-        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let argv_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[1]).map_err(|_| {
+        println!(
+            "[execve] EFAULT argv pid={} path={}",
+            ctx.process.pid.0, path_str
+        );
+        AbiError::Other("EFAULT")
+    })?;
+    let envp_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[2]).map_err(|_| {
+        println!(
+            "[execve] EFAULT envp pid={} path={}",
+            ctx.process.pid.0, path_str
+        );
+        AbiError::Other("EFAULT")
+    })?;
 
     // Read the full binary — busybox/musl statics are ~1-2 MB, far beyond
     // any fixed stack buffer.
     let buf = match crate::fs::vfs::VFS.read().read_raw_all(path_str) {
         Ok(b) if !b.is_empty() => b,
-        Ok(_) => return Ok((-8_i64) as u64), // -ENOEXEC
+        Ok(_) => {
+            println!(
+                "[execve] ENOEXEC empty pid={} path={}",
+                ctx.process.pid.0, path_str
+            );
+            return Ok((-8_i64) as u64); // -ENOEXEC
+        }
         Err(e) => {
+            println!(
+                "[execve] read fail pid={} path={} err={:?}",
+                ctx.process.pid.0, path_str, e
+            );
             return Ok((crate::abi::syscall::abi_error_to_errno(&e) as i64).wrapping_neg() as u64);
         }
     };
@@ -5634,14 +5986,28 @@ fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let envp_refs: alloc::vec::Vec<&[u8]> = envp_vec.iter().map(|a| a.as_slice()).collect();
 
     let pid = ctx.process.pid;
+    println!("[execve] pid={} path={}", pid.0, path_str);
     match crate::process::scheduler::exec_process(pid, path_str, &buf, &argv_refs, &envp_refs) {
-        Ok(()) => Ok(0),
-        Err("exec: page table allocation failed") => Ok((-12_i64) as u64), // -ENOMEM
+        Ok(()) => {
+            println!("[execve] ok pid={} path={}", pid.0, path_str);
+            Ok(0)
+        }
+        Err("exec: page table allocation failed") => {
+            println!("[execve] ENOMEM pid={} path={}", pid.0, path_str);
+            Ok((-12_i64) as u64) // -ENOMEM
+        }
         Err("exec: unrecognized binary format" | "exec: ELF load failed") => {
+            println!("[execve] ENOEXEC pid={} path={}", pid.0, path_str);
             Ok((-8_i64) as u64) // -ENOEXEC
         }
-        Err("exec: process not found") => Ok((-3_i64) as u64), // -ESRCH
-        Err(_) => Ok((-5_i64) as u64),                         // -EIO
+        Err("exec: process not found") => {
+            println!("[execve] ESRCH pid={} path={}", pid.0, path_str);
+            Ok((-3_i64) as u64) // -ESRCH
+        }
+        Err(e) => {
+            println!("[execve] fail pid={} path={} err={}", pid.0, path_str, e);
+            Ok((-5_i64) as u64) // -EIO
+        }
     }
 }
 
@@ -5868,6 +6234,12 @@ fn sys_recvmsg(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     };
     let avail = entry.rx_buf.len() - entry.rx_pos;
     if avail == 0 && entry.rx_fds.is_empty() {
+        // The peer having closed is EOF, not an error: the reader must be able
+        // to observe the disconnect and shut down cleanly. Otherwise EAGAIN,
+        // since a spurious 0-byte read makes libwayland tear the client down.
+        if entry.paired.is_none() {
+            return Ok(0);
+        }
         return Ok((-11_i64) as u64);
     }
 
@@ -5900,8 +6272,10 @@ fn sys_recvmsg(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         remaining -= to_read;
         total_read += to_read;
     }
-    if entry.rx_pos >= entry.rx_buf.len() {
-        entry.rx_buf.clear();
+    // See sys_recvfrom: compaction keeps `rx_buf.len()` a true measure of
+    // unconsumed data, which the Wayland server's back-pressure relies on.
+    if entry.rx_pos > 0 {
+        entry.rx_buf.drain(..entry.rx_pos);
         entry.rx_pos = 0;
     }
 

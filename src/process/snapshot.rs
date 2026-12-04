@@ -96,15 +96,19 @@ impl SnapshotManager {
     pub fn load(pid: u64, proc: &mut Process) -> bool {
         let path = alloc::format!("/fat/snapshots/{}.snap", pid);
 
-        let vfs = VFS.read();
-        let compressed = match vfs.read_raw_all(&path) {
-            Ok(data) => data,
-            Err(e) => {
-                crate::println!("[Snapshot] Failed to read {}: {:?}", path, e);
-                return false;
+        // Scoped: the early return below would otherwise leak this read guard,
+        // permanently starving every VFS writer (spin::RwLock has no reader
+        // reclamation) and hanging file creation.
+        let compressed = {
+            let vfs = crate::fs::vfs::VFS.read();
+            match vfs.read_raw_all(&path) {
+                Ok(data) => data,
+                Err(e) => {
+                    crate::println!("[Snapshot] Failed to read {}: {:?}", path, e);
+                    return false;
+                }
             }
         };
-        drop(vfs);
 
         // lz4_flex stores original_size in the prepended header, so pass 0
         if let Some(snapshot) =
@@ -131,7 +135,7 @@ impl SnapshotManager {
     /// List all saved snapshots in /fat/snapshots/
     pub fn list() -> Vec<u64> {
         let mut pids = Vec::new();
-        let vfs = VFS.read();
+        let vfs = crate::fs::vfs::VFS.read();
         let entries = vfs.list_dir("/fat/snapshots");
         for entry in entries {
             // list_dir returns full paths like "/fat/snapshots/42.snap"
@@ -359,7 +363,7 @@ fn persistent_file(path: &[u8]) -> bool {
     // Other mounts may be volatile, and pseudo-files cannot be reopened as files.
     path.starts_with("/fat/")
         && crate::fs::normalize_path(path) == path
-        && VFS.read().file_type(path) == Some(crate::fs::FileType::Regular)
+        && crate::fs::vfs::VFS.read().file_type(path) == Some(crate::fs::FileType::Regular)
 }
 
 impl Snapshotable for Process {

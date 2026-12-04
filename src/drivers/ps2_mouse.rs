@@ -10,9 +10,10 @@ use x86_64::instructions::port::Port;
 /// them to `orbclient::MouseEvent` unchanged — no HID 0..65535 scaling.
 /// TODO: read dynamically from the framebuffer driver if multi-resolution
 /// support is added.
-const SCREEN_W: i32 = 1280;
-const SCREEN_H: i32 = 960;
-const MOUSE_GAIN: i32 = 1;
+const SCREEN_W: i32 = 800;
+const SCREEN_H: i32 = 600;
+// TCG + soft overlay lag makes 1:1 feel sticky; 3× keeps aim usable.
+const MOUSE_GAIN: i32 = 3;
 
 static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState::new());
 
@@ -68,11 +69,21 @@ pub fn init() {
         wait_write();
         port_64.write(0xA8);
 
-        // Enable interrupts
+        // Enable interrupts. Always OR mouse IRQ (bit1). For DRM/Orbital,
+        // also force keyboard IRQ (bit0): a timed-out 0x20 read can return 0
+        // and clear bit0 that keyboard::init just set, leaving QMP keys
+        // stuck in the i8042 buffer with no IRQ1 (wterm34/35: clicks OK,
+        // 0 [wterm] key / kbd_focus).
         wait_write();
         port_64.write(0x20);
         wait_read();
-        let status = (port_60.read() | 2) & !0x20;
+        let mut status = (port_60.read() | 2) & !0x20;
+        if cfg!(feature = "orbital")
+            || cfg!(feature = "you-shell-checkpoint")
+            || cfg!(feature = "drm")
+        {
+            status |= 0x01;
+        }
         wait_write();
         port_64.write(0x60);
         wait_write();
@@ -93,6 +104,25 @@ pub fn init() {
         crate::println!(" ~ PS/2 Mouse ........................... ready");
     } else {
         crate::println!(" ~ PS/2 Mouse ........................... not detected");
+    }
+
+    // Prove final i8042 config after mouse init (bit0=IRQ1, bit1=IRQ12).
+    #[cfg(feature = "drm")]
+    {
+        let mut port_64 = Port::<u8>::new(0x64);
+        let mut port_60 = Port::<u8>::new(0x60);
+        unsafe {
+            wait_write();
+            port_64.write(0x20);
+            wait_read();
+            let cfg = port_60.read();
+            crate::println!(
+                "[i8042] cfg=0x{:02x} irq1={} irq12={}",
+                cfg,
+                cfg & 1,
+                (cfg >> 1) & 1
+            );
+        }
     }
 }
 
@@ -142,6 +172,9 @@ pub fn apply_usb_report(buttons: u8, dx: i8, dy: i8) {
     let dy = (dy as i32).saturating_mul(MOUSE_GAIN);
     state.x = state.x.saturating_add(dx).clamp(0, SCREEN_W - 1);
     state.y = state.y.saturating_add(dy).clamp(0, SCREEN_H - 1);
+    drop(state);
+    #[cfg(feature = "drm")]
+    crate::drivers::drm::sync_pointer_overlay();
 }
 fn mouse_read() -> u8 {
     let mut port = Port::<u8>::new(0x60);
@@ -152,9 +185,11 @@ fn mouse_read() -> u8 {
 /// Called from the keyboard/mouse interrupt handler
 pub fn on_interrupt() {
     let mut port_64 = Port::<u8>::new(0x64);
-    // IRQ12 only fires for mouse data; the old 0x21 mask required the
-    // keyboard-data bit (0x20) and silently dropped every mouse packet.
-    if (unsafe { port_64.read() } & 0x01) == 0 {
+    // Drain only auxiliary (mouse) bytes. Status bit0=OBF, bit5=AUX.
+    // Consuming a keyboard byte here (AUX clear) drops QMP keys without
+    // a [KBD] log — seen after REL floods in wterm36 (clicks OK, 0 keys).
+    let status = unsafe { port_64.read() };
+    if status & 0x01 == 0 || status & 0x20 == 0 {
         return;
     }
     let mut port = Port::<u8>::new(0x60);
@@ -207,6 +242,10 @@ pub fn on_interrupt() {
             if btn_mask != old_btn_mask {
                 crate::scheme::input_bridge::push_mouse_button_event(btn_mask);
             }
+            drop(state);
+            #[cfg(feature = "drm")]
+            crate::drivers::drm::sync_pointer_overlay();
+            return;
         }
         _ => state.cycle = 0,
     }

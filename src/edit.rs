@@ -140,7 +140,7 @@ impl Editor {
         ed.path[..n].copy_from_slice(&bytes[..n]);
         ed.path_len = n;
         let mut tmp = [0u8; 65536];
-        if let Ok(n) = VFS.read().read_raw(path, &mut tmp, 0) {
+        if let Ok(n) = crate::fs::vfs::VFS.read().read_raw(path, &mut tmp, 0) {
             ed.buf = tmp[..n].to_vec();
         }
         ed.build_lines();

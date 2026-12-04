@@ -68,6 +68,15 @@ impl ZiqaFs {
         {
             return Err(AbiError::Other("Invalid ZiqaFS block geometry"));
         }
+
+        // Crash recovery: the WAL is useless unless it is actually replayed
+        // before the filesystem is exposed. Entry application is idempotent
+        // (inode/bitmap patches), so a clean mount is a no-op.
+        let replayed = journal::journal_replay(&*device);
+        if replayed != 0 {
+            crate::println!("[ZiqaFS] Replayed {} journal entries on mount", replayed);
+        }
+
         Ok(Arc::new(spin::Mutex::new(Self { device, sb })))
     }
 

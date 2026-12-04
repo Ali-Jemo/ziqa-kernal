@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::registers::control::{Cr4, Cr4Flags};
 
 static SMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ENABLED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Return one hardware-generated CSPRNG word, or None if RDRAND is absent or
 /// remains unavailable. Virtual machines must expose a trustworthy RDRAND.
@@ -80,9 +81,9 @@ pub fn init() -> CpuFeatures {
         cr4 |= Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION;
         enabled |= CpuFeatures::SMEP;
     }
-    // ponytail: SMAP left off because usercopy/DRM/futex lack complete AC bracket coverage.
-    // SMEP + UMIP fully protect kernel execution and descriptor leaks without AC hazards.
-    if false && (ebx & CPUID_LEAF7_EBX_SMAP != 0) {
+    // SMAP is part of the documented threat model: user-page access must be
+    // explicit. All checked usercopy paths already go through with_user_access.
+    if ebx & CPUID_LEAF7_EBX_SMAP != 0 {
         cr4 |= Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION;
         enabled |= CpuFeatures::SMAP;
     }
@@ -99,7 +100,13 @@ pub fn init() -> CpuFeatures {
         Cr4::write(cr4);
     }
     SMAP_ACTIVE.store(enabled.contains(CpuFeatures::SMAP), Ordering::Relaxed);
+    ENABLED.store(enabled.0, Ordering::Relaxed);
     enabled
+}
+
+/// Bitmask returned by the last [`init`] call.
+pub fn enabled() -> CpuFeatures {
+    CpuFeatures(ENABLED.load(Ordering::Relaxed))
 }
 
 /// Verify that the features we tried to enable are actually set in CR4.
@@ -158,7 +165,8 @@ impl core::ops::BitOrAssign for CpuFeatures {
 pub unsafe fn stac() {
     unsafe {
         if SMAP_ACTIVE.load(Ordering::Relaxed) {
-            core::arch::asm!("stac", options(nostack, preserves_flags));
+            // stac/clac modify RFLAGS.AC, so they must not claim preserves_flags.
+            core::arch::asm!("stac", options(nostack));
         }
     }
 }
@@ -168,7 +176,7 @@ pub unsafe fn stac() {
 pub unsafe fn clac() {
     unsafe {
         if SMAP_ACTIVE.load(Ordering::Relaxed) {
-            core::arch::asm!("clac", options(nostack, preserves_flags));
+            core::arch::asm!("clac", options(nostack));
         }
     }
 }

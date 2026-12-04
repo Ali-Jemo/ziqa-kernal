@@ -103,11 +103,11 @@ ensure_rust_src_for_bootimage
  # Build kernel with Orbital embedded so the GUI is available even when
  # the FAT disk is stale or the host-side Orbital rebuild fails.
  echo "Building kernel..."
-cargo build --release --bin ziqa-kernel --no-default-features --features "$KERNEL_FEATURES"
+cargo build --release --bin ziqa-kernel --target x86_64-unknown-none --no-default-features --features "$KERNEL_FEATURES"
  
  # Build bootimage with the same feature set.
  echo "Building bootimage..."
-CARGO_MANIFEST_DIR="$PWD" cargo bootimage --release --bin ziqa-kernel --no-default-features --features "$KERNEL_FEATURES"
+CARGO_MANIFEST_DIR="$PWD" cargo bootimage --release --target x86_64-unknown-none --bin ziqa-kernel --no-default-features --features "$KERNEL_FEATURES"
 
 
 # Create disk image if missing, then refresh the Orbital payload on every run.

@@ -1,183 +1,119 @@
-# ZiqaKernel
+# ZiqaKernel / YOU OS
 
-An experimental bare-metal operating-system kernel for `x86_64` written in Rust and Zig.
+ZiqaKernel is an experimental bare-metal operating-system kernel, primarily
+written in Rust with Zig hot paths. Its main target is `x86_64-unknown-none`.
+YOU OS is the surrounding desktop and userspace exploration. This is research
+software, not a production or security-hardened operating system.
 
-> [!WARNING]
-> **Experimental Sandbox:** Not production-ready. Active architecture lab for exploring OS design.
+## What has actually been exercised
 
-## Quickstart
+On 2026-12-04, a fresh **default-feature release** image built from the local
+working tree booted under headless x86-64 QEMU (512 MiB, VirtIO block and
+network devices). Its serial log reported `[TEST] Results: 80/80 passed` and
+`ZiqaKernel v1.0 ready`; QEMU was stopped after the observation period. This
+demonstrates that boot and the in-kernel tests
+completed in that configuration; it does not prove physical hardware, all
+syscalls, a GUI session, or other architectures. The working tree used for this
+measurement included uncommitted changes and is not necessarily identical to a
+published commit.
 
-```bash
-# Requires: Rust nightly, Zig, QEMU
-make boot && make run
+There are separate experimental display paths: YOU Shell, Orbital, the kernel
+compositor, and Linux-userspace Weston. Weston has prior QEMU bring-up evidence;
+Hyprland and Omarchy remain compatibility targets, not a verified working
+Omarchy desktop. See [GUI paths](gui/LIVE_PATH.md).
+
+## Build and run
+
+Prerequisites include Rust nightly with `rust-src`, `llvm-tools-preview`, the
+`x86_64-unknown-none` target, `cargo-bootimage`, Zig, QEMU, and make. Creating a
+FAT image also requires `parted`, `mkfs.vfat`, and mtools. The toolchain is
+specified in `rust-toolchain.toml`. On systems where distro Cargo shadows rustup:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+make build       # debug kernel ELF
+make boot        # bootable debug image
+make run         # headless QEMU with serial console
 ```
 
-## Project Status
+**Shared-host warning:** `make run`, `make run-gui`, `make run-headless`, and
+`make run-vnc` run `pkill -9 qemu-system-x86_64`; they can kill unrelated QEMU
+instances. `make fat-disk` deletes and recreates `disk.img`; `make run-gui`
+refreshes its contents. Preserve your disk and run QEMU with private image
+copies when other work is active. `make clean` removes the entire `target/`
+build directory.
 
-![Rust Nightly](https://img.shields.io/badge/rust-nightly-orange?logo=rust)
-![Zig](https://img.shields.io/badge/zig-★-gold?logo=zig)
-![x86_64](https://img.shields.io/badge/arch-x86__64-purple)
-![License](https://img.shields.io/badge/license-MIT-blue)
+The `full` feature set is enabled by default and includes Zig hot paths, but
+not Orbital. To actually select the smaller development feature set, disable
+defaults:
 
-## Features
-
-- **Pluggable ABI:** Supports Linux and WASM ABI plugins.
-- **Capability-based Security:** Resource access managed via capabilities.
-- **Hybrid Architecture:** Rust kernel with Zig hot paths for performance.
-- **VFS System:** URL-based scheme resource system (Redox-inspired).
-- **Orbital GUI Compositor:** Full windowing system with TSC-based 60 Hz frame pacing.
-- **Visual Effects:** CRT scanline and vignette effects (toggle via Super+1 / Super+2).
-- **Performance Profiler:** Built-in per-frame instrumentation for compositor performance analysis.
-
-## Architecture Highlights
-
-ZiqaKernel is a bare-metal OS designed for flexibility:
-
-- **Target:** Built for `x86_64-unknown-none`.
-- **Hybrid:** Rust core with Zig hot paths (e.g., blitter).
-- **Boot:** Booted via `bootimage` and QEMU.
-- **Memory:** Custom memory management with page-table and heap abstractions.
-
-For deep dives, see `conductor/docs/ARCHITECTURE_TARGET.md`.
-
-## Getting Started
-
-### Prerequisites
-- **Rust:** Nightly toolchain
-- **Zig:** Compiler
-- **Build Tools:** QEMU, `make`, standard Unix utilities
-
-### Build & Run
-```bash
-# Core Build
-make build     # Debug build
-make boot      # Generate bootable image
-make run       # Execute in QEMU (serial console)
-
-# Testing & Graphics
-make run-gui   # QEMU with GTK display
-make test      # Run project-wide cargo tests
-make clean     # Clean build artifacts
+```sh
+cargo check --target x86_64-unknown-none --bin ziqa-kernel \
+  --no-default-features --features fast-dev
 ```
 
-## Testing & Benchmarking
+`make run-gui` builds Orbital and needs additional Redox build tools; it does
+not start YOU Shell. Feature definitions are authoritative in
+[`Cargo.toml`](Cargo.toml). For profiles and build options see
+[build configuration](BUILD_OPTIMIZATION.md).
 
-The kernel includes a robust test suite and benchmarking support.
+## Testing
 
-```bash
-# Run all unit and integration tests
-make test
-
-# Boot QEMU, run a static-musl binary from a FAT image, assert its marker
-make ul-test
-
-# Same, but through a real PT_INTERP + dynamic loader (Alpine ld-musl)
-UL_MODE=dynamic make ul-test
-
-# Run any program name/args: UL_BIN_PATH=./bash UL_BIN_NAME=bash \
-#   UL_CMD="bash -c 'echo hello'" make ul-test
-
-# Build with performance benchmarks enabled
-cargo build --features perf-benchmarks
+```sh
+make test             # release image; boot-time self-test summary
+make ul-test          # run one Linux userspace program from a FAT image
+make ul-probe         # Linux ABI probe suite
+make wayland-smoke    # experimental Wayland client/compositor smoke test
 ```
 
-`ul-test` is a headless acceptance harness: it builds the `ul-test` kernel
-feature (no interactive shell), injects the binary into a FAT image, boots
-QEMU, and fails unless the program prints `ULPASS` on the serial console.
+These harnesses have different feature sets and prerequisites; a passing boot
+self-test is not equivalent to passing userspace or graphics tests. See
+[userspace probes](userspace/probes/README.md); `docs/TESTING.md` describes
+additional harnesses when present in the local working tree.
+Several harnesses build into the same default target directory or manipulate
+disk images; isolate artifacts before concurrent runs.
 
-## Development Environment
+## Source map
 
-The repository includes a `Dockerfile` for a consistent build environment:
+- `src/`: kernel initialization, architecture, memory, scheduling, ABIs,
+  drivers, filesystems, IPC, and optional in-kernel Wayland server.
+- `src/zig/`: freestanding Zig routines linked when `zig-hotpaths` is enabled.
+- `gui/`: YOU Shell and Orbital sources; these are different display stacks.
+- `userspace/` and `scripts/`: guest programs, probes, and QEMU harnesses.
+- `conductor/` and `docs/`: design, ABI, build and testing documentation.
 
-```bash
-docker compose run dev
-```
+The kernel registers Linux, Redox and ZiqaNative ABI plugins; WASM is
+feature-gated. ABI routing or a driver implementation is not a claim of full
+Linux/Redox compatibility or a complete hardware driver. Scheme resources,
+capability checks, shared-memory IPC, VFS filesystems, and scheduler/memory
+facilities are experimental and require the relevant path to be tested.
 
-## Code Intelligence
+## Important limitations
 
-This project uses **GitNexus** and **Graphify** for codebase navigation and impact analysis. If index files appear stale, rebuild them:
-
-```bash
-# Update GitNexus index
-node .gitnexus/run.cjs analyze
-
-# Update Graphify graph
-graphify update .
-```
-
-## Cargo Features
-
-The kernel provides several features for customization. The `default` feature set is `full`.
-
-| Feature | Description |
-| :--- | :--- |
-| `full` | Enables all features (default). |
-| `fast-dev` | Lightweight build (shell, vfs). |
-| `net` | Enables networking stack (`smoltcp`). |
-| `ebpf` | Enables eBPF VM support. |
-| `wasm` | Enables WebAssembly ABI support. |
-| `games` | Includes demo games. |
-| `orbital` | Includes Orbital GUI compositor. |
-
-## Project Structure
-
-| Directory | Description |
-| :--- | :--- |
-| `src/` | Kernel source (Rust) |
-| `gui/` | Orbital compositor (Zig) |
-| `userspace/` | Test binaries and utilities |
-| `conductor/` | Architecture specs and roadmaps |
-
-## Troubleshooting
-
-- **Host-side crates (e.g. `fluxfont`, `orbclient`, `orbfont`):** Built for the host target; use `cargo build`/`cargo test` from the crate's directory (no extra flags needed). Kernel builds use `--target x86_64-unknown-none` via `make` or `.cargo/config.toml`'s per-target rustflags.
-- **QEMU locks:** If `make run` fails with write-lock errors, run `make kill-qemu` to clear zombie processes.
-- **Disk images:** If disk operations fail, run `make clean` and `make fat-disk` to rebuild the FAT32 disk image.
-
-## Known Limitations
-
-- **Frame pacing:** Busy-spin used for precise 60 Hz timing when APIC timer granularity limits `thread::sleep()` resolution.
-- **Experimental ABI:** Syscall implementations are incomplete and subject to change.
-- **Hardware Support:** Driver support is limited to essential QEMU-emulated hardware.
-- **Stability:** The kernel is not hardened; expect panics during advanced feature testing.
+- The system is not a security boundary suitable for untrusted workloads.
+  When hardware RDRAND is unavailable, the random source falls back to a
+  TSC-seeded SplitMix64 generator that is **not cryptographically secure**.
+- Linux syscall coverage is partial; implemented handlers may have missing
+  semantics or stubs. The WASM interpreter runs in kernel space.
+- USB, audio, graphics, networking, SMP and non-x86 targets must not be assumed
+  complete merely because code or device probes exist. Runtime support depends
+  on the exact feature set and environment.
+- The kernel heap occupies the low canonical half; `mmap` explicitly rejects
+  overlapping it, but isolation and memory safety still need further audit.
+- LZ4 page compression and swap/eviction have limitations; an LZ4 store is not
+  proof of memory savings or working swap.
+- The local build used ignored generated inputs and untracked source; a clean
+  checkout must be tested independently before claiming reproducibility.
 
 ## Documentation
 
-Detailed documentation is available in the `conductor/` directory:
-
-- [Architecture Specs](conductor/docs/ARCHITECTURE_TARGET.md)
-- [Syscall ABI](conductor/SYSCALLS.md)
-- [Project Roadmap](conductor/ZIQA_KERNEL_ROADMAP.md)
-- [Changelog](conductor/docs/CHANGELOG.md)
-
-## Contributing
-
-1. **Explore:** Review architecture and design in `conductor/`.
-2. **Build:** Run `make build` and `make test` to ensure environment readiness.
-3. **Verify:** Use `make zig-check` for Zig hot paths and run GitNexus impact analysis before any changes.
-4. **Submit:** Open a pull request for review.
-
-## Reporting Issues
-
-If you encounter bugs, please open a GitHub issue with the following information:
-- A brief description of the issue.
-- Steps to reproduce the problem.
-- Serial logs or error messages (if applicable).
-
-## Security
-
-This is an experimental OS. We do not have a formal security disclosure policy yet. If you find critical vulnerabilities, please open an issue or contact the maintainer directly.
-
-## Community & Support
-
-For questions or discussions, please open a GitHub issue. We appreciate community engagement.
-
-## Acknowledgments
-
-ZiqaKernel incorporates designs and inspiration from the following projects:
-- [Redox OS](https://www.redox-os.org/)
-- [Philipp Oppermann's Blog OS](https://os.phil-opp.com/)
+Start at the [documentation index](docs/index.md), the
+[syscall ABI](conductor/SYSCALLS.md), [memory layout](conductor/docs/MEMORY_LAYOUT.md),
+and [GUI overview](gui/README.md). Roadmaps and historical test reports describe
+plans or past observations, not guarantees about a fresh build.
 
 ## License
 
-MIT
+The package metadata declares `MIT OR Apache-2.0`; individual vendored
+components have their own licenses. Verify the repository's license files and
+component terms before redistribution.

@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 /// - DRM_IOCTL_MODE_CREATE_DUMB/MAP_DUMB/DESTROY_DUMB: dumb buffers
 ///
 /// The device exposes a single virtual CRTC/connector/encoder/plane at
-/// 1920x1080@60. Dumb buffers are backed by memfd pages so mmap works.
+/// 800x600@60 — matching BGA scanout (`framebuffer::init_bga`). Advertising
+/// a larger mode made Weston allocate 1920×1080 FBs while `present()` clipped
+/// to 800×600, so screendumps only ever showed the top-left crop.
 use spin::Mutex;
 
 pub const DRM_DRIVER_NAME: &str = "card0";
@@ -34,7 +36,10 @@ pub mod ioctl {
     pub const GET_CAP2: u32 = 0x640f;
     pub const SET_CLIENT_CAP: u32 = 0x640d;
     pub const AUTH_MAGIC: u32 = 0x6411;
-    pub const WAIT_VBLANK: u32 = 0x643e;
+    // Linux: DRM_IOCTL_WAIT_VBLANK = DRM_IOWR(0x3a, union drm_wait_vblank).
+    // Was wrongly 0x643e (nr 0x3e) so weston's MSC queries hit Unhandled ioctl
+    // 0xc018643a and the repaint loop fell off the vblank path.
+    pub const WAIT_VBLANK: u32 = 0x643a;
     pub const PRIME_HANDLE_TO_FD: u32 = 0x642d;
     pub const PRIME_FD_TO_HANDLE: u32 = 0x642e;
 
@@ -199,11 +204,22 @@ pub struct DrmDevice {
     flip_events_len: usize,
     /// Monotonic vblank/flip sequence counter.
     flip_seq: u32,
+    /// HW cursor overlay (ARGB8888). Blitted onto BGA after each present and
+    /// on MODE_CURSOR MOVE so the pointer stays visible under idle ~0 fps.
+    cursor_argb: [u32; CURSOR_MAX * CURSOR_MAX],
+    cursor_w: u32,
+    cursor_h: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+    cursor_on: bool,
 }
 
 const MAX_FB: usize = 16;
 const MAX_BLOBS: usize = 8;
 const MAX_PROP_VALS: usize = 128;
+const CURSOR_MAX: usize = 64;
+const DRM_MODE_CURSOR_BO: u32 = 1 << 0;
+const DRM_MODE_CURSOR_MOVE: u32 = 1 << 1;
 
 /// A property blob's kernel-side copy of userspace data.
 #[derive(Clone, Copy)]
@@ -319,6 +335,12 @@ const PROP_FORMAT: u32 = 12;
 const PROP_EDID: u32 = 13;
 const PROP_TYPE: u32 = 14;
 const PROP_HPD: u32 = 15;
+/// Weston atomic modeset requires CRTC "ACTIVE"; without it
+/// `crtc_add_prop(ACTIVE, 1)` fails and the commit never reaches FB_ID.
+const PROP_ACTIVE: u32 = 16;
+/// Plane damage hint: blob of `drm_mode_rect` (s32 x1,y1,x2,y2). Weston
+/// only emits FB_DAMAGE_CLIPS when this property is advertised.
+const PROP_FB_DAMAGE_CLIPS: u32 = 17;
 
 /// Static description of one KMS property.
 struct PropDef {
@@ -355,6 +377,13 @@ static PROPS: &[PropDef] = &[
         name: "MODE_ID",
         flags: PROP_BLOB | AT,
         values: &[],
+        enums: &[],
+    },
+    PropDef {
+        id: PROP_ACTIVE,
+        name: "ACTIVE",
+        flags: PROP_RANGE | AT,
+        values: &[0, 1],
         enums: &[],
     },
     PropDef {
@@ -427,12 +456,22 @@ static PROPS: &[PropDef] = &[
         values: &[],
         enums: &[],
     },
+    // `type` is overloaded: connectors use the DRM connector-type bits,
+    // planes use PLANE_TYPE. Weston resolves a plane's type by matching the
+    // value against these enum *names* ("Primary"), so the plane bits must be
+    // present; advertising only the connector entry left the primary plane
+    // unrecognisable and aborted output enable.
     PropDef {
         id: PROP_TYPE,
         name: "type",
         flags: PROP_ENUM | AT | PROP_IMMUTABLE,
         values: &[],
-        enums: &[(15, "Virtual")],
+        enums: &[
+            (0, "Overlay"),
+            (1, "Primary"),
+            (2, "Cursor"),
+            (15, "Virtual"),
+        ],
     },
     PropDef {
         id: PROP_HPD,
@@ -440,6 +479,13 @@ static PROPS: &[PropDef] = &[
         flags: PROP_ENUM | AT,
         values: &[],
         enums: &[(0, "Off"), (1, "On")],
+    },
+    PropDef {
+        id: PROP_FB_DAMAGE_CLIPS,
+        name: "FB_DAMAGE_CLIPS",
+        flags: PROP_BLOB | AT,
+        values: &[],
+        enums: &[],
     },
 ];
 
@@ -464,9 +510,10 @@ fn props_for_obj(obj_type: u32) -> &'static [u32] {
             PROP_CRTC_H,
             PROP_FORMAT,
             PROP_TYPE,
+            PROP_FB_DAMAGE_CLIPS,
         ],
-        OBJ_CRTC => &[PROP_MODE_ID],
-        OBJ_CONNECTOR => &[PROP_CRTC_ID, PROP_MODE_ID, PROP_EDID, PROP_TYPE, PROP_HPD],
+        OBJ_CRTC => &[PROP_MODE_ID, PROP_ACTIVE],
+        OBJ_CONNECTOR => &[PROP_CRTC_ID, PROP_EDID, PROP_TYPE, PROP_HPD],
         _ => &[],
     }
 }
@@ -499,8 +546,9 @@ fn default_prop_value(obj_id: u32, prop_id: u32) -> u64 {
             _ => CONNECTOR_TYPE_VIRTUAL as u64,
         },
         PROP_FORMAT => FMT_XRGB8888 as u64, // 'XR24'
-        PROP_SRC_W | PROP_CRTC_W => 1920,
-        PROP_SRC_H | PROP_CRTC_H => 1080,
+        PROP_SRC_W | PROP_CRTC_W => 800,
+        PROP_SRC_H | PROP_CRTC_H => 600,
+        PROP_ACTIVE => 0,
         _ => 0,
     }
 }
@@ -513,8 +561,8 @@ impl DrmDevice {
             resources: DrmResources {
                 crtc_id: CRTC_ID,
                 connector_id: CONNECTOR_ID,
-                width: 1920,
-                height: 1080,
+                width: 800,
+                height: 600,
             },
             fb_counter: FB_ID_BASE,
             dumb_buffers: [None; MAX_FB],
@@ -530,6 +578,12 @@ impl DrmDevice {
             flip_events: [0u8; 512],
             flip_events_len: 0,
             flip_seq: 0,
+            cursor_argb: [0u32; CURSOR_MAX * CURSOR_MAX],
+            cursor_w: 0,
+            cursor_h: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_on: false,
         }
     }
 
@@ -541,10 +595,12 @@ impl DrmDevice {
         format: DrmFormat,
         vma_addr: u64,
     ) -> Result<FramebufferId, &'static str> {
-        self.create_framebuffer_ex(width, height, format, vma_addr, 0)
+        self.create_framebuffer_ex(width, height, format, vma_addr, 0, 0)
     }
 
     /// Create a framebuffer with an associated GEM/dumb handle.
+    /// `pitch` 0 → derive from width × bpp (callers that know the dumb
+    /// buffer's page-aligned pitch must pass it so present() strides match).
     pub fn create_framebuffer_ex(
         &mut self,
         width: u32,
@@ -552,6 +608,7 @@ impl DrmDevice {
         format: DrmFormat,
         vma_addr: u64,
         gem_handle: u32,
+        pitch: u32,
     ) -> Result<FramebufferId, &'static str> {
         // Find free slot
         let slot = self
@@ -562,12 +619,17 @@ impl DrmDevice {
 
         let id = self.fb_counter;
         self.fb_counter = self.fb_counter.wrapping_add(1);
+        let pitch = if pitch == 0 {
+            width * format.bytes_per_pixel() as u32
+        } else {
+            pitch
+        };
 
         *slot = Some(DrmFramebuffer {
             id,
             width,
             height,
-            pitch: width * format.bytes_per_pixel() as u32,
+            pitch,
             format,
             vma_addr,
             gem_handle,
@@ -623,14 +685,272 @@ impl DrmDevice {
 
     /// Queue a page flip to the given framebuffer
     pub fn queue_page_flip(&mut self, fb_id: FramebufferId) -> Result<bool, &'static str> {
-        // Validate framebuffer exists
-        if self.get_framebuffer(fb_id).is_none() {
+        let Some(fb) = self.get_framebuffer(fb_id).copied() else {
             return Err("Framebuffer not found");
-        }
+        };
 
         self.front_buffer = Some(fb_id);
-        println!("[DRM] Page flipped to framebuffer {}", fb_id);
+        // Present it. Without this the compositor's buffers were allocated and
+        // committed but never reached the scanout memory, so the screen kept
+        // showing whatever the kernel last drew.
+        self.present(&fb);
         Ok(true)
+    }
+
+    /// Copy a rectangle of a committed framebuffer into BGA scanout.
+    ///
+    /// `x0,y0` inclusive, `x1,y1` exclusive, in framebuffer pixel coords.
+    /// Clamped to the smaller of (fb geometry, physical display).
+    fn blit_region(&mut self, fb: &DrmFramebuffer, x0: usize, y0: usize, x1: usize, y1: usize) {
+        // `get_bga_fb_info` returns (virt_addr, width, height, bpp) — same
+        // contract the in-kernel compositor uses. Do NOT add phys_offset again,
+        // and do NOT treat bpp as bytes-per-scanline.
+        let Some((fb_virt, disp_w, disp_h, bpp)) = crate::drivers::framebuffer::get_bga_fb_info()
+        else {
+            return;
+        };
+        if fb_virt == 0 || bpp == 0 {
+            return;
+        }
+        let Some(memfd_id) = self.dumb_memfd(fb.gem_handle) else {
+            return;
+        };
+
+        let bytes_pp = (bpp as usize) / 8;
+        if bytes_pp == 0 {
+            return;
+        }
+        let x0 = x0.min(fb.width as usize).min(disp_w as usize);
+        let y0 = y0.min(fb.height as usize).min(disp_h as usize);
+        let x1 = x1.min(fb.width as usize).min(disp_w as usize);
+        let y1 = y1.min(fb.height as usize).min(disp_h as usize);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        let cols = (x1 - x0) * bytes_pp;
+        let x0b = x0 * bytes_pp;
+        let dst_base = fb_virt as *mut u8;
+        let src_pitch = fb.pitch as usize;
+        let dst_pitch = (disp_w as usize) * bytes_pp;
+
+        // Strided memfd→scanout: one lock per strip, only `cols` bytes/row
+        // (skips page-aligned dumb pitch padding). No intermediate strip buf.
+        // Batch rows so we don't hold MEMFDS across a full 600-line blit.
+        const STRIP: usize = 480;
+        let mut y = y0;
+        while y < y1 {
+            let n = (y1 - y).min(STRIP);
+            let dst = unsafe { dst_base.add(y * dst_pitch + x0b) };
+            if unsafe {
+                crate::ipc::memfd::copy_strided(
+                    memfd_id,
+                    y * src_pitch + x0b,
+                    src_pitch,
+                    cols,
+                    n,
+                    dst,
+                    dst_pitch,
+                )
+            }
+            .is_err()
+            {
+                break;
+            }
+            y += n;
+        }
+    }
+
+    /// FPS sample + soft cursor after a present (full or damage).
+    fn finish_present(&self, fb: &DrmFramebuffer) {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        // ponytail: 2s FPS sample with tenths (integer 0 hid ~0.7–3 fps).
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+        let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = crate::timer::uptime_ms();
+        let last = LAST_MS.load(Ordering::Relaxed);
+        if last == 0 {
+            LAST_MS.store(now, Ordering::Relaxed);
+            println!("[DRM] present first frame {}x{}", fb.width, fb.height);
+        } else if now.saturating_sub(last) >= 2000 {
+            let dt = now.saturating_sub(last).max(1);
+            let fps10 = (n.saturating_mul(10_000)) / dt;
+            let full = PRESENT_FULL_COUNT.swap(0, Ordering::Relaxed);
+            let dmg = PRESENT_DAMAGE_COUNT.swap(0, Ordering::Relaxed);
+            LAST_MS.store(now, Ordering::Relaxed);
+            FRAMES.store(0, Ordering::Relaxed);
+            println!(
+                "[DRM] present ~{}.{} fps ({} frames / {} ms) full={} dmg={}",
+                fps10 / 10,
+                fps10 % 10,
+                n,
+                dt,
+                full,
+                dmg
+            );
+        }
+        // Re-save underlay from post-blit scanout and draw one arrow.
+        // (Clearing live without restore left ghost trails on damage presents.)
+        sync_pointer_overlay();
+    }
+
+    /// Erase soft cursor via saved underlay before a scanout rewrite.
+    fn erase_soft_cursor() {
+        let mut soft = SOFT_CURSOR.lock();
+        if !soft.live {
+            return;
+        }
+        let Some((fb_virt, disp_w, disp_h, bpp)) = crate::drivers::framebuffer::get_bga_fb_info()
+        else {
+            soft.live = false;
+            return;
+        };
+        if fb_virt == 0 || bpp < 32 {
+            soft.live = false;
+            return;
+        }
+        let pitch = (disp_w as usize) * ((bpp as usize) / 8);
+        let base = fb_virt as *mut u8;
+        let dw = disp_w as i32;
+        let dh = disp_h as i32;
+        for cy in 0..SOFT_CUR_H {
+            for cx in 0..SOFT_CUR_W {
+                let x = soft.x + cx as i32;
+                let y = soft.y + cy as i32;
+                if x < 0 || y < 0 || x >= dw || y >= dh {
+                    continue;
+                }
+                let off = (y as usize) * pitch + (x as usize) * 4;
+                let pix = soft.under[cy * SOFT_CUR_W + cx];
+                unsafe {
+                    core::ptr::write_unaligned(base.add(off) as *mut u32, pix);
+                }
+            }
+        }
+        soft.live = false;
+    }
+
+    /// Copy a committed framebuffer into the display's scanout memory.
+    fn present(&mut self, fb: &DrmFramebuffer) {
+        use core::sync::atomic::Ordering;
+        PRESENT_FULL_COUNT.fetch_add(1, Ordering::Relaxed);
+        Self::erase_soft_cursor();
+        self.blit_region(fb, 0, 0, fb.width as usize, fb.height as usize);
+        self.finish_present(fb);
+    }
+
+    /// Present only the given damage rectangles (`drm_mode_rect` coords:
+    /// x1,y1 inclusive; x2,y2 exclusive). Empty/invalid damage → full blit.
+    pub fn present_damage(
+        &mut self,
+        fb_id: FramebufferId,
+        rects: &[(i32, i32, i32, i32)],
+    ) -> Result<(), &'static str> {
+        use core::sync::atomic::Ordering;
+        let Some(fb) = self.get_framebuffer(fb_id).copied() else {
+            return Err("Framebuffer not found");
+        };
+        self.front_buffer = Some(fb_id);
+        PRESENT_DAMAGE_COUNT.fetch_add(1, Ordering::Relaxed);
+        Self::erase_soft_cursor();
+        let mut any = false;
+        for &(rx1, ry1, rx2, ry2) in rects {
+            let x0 = rx1.max(0) as usize;
+            let y0 = ry1.max(0) as usize;
+            let x1 = rx2.max(0) as usize;
+            let y1 = ry2.max(0) as usize;
+            if x1 > x0 && y1 > y0 {
+                self.blit_region(&fb, x0, y0, x1, y1);
+                any = true;
+            }
+        }
+        if !any {
+            self.blit_region(&fb, 0, 0, fb.width as usize, fb.height as usize);
+        }
+        self.finish_present(&fb);
+        Ok(())
+    }
+
+    /// Composite HW cursor image (if loaded) or fall back via paint_pointer_on_scanout.
+    fn blit_cursor_to_scanout(&self) {
+        paint_pointer_on_scanout(self);
+    }
+
+    /// MODE_CURSOR / MODE_CURSOR2 — load BO and/or move, then blit.
+    fn handle_cursor_ioctl(&mut self, uaddr: u64, is_cursor2: bool) -> Result<(), &'static str> {
+        let need = if is_cursor2 { 36 } else { 28 };
+        verify_ro(uaddr, need)?;
+        let flags = read_u32(uaddr, 0)?;
+        let _crtc = read_u32(uaddr, 4)?;
+        let x = read_u32(uaddr, 8)? as i32;
+        let y = read_u32(uaddr, 12)? as i32;
+        let width = read_u32(uaddr, 16)?;
+        let height = read_u32(uaddr, 20)?;
+        let handle = read_u32(uaddr, 24)?;
+        let _hot_x = if is_cursor2 {
+            read_u32(uaddr, 28)? as i32
+        } else {
+            0
+        };
+        let _hot_y = if is_cursor2 {
+            read_u32(uaddr, 32)? as i32
+        } else {
+            0
+        };
+
+        if flags & DRM_MODE_CURSOR_BO != 0 {
+            if handle == 0 || width == 0 || height == 0 {
+                self.cursor_on = false;
+                self.cursor_w = 0;
+                self.cursor_h = 0;
+            } else {
+                let w = (width as usize).min(CURSOR_MAX);
+                let h = (height as usize).min(CURSOR_MAX);
+                let Some(memfd_id) = self.dumb_memfd(handle) else {
+                    return Err("EINVAL: cursor handle");
+                };
+                let pitch = w * 4;
+                let nbytes = h * pitch;
+                let mut buf = alloc::vec![0u8; nbytes];
+                if crate::ipc::memfd::read_into(memfd_id, 0, &mut buf).is_err() {
+                    return Err("EIO: cursor read");
+                }
+                self.cursor_argb = [0u32; CURSOR_MAX * CURSOR_MAX];
+                for row in 0..h {
+                    for col in 0..w {
+                        let o = row * pitch + col * 4;
+                        let pix = u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+                        self.cursor_argb[row * CURSOR_MAX + col] = pix;
+                    }
+                }
+                self.cursor_w = w as u32;
+                self.cursor_h = h as u32;
+                self.cursor_on = true;
+            }
+        }
+        if flags & DRM_MODE_CURSOR_MOVE != 0 || flags & DRM_MODE_CURSOR_BO != 0 {
+            self.cursor_x = x;
+            self.cursor_y = y;
+        }
+        {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                println!(
+                    "[DRM] cursor ioctl flags={:#x} {}x{} at {},{} on={}",
+                    flags,
+                    self.cursor_w,
+                    self.cursor_h,
+                    self.cursor_x,
+                    self.cursor_y,
+                    self.cursor_on as u8
+                );
+            }
+        }
+        self.blit_cursor_to_scanout();
+        Ok(())
     }
 
     /// Get display resources
@@ -648,8 +968,8 @@ impl DrmDevice {
             cap::DRM_CAP_PRIME => prime_cap::DRM_PRIME_CAP_IMPORT | prime_cap::DRM_PRIME_CAP_EXPORT,
             cap::DRM_CAP_TIMESTAMP_MONOTONIC => 1,
             cap::DRM_CAP_ASYNC_PAGE_FLIP => 0,
-            cap::DRM_CAP_CURSOR_WIDTH => 256,
-            cap::DRM_CAP_CURSOR_HEIGHT => 256,
+            cap::DRM_CAP_CURSOR_WIDTH => CURSOR_MAX as u64,
+            cap::DRM_CAP_CURSOR_HEIGHT => CURSOR_MAX as u64,
             cap::DRM_CAP_ADDFB2_MODIFIERS => 0,
             cap::DRM_CAP_PAGE_FLIP_TARGET => 0,
             cap::DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
@@ -871,24 +1191,32 @@ impl DrmDevice {
         self.flip_events_len
     }
 
-    /// Queue a DRM_EVENT_FLIP_COMPLETE drm_event_vblank (32 bytes) carrying
-    /// `user_data` from the atomic/page-flip request.
+    /// Queue a 32-byte `struct drm_event_vblank` (`type` = FLIP_COMPLETE).
     pub fn queue_flip_event(&mut self, user_data: u64) {
-        const EV_VBLANK: u32 = 32; // sizeof(struct drm_event_vblank)
-        const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
-        if self.flip_events_len + EV_VBLANK as usize > self.flip_events.len() {
+        self.queue_drm_vblank_event(0x02, user_data);
+    }
+
+    /// Queue a 32-byte `struct drm_event_vblank` (`type` = VBLANK) for
+    /// `DRM_IOCTL_WAIT_VBLANK` with `DRM_VBLANK_EVENT`.
+    pub fn queue_vblank_event(&mut self, user_data: u64) {
+        self.queue_drm_vblank_event(0x01, user_data);
+    }
+
+    fn queue_drm_vblank_event(&mut self, ev_type: u32, user_data: u64) {
+        const EV_LEN: u32 = 32; // sizeof(struct drm_event_vblank)
+        if self.flip_events_len + EV_LEN as usize > self.flip_events.len() {
             return; // queue full — drop rather than corrupt
         }
         self.flip_seq = self.flip_seq.wrapping_add(1);
         let ms = crate::timer::uptime_ms();
         let mut ev = [0u8; 32];
-        ev[0..4].copy_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_ne_bytes()); // type
-        ev[4..8].copy_from_slice(&(EV_VBLANK as u32).to_ne_bytes()); // length
-        ev[8..16].copy_from_slice(&user_data.to_ne_bytes()); // user_data
-        ev[16..20].copy_from_slice(&((ms / 1000) as u32).to_ne_bytes()); // tv_sec
-        ev[20..24].copy_from_slice(&(((ms % 1000) * 1000) as u32).to_ne_bytes()); // tv_usec
-        ev[24..28].copy_from_slice(&self.flip_seq.to_ne_bytes()); // sequence
-        ev[28..32].copy_from_slice(&CRTC_ID.to_ne_bytes()); // crtc_id
+        ev[0..4].copy_from_slice(&ev_type.to_ne_bytes());
+        ev[4..8].copy_from_slice(&EV_LEN.to_ne_bytes());
+        ev[8..16].copy_from_slice(&user_data.to_ne_bytes());
+        ev[16..20].copy_from_slice(&((ms / 1000) as u32).to_ne_bytes());
+        ev[20..24].copy_from_slice(&(((ms % 1000) * 1000) as u32).to_ne_bytes());
+        ev[24..28].copy_from_slice(&self.flip_seq.to_ne_bytes());
+        ev[28..32].copy_from_slice(&CRTC_ID.to_ne_bytes());
         let off = self.flip_events_len;
         self.flip_events[off..off + 32].copy_from_slice(&ev);
         self.flip_events_len += 32;
@@ -914,6 +1242,189 @@ impl DrmDevice {
 
 pub static DRM: Mutex<DrmDevice> = Mutex::new(DrmDevice::new());
 
+const SOFT_CUR_W: usize = 32;
+const SOFT_CUR_H: usize = 32;
+
+struct SoftCursorState {
+    under: [u32; SOFT_CUR_W * SOFT_CUR_H],
+    x: i32,
+    y: i32,
+    live: bool,
+}
+
+static SOFT_CURSOR: Mutex<SoftCursorState> = Mutex::new(SoftCursorState {
+    under: [0; SOFT_CUR_W * SOFT_CUR_H],
+    x: 0,
+    y: 0,
+    live: false,
+});
+
+/// Attributed present counts for the 2s FPS sample (full vs damage).
+static PRESENT_FULL_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PRESENT_DAMAGE_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Classic left_ptr glyph (32×32): white fill, black outline, soft tip.
+fn soft_arrow_argb(cx: usize, cy: usize) -> Option<u32> {
+    if cx >= SOFT_CUR_W || cy >= SOFT_CUR_H {
+        return None;
+    }
+    // Triangular tip (rows 0..24, col ≤ row, capped width).
+    if cy < 24 && cx <= cy && cx < 17 {
+        let edge = cx == 0 || cx == cy || (cy < 24 && cx + 1 == 17 && cx == cy);
+        // Slight blue-white fill so it reads on dark Tokyo Night chrome.
+        return Some(if edge { 0xff0b0d16 } else { 0xfff5f5ff });
+    }
+    // Stem / tail.
+    if (16..30).contains(&cy) && (5..=11).contains(&cx) {
+        let edge = cx == 5 || cx == 11 || cy == 29;
+        return Some(if edge { 0xff0b0d16 } else { 0xfff5f5ff });
+    }
+    None
+}
+
+fn scanout_put_argb(
+    base: *mut u8,
+    pitch: usize,
+    disp_w: i32,
+    disp_h: i32,
+    x: i32,
+    y: i32,
+    pix: u32,
+) {
+    if x < 0 || y < 0 || x >= disp_w || y >= disp_h {
+        return;
+    }
+    let a = (pix >> 24) & 0xff;
+    if a == 0 {
+        return;
+    }
+    let off = (y as usize) * pitch + (x as usize) * 4;
+    unsafe {
+        if a == 0xff {
+            core::ptr::write_unaligned(base.add(off) as *mut u32, pix);
+        } else {
+            let dst = core::ptr::read_unaligned(base.add(off) as *const u32);
+            let inv = 255 - a;
+            let r = (((pix >> 16) & 0xff) * a + ((dst >> 16) & 0xff) * inv) / 255;
+            let g = (((pix >> 8) & 0xff) * a + ((dst >> 8) & 0xff) * inv) / 255;
+            let b = ((pix & 0xff) * a + (dst & 0xff) * inv) / 255;
+            core::ptr::write_unaligned(
+                base.add(off) as *mut u32,
+                0xff00_0000 | (r << 16) | (g << 8) | b,
+            );
+        }
+    }
+}
+
+fn paint_pointer_on_scanout(drm: &DrmDevice) {
+    let Some((fb_virt, disp_w, disp_h, bpp)) = crate::drivers::framebuffer::get_bga_fb_info()
+    else {
+        return;
+    };
+    if fb_virt == 0 || bpp < 32 {
+        return;
+    }
+    let pitch = (disp_w as usize) * ((bpp as usize) / 8);
+    let base = fb_virt as *mut u8;
+    let dw = disp_w as i32;
+    let dh = disp_h as i32;
+
+    if drm.cursor_on && drm.cursor_w > 0 && drm.cursor_h > 0 {
+        let cw = drm.cursor_w as i32;
+        let ch = drm.cursor_h as i32;
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let pix = drm.cursor_argb[(cy as usize) * CURSOR_MAX + (cx as usize)];
+                scanout_put_argb(
+                    base,
+                    pitch,
+                    dw,
+                    dh,
+                    drm.cursor_x + cx,
+                    drm.cursor_y + cy,
+                    pix,
+                );
+            }
+        }
+        return;
+    }
+
+    let (mx, my) = crate::drivers::ps2_mouse::get_mouse_pos();
+    for cy in 0..SOFT_CUR_H {
+        for cx in 0..SOFT_CUR_W {
+            if let Some(pix) = soft_arrow_argb(cx, cy) {
+                scanout_put_argb(base, pitch, dw, dh, mx + cx as i32, my + cy as i32, pix);
+            }
+        }
+    }
+}
+
+/// Trail-safe pointer overlay for mouse IRQs between presents (idle ~0 fps).
+pub fn sync_pointer_overlay() {
+    let Some((fb_virt, disp_w, disp_h, bpp)) = crate::drivers::framebuffer::get_bga_fb_info()
+    else {
+        return;
+    };
+    if fb_virt == 0 || bpp < 32 {
+        return;
+    }
+    let pitch = (disp_w as usize) * ((bpp as usize) / 8);
+    let base = fb_virt as *mut u8;
+    let dw = disp_w as i32;
+    let dh = disp_h as i32;
+    let (mx, my) = crate::drivers::ps2_mouse::get_mouse_pos();
+
+    let mut soft = SOFT_CURSOR.lock();
+    // Skip no-op redraws (button-only packets / duplicate IRQs).
+    if soft.live && soft.x == mx && soft.y == my {
+        return;
+    }
+    // Restore pixels under the previous overlay.
+    if soft.live {
+        for cy in 0..SOFT_CUR_H {
+            for cx in 0..SOFT_CUR_W {
+                let x = soft.x + cx as i32;
+                let y = soft.y + cy as i32;
+                if x < 0 || y < 0 || x >= dw || y >= dh {
+                    continue;
+                }
+                let off = (y as usize) * pitch + (x as usize) * 4;
+                let pix = soft.under[cy * SOFT_CUR_W + cx];
+                unsafe {
+                    core::ptr::write_unaligned(base.add(off) as *mut u32, pix);
+                }
+            }
+        }
+    }
+    // Save underlay at the new position, then draw.
+    for cy in 0..SOFT_CUR_H {
+        for cx in 0..SOFT_CUR_W {
+            let x = mx + cx as i32;
+            let y = my + cy as i32;
+            let idx = cy * SOFT_CUR_W + cx;
+            if x < 0 || y < 0 || x >= dw || y >= dh {
+                soft.under[idx] = 0;
+                continue;
+            }
+            let off = (y as usize) * pitch + (x as usize) * 4;
+            soft.under[idx] = unsafe { core::ptr::read_unaligned(base.add(off) as *const u32) };
+        }
+    }
+    soft.x = mx;
+    soft.y = my;
+    soft.live = true;
+    drop(soft);
+
+    // Soft arrow only — never lock DRM here (present holds DRM; IRQ would deadlock).
+    for cy in 0..SOFT_CUR_H {
+        for cx in 0..SOFT_CUR_W {
+            if let Some(pix) = soft_arrow_argb(cx, cy) {
+                scanout_put_argb(base, pitch, dw, dh, mx + cx as i32, my + cy as i32, pix);
+            }
+        }
+    }
+}
+
 // ── userspace memory helpers ─────────────────────────────────────────────────
 
 fn verify_ro(uaddr: u64, len: usize) -> Result<(), &'static str> {
@@ -929,25 +1440,35 @@ fn verify_wo(uaddr: u64, len: usize) -> Result<(), &'static str> {
 }
 
 fn read_u32(uaddr: u64, off: usize) -> Result<u32, &'static str> {
-    verify_ro(uaddr + off as u64, 4)?;
-    Ok(unsafe { core::ptr::read_unaligned((uaddr + off as u64) as *const u32) })
+    let mut raw = [0u8; 4];
+    crate::abi::usercopy::UserSliceRo::ro(uaddr + off as u64, raw.len())
+        .map_err(|_| "EFAULT: invalid user pointer")?
+        .copy_to_slice(&mut raw)
+        .map_err(|_| "EFAULT: invalid user pointer")?;
+    Ok(u32::from_ne_bytes(raw))
 }
 
 fn read_u64(uaddr: u64, off: usize) -> Result<u64, &'static str> {
-    verify_ro(uaddr + off as u64, 8)?;
-    Ok(unsafe { core::ptr::read_unaligned((uaddr + off as u64) as *const u64) })
+    let mut raw = [0u8; 8];
+    crate::abi::usercopy::UserSliceRo::ro(uaddr + off as u64, raw.len())
+        .map_err(|_| "EFAULT: invalid user pointer")?
+        .copy_to_slice(&mut raw)
+        .map_err(|_| "EFAULT: invalid user pointer")?;
+    Ok(u64::from_ne_bytes(raw))
 }
 
 fn write_u32(uaddr: u64, off: usize, v: u32) -> Result<(), &'static str> {
-    verify_wo(uaddr + off as u64, 4)?;
-    unsafe { core::ptr::write_unaligned((uaddr + off as u64) as *mut u32, v) };
-    Ok(())
+    crate::abi::usercopy::UserSliceWo::wo(uaddr + off as u64, 4)
+        .map_err(|_| "EFAULT: invalid user pointer")?
+        .copy_from_slice(&v.to_ne_bytes())
+        .map_err(|_| "EFAULT: invalid user pointer")
 }
 
 fn write_u64(uaddr: u64, off: usize, v: u64) -> Result<(), &'static str> {
-    verify_wo(uaddr + off as u64, 8)?;
-    unsafe { core::ptr::write_unaligned((uaddr + off as u64) as *mut u64, v) };
-    Ok(())
+    crate::abi::usercopy::UserSliceWo::wo(uaddr + off as u64, 8)
+        .map_err(|_| "EFAULT: invalid user pointer")?
+        .copy_from_slice(&v.to_ne_bytes())
+        .map_err(|_| "EFAULT: invalid user pointer")
 }
 
 fn write_bytes(uaddr: u64, bytes: &[u8]) -> Result<(), &'static str> {
@@ -958,8 +1479,9 @@ fn write_bytes(uaddr: u64, bytes: &[u8]) -> Result<(), &'static str> {
         .map_err(|_| "EFAULT: invalid user pointer")
 }
 
-/// drm_mode_modeinfo for the single 1920x1080@60 mode (68 bytes: fields to
-/// offset 36, then char name[32]).
+/// drm_mode_modeinfo for the single 800x600@60 mode (68 bytes: fields to
+/// offset 36, then char name[32]). Timings are VESA-ish; the virtual device
+/// ignores pixel clock and only uses hdisplay/vdisplay for FB geometry.
 fn mode_info_bytes() -> [u8; 68] {
     let mut m = [0u8; 68];
     fn put32(m: &mut [u8], off: usize, v: u32) {
@@ -968,21 +1490,21 @@ fn mode_info_bytes() -> [u8; 68] {
     fn put16(m: &mut [u8], off: usize, v: u16) {
         m[off..off + 2].copy_from_slice(&v.to_ne_bytes());
     }
-    put32(&mut m, 0, 148500); // clock (148.5 MHz)
-    put16(&mut m, 4, 1920); // hdisplay
-    put16(&mut m, 6, 2008); // hsync_start
-    put16(&mut m, 8, 2052); // hsync_end
-    put16(&mut m, 10, 2200); // htotal
+    put32(&mut m, 0, 40500); // clock (40.5 MHz)
+    put16(&mut m, 4, 800); // hdisplay
+    put16(&mut m, 6, 840); // hsync_start
+    put16(&mut m, 8, 968); // hsync_end
+    put16(&mut m, 10, 1056); // htotal
     put16(&mut m, 12, 0); // hskew
-    put16(&mut m, 14, 1080); // vdisplay
-    put16(&mut m, 16, 1084); // vsync_start
-    put16(&mut m, 18, 1089); // vsync_end
-    put16(&mut m, 20, 1125); // vtotal
+    put16(&mut m, 14, 600); // vdisplay
+    put16(&mut m, 16, 601); // vsync_start
+    put16(&mut m, 18, 605); // vsync_end
+    put16(&mut m, 20, 628); // vtotal
     put16(&mut m, 22, 0); // vscan
     put32(&mut m, 24, 60); // vrefresh
     put32(&mut m, 28, 0); // flags
     put32(&mut m, 32, 0); // type
-    m[36..36 + 9].copy_from_slice(b"1920x1080");
+    m[36..36 + 8].copy_from_slice(b"800x600\0");
     m
 }
 
@@ -1064,6 +1586,7 @@ fn mode_atomic(uaddr: u64, drm: &mut DrmDevice) -> Result<i64, &'static str> {
     let mut pending_len = 0usize;
     let mut prop_index = 0usize;
     let mut plane_fb: Option<u32> = None;
+    let mut plane_damage_blob: u32 = 0;
     let mut crtc_mode_blob: Option<u32> = None;
 
     for i in 0..count_objs {
@@ -1105,6 +1628,9 @@ fn mode_atomic(uaddr: u64, drm: &mut DrmDevice) -> Result<i64, &'static str> {
             if obj_id == PLANE_ID && prop_id == PROP_FB_ID {
                 plane_fb = Some(value as u32);
             }
+            if obj_id == PLANE_ID && prop_id == PROP_FB_DAMAGE_CLIPS {
+                plane_damage_blob = value as u32;
+            }
             if obj_id == CRTC_ID && prop_id == PROP_MODE_ID {
                 crtc_mode_blob = Some(value as u32);
             }
@@ -1122,8 +1648,33 @@ fn mode_atomic(uaddr: u64, drm: &mut DrmDevice) -> Result<i64, &'static str> {
     }
     if let Some(fb) = plane_fb {
         if fb != 0 {
-            // queue_page_flip validates the fb exists and sets front_buffer.
-            drm.queue_page_flip(fb)?;
+            let mut used_damage = false;
+            if plane_damage_blob != 0 {
+                // drm_mode_rect = s32 x1,y1,x2,y2 (16 B); layout-matches pixman_box32.
+                let mut rects = [(0i32, 0i32, 0i32, 0i32); 32];
+                let mut nrects = 0usize;
+                if let Some((bytes, len)) = drm.get_blob(plane_damage_blob) {
+                    let count = (len as usize / 16).min(rects.len());
+                    for i in 0..count {
+                        let b = &bytes[i * 16..i * 16 + 16];
+                        rects[i] = (
+                            i32::from_ne_bytes(b[0..4].try_into().unwrap()),
+                            i32::from_ne_bytes(b[4..8].try_into().unwrap()),
+                            i32::from_ne_bytes(b[8..12].try_into().unwrap()),
+                            i32::from_ne_bytes(b[12..16].try_into().unwrap()),
+                        );
+                        nrects += 1;
+                    }
+                }
+                if nrects > 0 {
+                    drm.present_damage(fb, &rects[..nrects])?;
+                    used_damage = true;
+                }
+            }
+            if !used_damage {
+                // Full flip: validates fb exists and sets front_buffer.
+                drm.queue_page_flip(fb)?;
+            }
             // Deliver a flip-complete event per flipped CRTC when requested.
             if flags & ATOMIC_FLAG_PAGE_FLIP_EVENT != 0 {
                 drm.queue_flip_event(user_data);
@@ -1302,10 +1853,6 @@ pub fn handle_ioctl(
                 let _count_conn = read_u32(uaddr, 8)?;
                 let _crtc_id = read_u32(uaddr, 12)?;
                 let fb_id = read_u32(uaddr, 16)?;
-                println!(
-                    "[DRM-DIAG] SETCRTC crtc={} fb_id={} conn_ptr={:#x} count_conn={}",
-                    _crtc_id, fb_id, _conn_ptr, _count_conn
-                );
                 // Only flip when fb_id names a real framebuffer. fb_id==0 or an
                 // invalid/sentinel id (e.g. 0xffffffff from a failed buffer
                 // alloc) means "no scanout change" — report success rather than
@@ -1490,6 +2037,7 @@ pub fn handle_ioctl(
         //   u32 count_values, count_enum_blobs;
         ioctl::MODE_GETPROPERTY => {
             verify_wo(uaddr, 64)?;
+
             let values_ptr = read_u64(uaddr, 0)?;
             let enum_ptr = read_u64(uaddr, 8)?;
             let prop_id = read_u32(uaddr, 16)?;
@@ -1532,25 +2080,8 @@ pub fn handle_ioctl(
             let blob_id = read_u32(uaddr, 0)?;
             let data_ptr = read_u64(uaddr, 8)?;
             let (bytes, len) = drm.get_blob(blob_id).ok_or("ENOENT: no such blob")?;
-            // DIAG: dump blob identity + preview so we can see which blob a
-            // text sscanf (aquamarine parseTileInfo) chokes on.
-            let mut has_nul = false;
-            for b in bytes.iter().take(len as usize) {
-                if *b == 0 {
-                    has_nul = true;
-                    break;
-                }
-            }
-            let mut prev = [0u8; 16];
-            let pn = (len as usize).min(16);
-            prev[..pn].copy_from_slice(&bytes[..pn]);
-            println!(
-                "[BLOB] id={} len={} nul={} data={:02x?}",
-                blob_id,
-                len,
-                has_nul,
-                &prev[..pn]
-            );
+            // ponytail: BLOB dump spam killed TCG present FPS; identity is
+            // enough if a future bring-up needs to re-enable the hex preview.
             write_u32(uaddr, 4, len)?;
             if data_ptr != 0 && len != 0 {
                 write_bytes(data_ptr, bytes)?;
@@ -1565,19 +2096,6 @@ pub fn handle_ioctl(
             let data_ptr = read_u64(uaddr, 0)?;
             let length = read_u32(uaddr, 8)? as usize;
             let blob_id = drm.create_blob(data_ptr, length)?;
-            // DIAG: preview created blob so we can correlate GETPROPBLOB reads.
-            let mut prev = [0u8; 16];
-            let pn = length.min(16);
-            if pn > 0 {
-                let _ = crate::abi::usercopy::UserSliceRo::ro(data_ptr, pn)
-                    .map(|s| s.copy_to_slice(&mut prev[..pn]));
-            }
-            println!(
-                "[BLOB+] id={} len={} data={:02x?}",
-                blob_id,
-                length,
-                &prev[..pn]
-            );
             write_u32(uaddr, 12, blob_id)?;
             Ok(0)
         }
@@ -1596,6 +2114,7 @@ pub fn handle_ioctl(
             verify_ro(uaddr, 28)?;
             let width = read_u32(uaddr, 4)?;
             let height = read_u32(uaddr, 8)?;
+            let pitch = read_u32(uaddr, 12)?;
             let bpp = read_u32(uaddr, 16)?;
             let handle = read_u32(uaddr, 24)?;
             let format = match bpp {
@@ -1603,7 +2122,7 @@ pub fn handle_ioctl(
                 16 => DrmFormat::RGB565,
                 _ => return Err("EINVAL: unsupported bpp"),
             };
-            let fb_id = drm.create_framebuffer_ex(width, height, format, 0, handle)?;
+            let fb_id = drm.create_framebuffer_ex(width, height, format, 0, handle, pitch)?;
             write_u32(uaddr, 0, fb_id)?;
             Ok(0)
         }
@@ -1624,7 +2143,8 @@ pub fn handle_ioctl(
             let format =
                 DrmFormat::from_fourcc(pixel_format).ok_or("EINVAL: unsupported pixel format")?;
             let handle = read_u32(uaddr, 20)?; // handles[0]
-            let fb_id = drm.create_framebuffer_ex(width, height, format, 0, handle)?;
+            let pitch = read_u32(uaddr, 36)?; // pitches[0]
+            let fb_id = drm.create_framebuffer_ex(width, height, format, 0, handle, pitch)?;
             write_u32(uaddr, 0, fb_id)?;
             Ok(0)
         }
@@ -1692,7 +2212,21 @@ pub fn handle_ioctl(
         }
 
         // ── DRM_IOCTL_MODE_DIRTYFB (nr 0xb1) ────────────────────────────────
-        ioctl::MODE_DIRTYFB => Ok(0),
+        // Weston pixman+shadow mutates the scanout dumb FB in place and
+        // signals damage via DIRTYFB (often without a new PAGE_FLIP). Without
+        // re-presenting here, BGA keeps the first flipped frame forever —
+        // desktop-shell panel can appear from an early flip while later
+        // client content never reaches scanout.
+        ioctl::MODE_DIRTYFB => {
+            // struct drm_mode_fb_dirty_cmd { u32 fb_id, flags, color, num_clips; u64 clips_ptr; }
+            verify_ro(uaddr, 24)?;
+            let fb_id = read_u32(uaddr, 0)?;
+            if let Some(fb) = drm.get_framebuffer(fb_id).copied() {
+                drm.front_buffer = Some(fb_id);
+                drm.present(&fb);
+            }
+            Ok(0)
+        }
 
         // ── dumb buffers ────────────────────────────────────────────────────
         ioctl::MODE_CREATE_DUMB => {
@@ -1721,8 +2255,15 @@ pub fn handle_ioctl(
             Ok(0)
         }
 
-        // ── cursor ioctls: accept and ignore ────────────────────────────────
-        ioctl::MODE_CURSOR | ioctl::MODE_CURSOR2 => Ok(0),
+        // ── cursor ioctls: HW overlay blit onto BGA ──────────────────────────
+        ioctl::MODE_CURSOR => {
+            drm.handle_cursor_ioctl(uaddr, false)?;
+            Ok(0)
+        }
+        ioctl::MODE_CURSOR2 => {
+            drm.handle_cursor_ioctl(uaddr, true)?;
+            Ok(0)
+        }
 
         // ── gamma ioctls ─────────────────────────────────────────────────────
         // struct drm_mode_crtc_lut { u32 crtc_id, gamma_size; u64 red,green,blue; }
@@ -1788,15 +2329,55 @@ pub fn handle_ioctl(
         // ── DRM_IOCTL_MODE_ATOMIC (nr 0xbc) ─────────────────────────────────
         ioctl::MODE_ATOMIC => mode_atomic(uaddr, &mut drm),
 
-        // ── syncobj / vblank: unsupported ───────────────────────────────────
+        // ── DRM_IOCTL_WAIT_VBLANK (nr 0x3a) ─────────────────────────────────
+        // Weston start_repaint_loop uses RELATIVE|EVENT: ioctl returns 0 and
+        // weston then epoll-waits for a DRM_EVENT_VBLANK on the card fd. If we
+        // never queue that event, the repaint loop hangs forever (0 presents).
+        ioctl::WAIT_VBLANK => {
+            // union drm_wait_vblank: request {type,sequence,signal} / reply
+            // {type,sequence,tval_sec,tval_usec}. Layout is 24 bytes on LP64
+            // when signal/tval are u64/s64 — we accept either 16 or 24.
+            const DRM_VBLANK_EVENT: u32 = 0x0400_0000;
+            verify_wo(uaddr, 16)?;
+            let req_type = read_u32(uaddr, 0)?;
+            let req_seq = read_u32(uaddr, 4)?;
+            let user_data = read_u64(uaddr, 8).unwrap_or(0);
+            let seq = if req_type & 0x1 != 0 {
+                // DRM_VBLANK_RELATIVE
+                drm.flip_seq = drm.flip_seq.wrapping_add(req_seq.max(1));
+                drm.flip_seq
+            } else {
+                // ABSOLUTE or query: return the requested / current sequence
+                if req_seq != 0 {
+                    drm.flip_seq = req_seq;
+                } else {
+                    drm.flip_seq = drm.flip_seq.wrapping_add(1);
+                }
+                drm.flip_seq
+            };
+            if req_type & DRM_VBLANK_EVENT != 0 {
+                // Immediate synthetic vblank: clients that arm RELATIVE|EVENT
+                // then epoll-wait would hang forever without a queued drm_event.
+                drm.queue_vblank_event(user_data);
+            }
+            let ms = crate::timer::uptime_ms();
+            write_u32(uaddr, 0, req_type)?;
+            write_u32(uaddr, 4, seq)?;
+            // reply.tval_sec / tval_usec — kernel uses long (s64 on LP64)
+            write_u64(uaddr, 8, (ms / 1000) as u64)?;
+            // Some ABIs pack usec at +16; write both common slots.
+            let _ = write_u64(uaddr, 16, ((ms % 1000) * 1000) as u64);
+            Ok(0)
+        }
+
+        // ── syncobj: unsupported ─────────────────────────────────────────────
         ioctl::SYNCOBJ_CREATE
         | ioctl::SYNCOBJ_DESTROY
         | ioctl::SYNCOBJ_HANDLE_TO_FD
         | ioctl::SYNCOBJ_FD_TO_HANDLE
         | ioctl::SYNCOBJ_WAIT
         | ioctl::SYNCOBJ_SIGNAL
-        | ioctl::SYNCOBJ_RESET
-        | ioctl::WAIT_VBLANK => Err("EINVAL: syncobj/vblank unsupported"),
+        | ioctl::SYNCOBJ_RESET => Err("EINVAL: syncobj unsupported"),
 
         // ── misc ─────────────────────────────────────────────────────────────
         ioctl::SET_CLIENT_NAME => Ok(0),

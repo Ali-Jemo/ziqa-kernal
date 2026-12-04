@@ -86,6 +86,32 @@ impl ReadySet {
             None => false,
         }
     }
+
+    pub fn len(&self) -> usize {
+        self.queues.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queues.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod ready_set_host_tests {
+    use super::ReadySet;
+    use crate::process::Pid;
+
+    #[test]
+    fn pops_lowest_vruntime_first() {
+        let mut rs = ReadySet::new();
+        rs.push(Pid(3), 300);
+        rs.push(Pid(1), 100);
+        rs.push(Pid(2), 200);
+        assert_eq!(rs.pop_lowest(), Some(Pid(1)));
+        assert_eq!(rs.pop_lowest(), Some(Pid(2)));
+        assert_eq!(rs.pop_lowest(), Some(Pid(3)));
+        assert!(rs.is_empty());
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -301,6 +327,7 @@ impl Scheduler {
     ) -> Option<Pid> {
         let registry = crate::init_abi_registry();
         let plugin = registry.detect(&binary)?;
+        let _ = &plugin;
         let pid = self.pid_allocator.lock().alloc_pid();
         let entry = VirtAddr::new(0x1000000);
         let stack = VirtAddr::new(0x7FFF_FFFF_000);
@@ -320,11 +347,13 @@ impl Scheduler {
 
         proc.page_table_frame = Some(crate::memory::paging::create_process_page_table()?);
 
-        let stack_size = 256 * 1024;
-        let stack_start = stack.as_u64().checked_sub(stack_size as u64).unwrap_or(0);
+        // Match execve: RLIMIT_STACK-sized VMA so large frames (fd tables) and
+        // libc probes do not grow past a 256 KiB window.
+        const SPAWN_STACK_SIZE: u64 = 8 * 1024 * 1024;
+        let stack_start = stack.as_u64().saturating_sub(SPAWN_STACK_SIZE);
         proc.add_region(Vma::from(crate::memory::MemoryRegion {
             start: VirtAddr::new(stack_start),
-            size: stack_size as usize,
+            size: SPAWN_STACK_SIZE as usize,
             flags: crate::memory::paging::MemoryRegionFlags::read_write(),
             is_file_backed: false,
             file_path: None,
@@ -965,6 +994,13 @@ impl Scheduler {
             child.state = ProcessState::Ready;
             child.capabilities = parent.capabilities.clone();
             child.fds.clone_from(&parent.fds);
+            // Socket state lives in a (pid, fd)-keyed table, not in FdTable,
+            // so copying descriptors alone leaves every inherited socket
+            // looking like a plain file: the first sendmsg/recvmsg on it
+            // fails EBADF. Weston's launcher forks its clients, which then
+            // use the inherited display fd.
+            #[cfg(feature = "net")]
+            crate::net::socket::inherit_sockets(parent_pid.0, child_pid.0, &child.fds);
             // Inherit everything Process::new resets: TLS bases (musl reads
             // %fs:0 for errno/stack guard the moment fork returns — fs_base=0
             // is an instant #PF at address 0), heap/mmap cursors, cwd, and
@@ -1034,7 +1070,9 @@ impl Scheduler {
 
             let mut table = self.process_table.write();
             table.tasks.insert(child_pid, Arc::new(Mutex::new(child)));
+            // ponytail: dropped broken [FK] println remnant that left `total);`
             self.push_ready(child_pid, 0);
+            crate::println!("[fork] parent={} child={}", parent_pid.0, child_pid.0);
             Some(child_pid)
         })
     }
@@ -1098,6 +1136,13 @@ impl Scheduler {
             // fds (e.g. a listening socket) still work because scheme/socket
             // state is global; per-fd offsets diverge, matching fork.
             child.fds.clone_from(&parent.fds);
+            // Socket state lives in a (pid, fd)-keyed table, not in FdTable,
+            // so copying descriptors alone leaves every inherited socket
+            // looking like a plain file: the first sendmsg/recvmsg on it
+            // fails EBADF. Weston's launcher forks its clients, which then
+            // use the inherited display fd.
+            #[cfg(feature = "net")]
+            crate::net::socket::inherit_sockets(parent_pid.0, child_pid.0, &child.fds);
             child.fs_base = parent.fs_base;
             child.gs_base = parent.gs_base;
             child.brk = parent.brk;
@@ -1176,6 +1221,7 @@ impl Scheduler {
 
             let mut table = self.process_table.write();
             table.tasks.insert(child_pid, Arc::new(Mutex::new(child)));
+            // ponytail: dropped broken [FK] println remnant that left `total);`
             self.push_ready(child_pid, 0);
             Some(child_pid)
         })
@@ -1816,6 +1862,7 @@ impl Scheduler {
                 };
                 self.last_ui_boost_stats.lock().total_picks += 1;
                 new_proc.state = ProcessState::Running;
+                new_proc.dispatch_count = new_proc.dispatch_count.saturating_add(1);
                 new_proc.last_run_tsc = unsafe { core::arch::x86_64::_rdtsc() };
                 new_proc.sched_tick_at_dispatch = self.ticks.load(Ordering::Relaxed);
                 let new_proc_ptr = &mut *new_proc as *mut Process as u64;

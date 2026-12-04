@@ -8,10 +8,10 @@ pub mod interrupt;
 pub mod ipi;
 pub mod misc;
 pub mod paging;
+pub mod start;
 pub mod stop;
 pub mod time;
 pub mod vectors;
-pub mod start;
 pub use ::rmm::aarch64::AArch64Arch as CurrentRmmArch;
 pub use arch_copy_to_user as arch_copy_from_user;
 #[unsafe(naked)]
@@ -68,8 +68,21 @@ pub struct CpuState {
 impl CpuState {
     pub const fn zero() -> Self {
         Self {
-            x19: 0, x20: 0, x21: 0, x22: 0, x23: 0, x24: 0, x25: 0, x26: 0,
-            x27: 0, x28: 0, x29: 0, x30: 0, sp: 0, elr_el1: 0, spsr_el1: 0,
+            x19: 0,
+            x20: 0,
+            x21: 0,
+            x22: 0,
+            x23: 0,
+            x24: 0,
+            x25: 0,
+            x26: 0,
+            x27: 0,
+            x28: 0,
+            x29: 0,
+            x30: 0,
+            sp: 0,
+            elr_el1: 0,
+            spsr_el1: 0,
             tpidr_el0: 0,
         }
     }
@@ -211,21 +224,37 @@ pub fn init_kthread_stack(proc: &mut crate::process::Process, entry: u64, arg: u
         let kstack_top = proc.kernel_stack_top;
         unsafe {
             let mut sp = kstack_top;
-            sp -= 8; *(sp as *mut u64) = proc.entry_point.as_u64(); // LR (X30)
-            sp -= 8; *(sp as *mut u64) = 0;   // X29 (FP)
-            sp -= 8; *(sp as *mut u64) = 0;   // X28
-            sp -= 8; *(sp as *mut u64) = 0;   // X27
-            sp -= 8; *(sp as *mut u64) = 0;   // X26
-            sp -= 8; *(sp as *mut u64) = 0;   // X25
-            sp -= 8; *(sp as *mut u64) = 0;   // X24
-            sp -= 8; *(sp as *mut u64) = 0;   // X23
-            sp -= 8; *(sp as *mut u64) = 0;   // X22
-            sp -= 8; *(sp as *mut u64) = 0;   // X21
-            sp -= 8; *(sp as *mut u64) = entry; // X20 -> entry
-            sp -= 8; *(sp as *mut u64) = arg;   // X19 -> arg
+            sp -= 8;
+            *(sp as *mut u64) = proc.entry_point.as_u64(); // LR (X30)
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X29 (FP)
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X28
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X27
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X26
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X25
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X24
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X23
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X22
+            sp -= 8;
+            *(sp as *mut u64) = 0; // X21
+            sp -= 8;
+            *(sp as *mut u64) = entry; // X20 -> entry
+            sp -= 8;
+            *(sp as *mut u64) = arg; // X19 -> arg
             proc.kernel_stack_ptr = sp;
         }
     }
+}
+
+pub fn cpu_count() -> u32 {
+    1
 }
 
 pub fn current_pid() -> Option<crate::process::Pid> {
@@ -272,7 +301,9 @@ where
 }
 
 pub fn yield_now() {
-    unsafe { core::arch::asm!("svc #0x20"); }
+    unsafe {
+        core::arch::asm!("svc #0x20");
+    }
 }
 
 pub fn init_process_stack(proc: &mut crate::process::Process) {
@@ -282,23 +313,29 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             let kstack_top = proc.kernel_stack_top;
             // Setup CpuState on kernel stack for jump_to_user_stub
             let mut sp = kstack_top;
-            sp -= 8; *(sp as *mut u64) = 0; // tpidr_el0
-            sp -= 8; *(sp as *mut u64) = 0x05; // spsr_el1 (EL1h) - dummy user state should be 0
-            sp -= 8; *(sp as *mut u64) = proc.entry_point.as_u64(); // elr_el1
-            sp -= 8; *(sp as *mut u64) = proc.stack_top.as_u64(); // sp_el0
-            
+            sp -= 8;
+            *(sp as *mut u64) = 0; // tpidr_el0
+            sp -= 8;
+            *(sp as *mut u64) = 0x05; // spsr_el1 (EL1h) - dummy user state should be 0
+            sp -= 8;
+            *(sp as *mut u64) = proc.entry_point.as_u64(); // elr_el1
+            sp -= 8;
+            *(sp as *mut u64) = proc.stack_top.as_u64(); // sp_el0
+
             // Registers x30 down to x19 (12 registers)
             for _ in 0..12 {
-                sp -= 8; *(sp as *mut u64) = 0;
+                sp -= 8;
+                *(sp as *mut u64) = 0;
             }
-            
+
             let ret_addr_ptr = (sp - 8) as *mut u64;
             ret_addr_ptr.write(jump_to_user_stub as *const () as u64);
-            
+
             // Context switch preserved registers (x30 down to x19 - 12 registers)
             let mut ctx_sp = sp - 8;
             for _ in 0..12 {
-                ctx_sp -= 8; *(ctx_sp as *mut u64) = 0;
+                ctx_sp -= 8;
+                *(ctx_sp as *mut u64) = 0;
             }
             proc.kernel_stack_ptr = ctx_sp;
         }

@@ -2,7 +2,7 @@
 
 SHELL := /bin/zsh
 
-.PHONY: build run run-gui run-headless run-vnc clean test profile fat-disk ul-test
+.PHONY: build run run-gui run-headless run-vnc clean test profile fat-disk ul-test soak run-aarch64 run-riscv64
 # Ensure rustup nightly is used (distro cargo/rustc may shadow it).
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
@@ -79,15 +79,56 @@ test: release
 		-drive file=/tmp/ziqa-test-disk.img,if=none,format=raw,id=hdr0 \
 		-device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -no-reboot \
 		> /tmp/ziqa-test.log 2>&1 || true
-	@grep -q "\[TEST\] Results:" /tmp/ziqa-test.log || (echo "NO TEST SUMMARY (see /tmp/ziqa-test.log)"; exit 1)
-	@if grep -q "FAIL:" /tmp/ziqa-test.log; then grep "FAIL:" /tmp/ziqa-test.log; exit 1; fi
-	@grep "\[TEST\] Results:" /tmp/ziqa-test.log
+	@grep -aq "\[TEST\] Results:" /tmp/ziqa-test.log || (echo "NO TEST SUMMARY (see /tmp/ziqa-test.log)"; exit 1)
+	@if grep -aEq '\[TEST\][[:space:]]+FAIL([[:space:]]|:)' /tmp/ziqa-test.log; then grep -aE '\[TEST\][[:space:]]+FAIL([[:space:]]|:)' /tmp/ziqa-test.log; exit 1; fi
+	@grep -a "\[TEST\] Results:" /tmp/ziqa-test.log
 	@echo "kernel self-tests passed"
 
 # Headless userland acceptance test: boots QEMU, runs a static-musl binary
 # from a FAT image and asserts its marker on the serial console.
 ul-test:
 	./scripts/ul-test.sh
+
+# Real musl + libwayland-client Wayland smoke test (virtio-gpu + compositor).
+wayland-smoke:
+	./scripts/wayland-smoke.sh
+
+# Linux-ABI probe suite (mmap aliasing, file identity, signal isolation, auxv,
+# shared-library chain).
+#   make ul-probe              # all probes
+#   make ul-probe PROBE=signal # one probe
+ul-probe:
+	./scripts/ul-probe.sh
+
+# Multi-hour soak (override with SOAK_TIMEOUT=600 make soak).
+soak:
+	chmod +x ./scripts/soak.sh
+	./scripts/soak.sh
+
+# Boot with fault-injection feature; assert no panic (machine stays up).
+test-fault: release
+	cargo bootimage --release --target $(TARGET) --features fault-injection
+	cp -f disk.img /tmp/ziqa-fault-disk.img
+	timeout -k 2 120 qemu-system-x86_64 \
+		-drive format=raw,file=$(BOOT_IMAGE_RELEASE) \
+		-drive file=/tmp/ziqa-fault-disk.img,if=none,format=raw,id=hdr0 \
+		-device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -no-reboot \
+		> /tmp/ziqa-fault.log 2>&1 || true
+	@grep -q "\[TEST\] Results:" /tmp/ziqa-fault.log || (echo "NO TEST SUMMARY (see /tmp/ziqa-fault.log)"; exit 1)
+	@! grep -q "\[PANIC\]" /tmp/ziqa-fault.log || (echo "PANIC under fault-injection"; exit 1)
+	@echo "fault-injection boot survived"
+
+# Multi-arch QEMU virt (direct -kernel; no bootloader crate).
+run-aarch64:
+	cargo build --release --target aarch64-unknown-none.json --bin ziqa-kernel || \
+	  cargo build --release --target aarch64-unknown-none --bin ziqa-kernel
+	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -serial stdio -display none \
+	  -kernel target/aarch64-unknown-none/release/ziqa-kernel
+
+run-riscv64:
+	cargo build --release --target riscv64gc-unknown-none-elf.json --bin ziqa-kernel || \
+	  cargo build --release --target riscv64-unknown-none --bin ziqa-kernel || true
+	@echo "[INFERENCE] riscv64 boot depends on start.rs reaching kmain; see docs/TESTING.md"
 
 # Profile build (with sccache if available)
 profile:

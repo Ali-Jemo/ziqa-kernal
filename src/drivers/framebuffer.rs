@@ -93,7 +93,9 @@ impl Framebuffer {
             }
             PixelFormat::XRGB8888 => {
                 let c32 = (color as u32) | ((color as u32) << 8) | ((color as u32) << 16);
-                unsafe { self.fill32(c32); }
+                unsafe {
+                    self.fill32(c32);
+                }
             }
         }
     }
@@ -102,14 +104,15 @@ impl Framebuffer {
     pub unsafe fn fill32(&mut self, color: u32) {
         let total_bytes = self.pitch * self.height;
         #[cfg(feature = "zig-hotpaths")]
-        unsafe { crate::zig_ffi::clear(self.ptr, total_bytes, color); }
+        unsafe {
+            crate::zig_ffi::clear(self.ptr, total_bytes, color);
+        }
         #[cfg(not(feature = "zig-hotpaths"))]
         {
             // SAFETY: callers of unsafe fn fill32 must ensure self.ptr is valid
             // for self.pitch * self.height bytes and 4-byte aligned for XRGB8888 writes.
-            let p = unsafe {
-                core::slice::from_raw_parts_mut(self.ptr as *mut u32, total_bytes / 4)
-            };
+            let p =
+                unsafe { core::slice::from_raw_parts_mut(self.ptr as *mut u32, total_bytes / 4) };
             for px in p.iter_mut() {
                 *px = color;
             }
@@ -119,7 +122,9 @@ impl Framebuffer {
     /// Fill a rectangle — dispatches to Zig blitter
     pub unsafe fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
         #[cfg(feature = "zig-hotpaths")]
-        unsafe { crate::zig_ffi::fill_rect(self.ptr, self.pitch as u32, x, y, w, h, color); }
+        unsafe {
+            crate::zig_ffi::fill_rect(self.ptr, self.pitch as u32, x, y, w, h, color);
+        }
         #[cfg(not(feature = "zig-hotpaths"))]
         {
             let pitch = self.pitch as u32;
@@ -143,7 +148,16 @@ impl Framebuffer {
     /// Scroll up by N pixel lines — dispatches to Zig blitter
     pub unsafe fn scroll_up(&mut self, lines: u32, fill_color: u32) {
         #[cfg(feature = "zig-hotpaths")]
-        unsafe { crate::zig_ffi::scroll_up(self.ptr, self.pitch as u32, self.width as u32, self.height as u32, lines, fill_color); }
+        unsafe {
+            crate::zig_ffi::scroll_up(
+                self.ptr,
+                self.pitch as u32,
+                self.width as u32,
+                self.height as u32,
+                lines,
+                fill_color,
+            );
+        }
         #[cfg(not(feature = "zig-hotpaths"))]
         {
             let pitch = self.pitch;
@@ -196,67 +210,94 @@ fn vbe_write(index: u16, value: u16) {
 
 pub fn init_bga() -> bool {
     if let Some(device) = crate::drivers::pci::find_device(0x1234, 0x1111) {
-        crate::println!("[BGA] Found Bochs Graphics Adapter at PCI {:02X}:{:02X}", device.bus, device.dev);
-        
+        crate::println!(
+            "[BGA] Found Bochs Graphics Adapter at PCI {:02X}:{:02X}",
+            device.bus,
+            device.dev
+        );
+
         crate::drivers::pci::enable_memory_space(device.address);
-        
+
         let (phys_addr, is_io) = crate::drivers::pci::bar_address(device.bars[0]);
         if is_io || phys_addr == 0 {
-            crate::println!("[BGA] Error: Invalid BAR0 address (io={}, addr={:#X})", is_io, phys_addr);
+            crate::println!(
+                "[BGA] Error: Invalid BAR0 address (io={}, addr={:#X})",
+                is_io,
+                phys_addr
+            );
             return false;
         }
 
         if phys_addr < 0x1000000 {
-            crate::println!("[BGA] Warning: BAR0 address {:#X} is very low, possible clobber risk!", phys_addr);
+            crate::println!(
+                "[BGA] Warning: BAR0 address {:#X} is very low, possible clobber risk!",
+                phys_addr
+            );
         }
-        
-        // ponytail: 1280x960 is the sweet spot — large enough to be usable,
-        // small enough to not choke QEMU emulation (3.75MB framebuffer).
-        let width = 1280u32;
-        let height = 960u32;
+
+        // ponytail: 800x600 keeps TCG software rendering survivable; raise
+        // back to 1280x960 when KVM is usable.
+        let width = 800u32;
+        let height = 600u32;
         let bpp = 32u32;
-        
+
         vbe_write(0, 0xB0C0);
         vbe_write(1, width as u16);
         vbe_write(2, height as u16);
         vbe_write(3, bpp as u16);
         vbe_write(4, 0x01 | 0x40);
-        
+
         let virt_addr = crate::memory::paging::phys_offset().as_u64() + phys_addr;
-        
-        crate::println!("[BGA] Framebuffer configured at phys {:#X}, virt {:#X}", phys_addr, virt_addr);
-            
+
+        crate::println!(
+            "[BGA] Framebuffer configured at phys {:#X}, virt {:#X}",
+            phys_addr,
+            virt_addr
+        );
+
         let fb_size_bytes = width * height * 4;
         let page_size = 4096u64;
         let pages_count = (fb_size_bytes as u64 + page_size - 1) / page_size;
-        
+
         let mut mapper_guard = crate::memory::paging::KERNEL_MAPPER.lock();
         if let Some(mapper) = mapper_guard.as_mut() {
             let mut fa_guard = crate::memory::FRAME_ALLOCATOR.lock();
             if let Some(fa) = fa_guard.as_mut() {
-                use x86_64::structures::paging::{Page, PhysFrame, Mapper, PageTableFlags, Size4KiB};
-                use x86_64::{VirtAddr, PhysAddr};
-                
+                use x86_64::structures::paging::{
+                    Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
+                };
+                use x86_64::{PhysAddr, VirtAddr};
+
                 for i in 0..pages_count {
                     let page_virt = virt_addr + i * page_size;
                     let page_phys = phys_addr + i * page_size;
-                    
+
                     let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(page_virt));
-                    let frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(PhysAddr::new(page_phys));
+                    let frame: PhysFrame<Size4KiB> =
+                        PhysFrame::containing_address(PhysAddr::new(page_phys));
                     let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
-                    
+
                     if let Ok(flusher) = unsafe { mapper.mapper.map_to(page, frame, flags, fa) } {
                         flusher.flush();
                     }
                 }
-                crate::println!("[BGA] Mapped {} pages ({} MB)", pages_count, fb_size_bytes / (1024*1024));
+                crate::println!(
+                    "[BGA] Mapped {} pages ({} MB)",
+                    pages_count,
+                    fb_size_bytes / (1024 * 1024)
+                );
             }
         }
-        
+
         *BGA_FB_INFO.lock() = Some((virt_addr, width, height, bpp));
-        
-        crate::drivers::fb_console::init(virt_addr as *mut u8, width as usize, height as usize, (width * 4) as usize);
-        
+
+        crate::drivers::fb_console::init(
+            virt_addr as *mut u8,
+            width as usize,
+            height as usize,
+            (width * 4) as usize,
+        );
+
         true
     } else {
         false

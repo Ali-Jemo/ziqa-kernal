@@ -11,13 +11,18 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_LISTEN => sys_listen(ctx),
         nr::SYS_CONNECT => sys_connect(ctx),
         nr::SYS_ACCEPT => sys_accept(ctx),
+        // accept4(sockfd, addr, addrlen, flags): same accept path; flags
+        // (SOCK_CLOEXEC/SOCK_NONBLOCK) ignored for now — matches early
+        // socket()/socketpair() flag handling elsewhere in this ABI.
+        nr::SYS_ACCEPT4 => sys_accept(ctx),
         nr::SYS_SENDTO => super::sys_sendto(ctx),
         nr::SYS_RECVFROM => super::sys_recvfrom(ctx),
         nr::SYS_SENDMSG => super::sys_sendmsg(ctx),
         nr::SYS_RECVMSG => super::sys_recvmsg(ctx),
         nr::SYS_SENDMMSG => super::sys_sendmmsg(ctx),
         nr::SYS_RECVMMSG => super::sys_recvmmsg(ctx),
-        nr::SYS_SETSOCKOPT | nr::SYS_GETSOCKOPT => Ok(0),
+        nr::SYS_SETSOCKOPT => Ok(0),
+        nr::SYS_GETSOCKOPT => sys_getsockopt(ctx),
         nr::SYS_GETSOCKNAME => sys_getsockname(ctx),
         nr::SYS_GETPEERNAME => sys_getpeername(ctx),
         _ => return None,
@@ -173,7 +178,10 @@ fn sys_connect(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             }
         }
         // Spin/yield until accepted or the socket is closed/timed out.
-        for _ in 0..20_000 {
+        // Weston can spend a long guest-time stretch loading desktop-shell
+        // (dlopen) before returning to epoll; 20s was too short under TCG.
+        // epoll readiness is sampled (no per-fd wakeup), so we must wait.
+        for _ in 0..120_000 {
             let paired = {
                 let socks = SOCKETS.lock();
                 match socks.get(pid, fd) {
@@ -391,6 +399,71 @@ fn sys_getsockname_impl(ctx: &mut SyscallContext, peer: bool) -> Result<u64, Abi
 /// sys_getsockname(fd, addr, addrlen) → 0
 pub fn sys_getsockname(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     sys_getsockname_impl(ctx, false)
+}
+
+/// sys_getsockopt(sockfd, level, optname, optval, optlen).
+///
+/// Only the options a Wayland compositor actually inspects are answered.
+/// `SO_PEERCRED` must be filled in: libwayland calls it to learn which process
+/// owns a client connection, and leaving the caller's buffer untouched gave it
+/// uninitialised heap (we saw pid 0x0A0A0A00 in its logs).
+fn sys_getsockopt(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const SOL_SOCKET: u32 = 1;
+    const SO_PEERCRED: u32 = 17;
+    const SO_ERROR: u32 = 4;
+
+    let pid = ctx.process.pid.0;
+    let fd = ctx.args[0] as usize;
+    let level = ctx.args[1] as u32;
+    let optname = ctx.args[2] as u32;
+    let optval = ctx.args[3];
+    let optlen_ptr = ctx.args[4];
+
+    if optlen_ptr == 0 || optval == 0 {
+        return Ok((-14_i64) as u64); // EFAULT
+    }
+    let mut len_raw = [0u8; 4];
+    if UserSliceRo::ro(optlen_ptr, 4)
+        .and_then(|s| s.copy_to_slice(&mut len_raw))
+        .is_err()
+    {
+        return Ok((-14_i64) as u64);
+    }
+    let cap = u32::from_le_bytes(len_raw) as usize;
+
+    if level != SOL_SOCKET {
+        return Ok(0);
+    }
+
+    let value: alloc::vec::Vec<u8> = match optname {
+        SO_ERROR => 0u32.to_le_bytes().to_vec(),
+        SO_PEERCRED => {
+            // struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+            let (peer_pid, uid, gid) =
+                crate::net::socket::peer_cred(pid, fd).unwrap_or((pid as u32, 0, 0));
+            let mut v = alloc::vec::Vec::with_capacity(12);
+            v.extend_from_slice(&peer_pid.to_le_bytes());
+            v.extend_from_slice(&uid.to_le_bytes());
+            v.extend_from_slice(&gid.to_le_bytes());
+            v
+        }
+        _ => return Ok(0),
+    };
+
+    let n = cap.min(value.len());
+    if UserSliceWo::wo(optval, n)
+        .and_then(|s| s.copy_from_slice(&value[..n]))
+        .is_err()
+    {
+        return Ok((-14_i64) as u64);
+    }
+    if UserSliceWo::wo(optlen_ptr, 4)
+        .and_then(|s| s.copy_from_slice(&(value.len() as u32).to_le_bytes()))
+        .is_err()
+    {
+        return Ok((-14_i64) as u64);
+    }
+    Ok(0)
 }
 
 /// sys_getpeername(fd, addr, addrlen) → 0

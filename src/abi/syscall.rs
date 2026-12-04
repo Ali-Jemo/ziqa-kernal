@@ -88,8 +88,10 @@ pub fn abi_error_to_errno(e: &crate::abi::AbiError) -> u64 {
             }
         }
         AbiError::UnsupportedSyscall(_) => errno::ENOSYS,
-        // Add more variants as needed
-        _ => errno::ENOSYS,
+        AbiError::PermissionDenied => errno::EPERM,
+        AbiError::OutOfMemory => errno::ENOMEM,
+        AbiError::OutOfBounds => errno::EFAULT,
+        AbiError::UnknownFormat | AbiError::ParseError => errno::ENOEXEC,
     }
 }
 
@@ -237,6 +239,7 @@ pub mod errno {
     pub const EPERM: u64 = 1;
     pub const ENOENT: u64 = 2;
     pub const ESRCH: u64 = 3;
+    pub const ENOEXEC: u64 = 8;
     pub const EINTR: u64 = 4;
     pub const EIO: u64 = 5;
     pub const ENXIO: u64 = 6;
@@ -461,29 +464,102 @@ pub fn dispatch_syscall(
         }
 
         nr::EXECVE => {
+            // NOTE: This core arm intentionally shadows linux::sys_execve for
+            // nr 59. Delegating to the Linux plugin changed load/env layout
+            // enough to USER-FAULT wterm inside libexpat; keep the proven
+            // core path and log here so the wterm child shell is visible.
+            crate::println!(
+                "[execve] enter pid={} path_ptr={:#x} argv={:#x} envp={:#x}",
+                ctx.process.pid.0,
+                ctx.args[0],
+                ctx.args[1],
+                ctx.args[2]
+            );
             if !check_capability(ctx.process, ResourceKind::ProcessCreate, false, false) {
+                crate::println!("[execve] EPERM ProcessCreate pid={}", ctx.process.pid.0);
                 return Err(crate::abi::AbiError::Other(
                     "EPERM: no process creation capability",
+                ));
+            }
+            // Reading the executable image uses the unchecked VFS path, so the
+            // File read right must be enforced here at the syscall boundary.
+            if !check_capability(ctx.process, ResourceKind::File, false, false) {
+                crate::println!("[execve] EPERM File pid={}", ctx.process.pid.0);
+                return Err(crate::abi::AbiError::Other(
+                    "EPERM: no file read capability",
                 ));
             }
 
             let path_vec = crate::abi::usercopy::read_user_string(ctx.args[0], 4096)
                 .map_err(|_| AbiError::Other("EFAULT"))?;
             if path_vec.is_empty() {
+                crate::println!("[execve] ENOENT empty path pid={}", ctx.process.pid.0);
                 return Ok(-(errno::ENOENT as i64) as u64);
             }
-            let path_str = core::str::from_utf8(&path_vec).unwrap_or("");
+            let path_raw = core::str::from_utf8(&path_vec).unwrap_or("");
+            // Match open()'s FHS→FAT map. Panel launchers exec
+            // `/usr/local/bin/weston-terminal` while the binary lives at
+            // `/fat/usr/local/bin/...` — without this, clicks get ENOENT.
+            let path_mapped;
+            let path_str: &str = if let Some(rest) = path_raw
+                .strip_prefix("/usr/")
+                .or_else(|| path_raw.strip_prefix("/etc/"))
+                .or_else(|| path_raw.strip_prefix("/var/"))
+            {
+                let prefix = &path_raw[1..5]; // "usr/", "etc/", "var/"
+                path_mapped = alloc::format!("/fat/{}{}", prefix, rest);
+                path_mapped.as_str()
+            } else {
+                path_raw
+            };
+            crate::println!("[execve] path pid={} path={}", ctx.process.pid.0, path_str);
 
-            let argv_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[1])
-                .map_err(|_| AbiError::Other("EFAULT"))?;
-            let envp_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[2])
-                .map_err(|_| AbiError::Other("EFAULT"))?;
+            let argv_vec =
+                crate::abi::usercopy::read_user_str_vector(ctx.args[1]).map_err(|_| {
+                    crate::println!(
+                        "[execve] EFAULT argv pid={} path={}",
+                        ctx.process.pid.0,
+                        path_str
+                    );
+                    AbiError::Other("EFAULT")
+                })?;
+            let envp_vec =
+                crate::abi::usercopy::read_user_str_vector(ctx.args[2]).map_err(|_| {
+                    crate::println!(
+                        "[execve] EFAULT envp pid={} path={}",
+                        ctx.process.pid.0,
+                        path_str
+                    );
+                    AbiError::Other("EFAULT")
+                })?;
+            crate::println!(
+                "[execve] args pid={} argv={} envp={}",
+                ctx.process.pid.0,
+                argv_vec.len(),
+                envp_vec.len()
+            );
 
             klog_syscall("execve", ctx.args[0]);
 
             let buf = match crate::fs::vfs::VFS.read().read_raw_all(path_str) {
                 Ok(b) if !b.is_empty() => b,
-                _ => return Ok(-(errno::ENOENT as i64) as u64),
+                Ok(_) => {
+                    crate::println!(
+                        "[execve] ENOEXEC empty pid={} path={}",
+                        ctx.process.pid.0,
+                        path_str
+                    );
+                    return Ok(-(errno::ENOENT as i64) as u64);
+                }
+                Err(e) => {
+                    crate::println!(
+                        "[execve] read fail pid={} path={} err={:?}",
+                        ctx.process.pid.0,
+                        path_str,
+                        e
+                    );
+                    return Ok(-(errno::ENOENT as i64) as u64);
+                }
             };
 
             let mut argv_refs: alloc::vec::Vec<&[u8]> =
@@ -494,11 +570,18 @@ pub fn dispatch_syscall(
             let envp_refs: alloc::vec::Vec<&[u8]> = envp_vec.iter().map(|a| a.as_slice()).collect();
 
             let pid = ctx.process.pid;
+            crate::println!("[execve] pid={} path={}", pid.0, path_str);
             return match crate::process::scheduler::exec_process(
                 pid, path_str, &buf, &argv_refs, &envp_refs,
             ) {
-                Ok(()) => Ok(0),
-                Err(_) => Ok(-(errno::ENOENT as i64) as u64),
+                Ok(()) => {
+                    crate::println!("[execve] ok pid={} path={}", pid.0, path_str);
+                    Ok(0)
+                }
+                Err(e) => {
+                    crate::println!("[execve] fail pid={} path={} err={}", pid.0, path_str, e);
+                    Ok(-(errno::ENOENT as i64) as u64)
+                }
             };
         }
 
@@ -1193,11 +1276,18 @@ fn ziqa_cap_request(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
     if path_len > 4096 {
         return Ok(-(errno::EINVAL as i64) as u64);
     }
-    let _flags = ctx.args[3] as u32;
+    let flags = ctx.args[3] as u32;
     let kind = match kind_val {
         1 => ResourceKind::File,
         _ => return Ok(-(errno::EINVAL as i64) as u64),
     };
+    // O_WRONLY=1, O_RDWR=2. A caller without the matching File capability
+    // must not be able to mint an fd (and a capability for it) via this
+    // syscall. The check result was previously discarded entirely.
+    let needs_write = (flags & 0x3) != 0;
+    if !check_capability(ctx.process, kind, needs_write, false) {
+        return Ok(-(errno::EPERM as i64) as u64);
+    }
 
     // Read path from userspace
     let user = UserSliceRo::ro(path_ptr as u64, path_len)
@@ -1238,13 +1328,16 @@ fn ziqa_cap_request(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
         return Ok(id.0);
     }
 
-    // Check if process has general permission for file access
-    if !check_capability(ctx.process, kind, true, false) {
-        // Allow shell/boot processes to bypass for now
-    }
-
-    // Open path via unified VFS (supports both files and schemes)
-    let handle = match crate::fs::vfs::VFS.read().open(path_str, _flags as usize) {
+    // Open path via unified VFS (supports both files and schemes).
+    // The caller's File capability was enforced above.
+    // Scoped: this read guard must not outlive the call. Leaving it live for
+    // the whole match (as a bare temporary does) leaks a reader when the arm
+    // returns, and spin::RwLock readers starve every later writer forever.
+    let handle_result = {
+        let vfs = crate::fs::vfs::VFS.read();
+        vfs.open(path_str, flags as usize)
+    };
+    let handle = match handle_result {
         Ok(h) => h,
         Err(e) => {
             let errno = crate::abi::syscall::abi_error_to_errno(&e);
@@ -1255,7 +1348,7 @@ fn ziqa_cap_request(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
     // Allocate the FD based on the opened VfsHandle type
     let fd = match handle {
         crate::fs::vfs::VfsHandle::File(_) => {
-            ctx.process.fds.alloc_file(path_str.as_bytes(), _flags)
+            ctx.process.fds.alloc_file(path_str.as_bytes(), flags)
         }
         crate::fs::vfs::VfsHandle::Scheme {
             scheme: _,
@@ -1263,16 +1356,22 @@ fn ziqa_cap_request(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiErro
         } => ctx
             .process
             .fds
-            .alloc_scheme(path_str.as_bytes(), _flags, handle_id),
+            .alloc_scheme(path_str.as_bytes(), flags, handle_id),
     };
 
     match fd {
         Some(fd_num) => {
-            // Grant a specific capability for this FD
+            // Grant exactly the rights the open asked for; a read-only fd
+            // must not carry a write-capable token.
+            let perms = if needs_write {
+                Permissions::read_write()
+            } else {
+                Permissions::read_only()
+            };
             let cap_id = ctx
                 .process
                 .capabilities
-                .grant(kind, Permissions::read_write(), fd_num as u64, None)
+                .grant(kind, perms, fd_num as u64, None)
                 .ok_or(crate::abi::AbiError::Other("Cap space full"))?;
 
             klog_syscall("ziqa_cap_request", cap_id.0);
@@ -1322,10 +1421,20 @@ fn ziqa_cap_read(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
 
             let rcount = count.min(1024 * 1024);
             let mut buf = alloc::vec![0u8; rcount];
-            match crate::fs::vfs::VFS
-                .read()
-                .read_handle(&handle, &mut buf, offset)
-            {
+            // Never hold the VFS read guard across the read: a scheme read
+            // (`irq:`) blocks until an interrupt arrives, and a blocked task
+            // holding a reader starves every VFS writer — file creation then
+            // never completes. Schemes need no VFS guard at all.
+            let read_result = match &handle {
+                crate::fs::vfs::VfsHandle::Scheme { scheme, handle_id } => {
+                    crate::fs::vfs::drop_scheme_read(scheme, *handle_id, &mut buf)
+                }
+                _ => {
+                    let vfs = crate::fs::vfs::VFS.read();
+                    vfs.read_handle(&handle, &mut buf, offset)
+                }
+            };
+            match read_result {
                 Ok(n) => {
                     if n > 0 {
                         let user = UserSliceWo::wo(buf_ptr as u64, n)

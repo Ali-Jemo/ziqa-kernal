@@ -581,6 +581,33 @@ pub(crate) fn readiness(target: FdTarget, _proc: &Process) -> u32 {
 
 /// [`readiness`] plus the sources that need the fd number itself.
 fn readiness_at(fd: usize, target: FdTarget, proc: &Process) -> u32 {
+    // timerfd readiness is driven by expirations. Check it first: a timerfd is
+    // a scheme fd, and the socket/evdev probes below would otherwise claim
+    // POLLOUT and make every epoll_wait return instantly, so the caller reads
+    // an expired-count of zero and aborts with
+    // "repaint timer read failed: EAGAIN".
+    if matches!(target, FdTarget::Scheme(_, _)) {
+        // The signal scheme does not queue signals; reads always return EAGAIN.
+        if proc.fds.scheme_id_of(fd, b"signal:").is_some() {
+            return 0;
+        }
+        if let Some(id) = proc.fds.scheme_id_of(fd, b"timerfd:") {
+            return match crate::scheme::timerfd::poll_readable(id) {
+                Some(true) => EPOLLIN,
+                _ => 0,
+            };
+        }
+        // pty: master/slave — readable only while the peer ring has bytes.
+        // Always-EPOLLIN made weston-terminal block in pty::read after the
+        // first empty wake and starve Wayland keyboard dispatch (wterm40).
+        if let Some(id) = proc.fds.scheme_id_of(fd, b"pty:") {
+            let mut mask = EPOLLOUT;
+            if crate::scheme::pty::poll_readable(id) == Some(true) {
+                mask |= EPOLLIN;
+            }
+            return mask;
+        }
+    }
     #[cfg(feature = "net")]
     {
         // Socket fds carry `File`/`Scheme` targets; ask the socket table for
@@ -612,6 +639,17 @@ fn readiness_at(fd: usize, target: FdTarget, proc: &Process) -> u32 {
             if let Some(n) = crate::drivers::evdev::pending_events(p) {
                 let mut mask = EPOLLOUT;
                 if n > 0 {
+                    mask |= EPOLLIN;
+                }
+                return mask;
+            }
+            // /dev/dri/*: readable only while flip/vblank events are queued.
+            // Falling through to readiness() (always EPOLLIN) makes weston's
+            // drmHandleEvent spin on EAGAIN and can starve the commit path.
+            #[cfg(feature = "drm")]
+            if p == "/dev/dri/card0" || p == "/dev/dri/renderD128" {
+                let mut mask = EPOLLOUT;
+                if crate::drivers::drm::DRM.lock().pending_events() > 0 {
                     mask |= EPOLLIN;
                 }
                 return mask;

@@ -118,6 +118,19 @@ pub struct OrbitalScheme {
     shortcuts_osd: bool,
     last_popup_rect: Option<Rect>,
     fps_widget: FpsWidget,
+    /// Last second the clock island was scheduled for redraw.
+    #[cfg(feature = "ziqa-bga-direct")]
+    clock_tick: std::time::Instant,
+    /// Inputs the Shoji bar paints from; when any change, the whole bar
+    /// strip is scheduled (the 1s tick only covers the clock island).
+    #[cfg(feature = "ziqa-bga-direct")]
+    bar_sig: Option<(
+        Vec<crate::native_shell::NativeAppKind>,
+        Option<crate::native_shell::NativeAppKind>,
+        String,
+        i32,
+        bool,
+    )>,
 }
 
 impl OrbitalScheme {
@@ -193,6 +206,10 @@ impl OrbitalScheme {
             shortcuts_osd: false,
             last_popup_rect: None,
             fps_widget: FpsWidget::new(),
+            #[cfg(feature = "ziqa-bga-direct")]
+            clock_tick: std::time::Instant::now(),
+            #[cfg(feature = "ziqa-bga-direct")]
+            bar_sig: None,
         };
 
         orbital_scheme.update_cursor(0, 0, CursorKind::LeftPtr);
@@ -256,9 +273,9 @@ impl OrbitalScheme {
 
     fn focus_next_visible_window(&mut self) {
         let next_id = self.order.focus_order().find(|id| {
-            self.windows
-                .get(id)
-                .map_or(false, |window| !window.hidden && window.zorder != WindowZOrder::Back)
+            self.windows.get(id).map_or(false, |window| {
+                !window.hidden && window.zorder != WindowZOrder::Back
+            })
         });
 
         if let Some(id) = next_id {
@@ -721,6 +738,20 @@ impl OrbitalScheme {
     }
 
     pub fn redraw(&mut self) {
+        #[cfg(feature = "ziqa-bga-direct")]
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 5 {
+                println!(
+                    "ORB redraw {} windows={} dirty={}",
+                    n,
+                    self.windows.len(),
+                    self.compositor.is_dirty()
+                );
+            }
+        }
         let _prof_t0 = crate::prof::tsc(); // PROF-TEMP
         self.resize_if_necessary();
 
@@ -788,6 +819,47 @@ impl OrbitalScheme {
             .focused()
             .and_then(|id| self.native_shell.app_kind_for_window(id));
 
+        // Bar islands other than the clock only repaint when scheduled —
+        // detect any input change (running apps, focus, title, volume) and
+        // schedule the whole strip once.
+        #[cfg(feature = "ziqa-bga-direct")]
+        {
+            let sig = (
+                running_apps.clone(),
+                focused_app_kind,
+                focused_title.clone(),
+                self.volume_value,
+                self.native_shell.net_link_up(),
+            );
+            if self.bar_sig.as_ref() != Some(&sig) {
+                self.bar_sig = Some(sig);
+                self.compositor.schedule(Rect::new(
+                    screen_rect.left(),
+                    screen_rect.top(),
+                    screen_rect.width(),
+                    crate::shoji_bar::BAR_H,
+                ));
+            }
+        }
+
+        // Clock island ticks once a second: schedule just its rect so the
+        // rest of the bar isn't repainted.
+        #[cfg(feature = "ziqa-bga-direct")]
+        if self.clock_tick.elapsed().as_secs() >= 1 {
+            self.clock_tick = std::time::Instant::now();
+            let islands = crate::shoji_bar::layout(
+                &screen_rect,
+                &self.font,
+                &focused_title,
+                self.volume_value,
+                // Only the clock rect is used here; tray/link state don't
+                // move it, so cheap placeholders keep this tick allocation-free.
+                running_apps.len(),
+                false,
+            );
+            self.compositor.schedule(islands.clock);
+        }
+
         // PROF-TEMP: end of pre-phase (resize/fps/rezbuffer/OSD/title/running_apps)
         let _prof_pre = crate::prof::since(_prof_t0);
         self.compositor.redraw(|display, rect| {
@@ -816,6 +888,7 @@ impl OrbitalScheme {
                     &focused_title,
                     &running_apps,
                     focused_app_kind,
+                    self.volume_value,
                 );
                 crate::prof::add_chrome(crate::prof::since(_c));
             }
@@ -917,6 +990,33 @@ impl OrbitalScheme {
         }
 
         self.volume_osd = true;
+    }
+
+    /// Quick-settings [-]/[+] buttons: same write path as `volume()`, minus
+    /// the OSD (the click itself is feedback enough).
+    #[cfg(feature = "ziqa-bga-direct")]
+    fn adjust_volume(&mut self, delta: i32) {
+        self.volume_value = cmp::max(0, cmp::min(100, self.volume_value + delta));
+        if let Err(err) = fs::write("/scheme/audio/volume", format!("{}", self.volume_value)) {
+            error!("failed to write volume: {}", err);
+            return;
+        }
+        // Repaint the Quick Settings window and the status island.
+        if let Some(id) = self
+            .native_shell
+            .window_for_app(crate::native_shell::NativeAppKind::QuickSettings)
+        {
+            if let Some(window) = self.windows.get(&id) {
+                self.compositor.schedule(window.rect());
+            }
+        }
+        let screen = self.compositor.screen_rect();
+        self.compositor.schedule(Rect::new(
+            screen.left(),
+            screen.top(),
+            screen.width(),
+            crate::shoji_bar::BAR_H,
+        ));
     }
 
     // Tab through the list of selectable windows, changing window order and focus to bring
@@ -1223,7 +1323,13 @@ impl OrbitalScheme {
             #[cfg(not(feature = "ziqa-bga-direct"))]
             let is_native = false;
 
-            Self::tile_window(&mut self.compositor, &mut self.windows, is_native, id, position);
+            Self::tile_window(
+                &mut self.compositor,
+                &mut self.windows,
+                is_native,
+                id,
+                position,
+            );
         }
     }
 
@@ -1760,6 +1866,39 @@ impl OrbitalScheme {
         self.mouse_event(MouseEvent { x, y });
     }
 
+    /// Restore/focus a running native app, or open a new window for it.
+    #[cfg(feature = "ziqa-bga-direct")]
+    fn launch_native_app(&mut self, kind: crate::native_shell::NativeAppKind) {
+        if let Some(existing_id) = self.native_shell.window_for_app(kind) {
+            self.restore_or_focus_window(existing_id);
+        } else {
+            let (w, h, title) = match kind {
+                crate::native_shell::NativeAppKind::Terminal => (600, 400, "Terminal"),
+                crate::native_shell::NativeAppKind::Files => (500, 350, "Files"),
+                crate::native_shell::NativeAppKind::Settings => (400, 300, "Settings"),
+                crate::native_shell::NativeAppKind::Launcher => (640, 420, "Launcher"),
+                crate::native_shell::NativeAppKind::Calendar => (560, 460, "Calendar"),
+                crate::native_shell::NativeAppKind::QuickSettings => (360, 260, "Quick Settings"),
+            };
+            // Quick Settings docks under the status island (top-right) like
+            // Shoji's panel; window.y is the content top and the 28px title
+            // bar sits above it, so leave room for both. Everything else
+            // centers.
+            let (x, y) = if kind == crate::native_shell::NativeAppKind::QuickSettings {
+                let screen = self.compositor.screen_rect();
+                (
+                    screen.right() - w as i32 - 12,
+                    screen.top() + crate::shoji_bar::BAR_H as i32 + 34,
+                )
+            } else {
+                (-1, -1)
+            };
+            if let Ok(id) = self.window_new(x, y, w, h, "r", title.to_string()) {
+                self.native_shell.register_app(id, kind);
+            }
+        }
+    }
+
     fn button_event(&mut self, event: ButtonEvent) {
         // Check for focus switch, dragging, and forward mouse events to applications
         match self.dragging {
@@ -1767,6 +1906,13 @@ impl OrbitalScheme {
                 let mut focus = WindowId(0);
                 let mut close_id: Option<WindowId> = None;
                 let mut minimize_id: Option<WindowId> = None;
+                // Native content clicks (launcher tiles, quick-settings
+                // buttons) are resolved after the loop: the order iterator
+                // borrows self.order for the whole loop body.
+                #[cfg(feature = "ziqa-bga-direct")]
+                let mut pending_launch: Option<crate::native_shell::NativeAppKind> = None;
+                #[cfg(feature = "ziqa-bga-direct")]
+                let mut pending_volume: Option<i32> = None;
                 for id in self.order.iter_front_to_back() {
                     if let Some(window) = self.windows.get(&id) {
                         if window.rect().contains(self.cursor_x, self.cursor_y) {
@@ -1776,8 +1922,47 @@ impl OrbitalScheme {
                                     self.dragging =
                                         DragMode::Title(id, self.cursor_x, self.cursor_y);
                                 }
-                            } else if let Some(window) = self.windows.get_mut(&id) {
-                                window.event(event.to_event());
+                            } else {
+                                // Native app content: launcher tiles launch an
+                                // app and close the launcher; quick-settings
+                                // buttons adjust volume. Computed with shared
+                                // borrows first so the &mut self actions below
+                                // can't conflict.
+                                #[cfg(feature = "ziqa-bga-direct")]
+                                let native_click = if event.left && !self.cursor_left {
+                                    if let Some(w) = self.windows.get(&id) {
+                                        self.native_shell.content_click(
+                                            id,
+                                            self.cursor_x - w.x,
+                                            self.cursor_y - w.y,
+                                            w.iwidth(),
+                                            w.iheight(),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                #[cfg(feature = "ziqa-bga-direct")]
+                                match native_click {
+                                    Some(crate::native_shell::NativeClick::LaunchApp(kind)) => {
+                                        pending_launch = Some(kind);
+                                        close_id = Some(id);
+                                    }
+                                    Some(crate::native_shell::NativeClick::VolumeDelta(d)) => {
+                                        pending_volume = Some(d);
+                                    }
+                                    None => {}
+                                }
+                                if let Some(window) = self.windows.get_mut(&id) {
+                                    #[cfg(not(feature = "ziqa-bga-direct"))]
+                                    window.event(event.to_event());
+                                    #[cfg(feature = "ziqa-bga-direct")]
+                                    if native_click.is_none() {
+                                        window.event(event.to_event());
+                                    }
+                                }
                                 if event.left && !self.cursor_left
                                     || event.middle && !self.cursor_middle
                                     || event.right && !self.cursor_right
@@ -1790,8 +1975,8 @@ impl OrbitalScheme {
                             //TODO: Trigger max and exit on release
                             if event.left && !self.cursor_left {
                                 let hit_min = window.min_contains(self.cursor_x, self.cursor_y);
-                                let hit_max =
-                                    window.max_contains(self.cursor_x, self.cursor_y) && window.resizable;
+                                let hit_max = window.max_contains(self.cursor_x, self.cursor_y)
+                                    && window.resizable;
                                 let hit_close = window.close_contains(self.cursor_x, self.cursor_y)
                                     && !window.unclosable;
                                 focus = id;
@@ -1896,31 +2081,15 @@ impl OrbitalScheme {
                     }
                 }
 
-                // Dock icon click → restore/focus a running native app, or launch it.
+                // Dock/bar island click → restore/focus a running native app, or launch it.
                 #[cfg(feature = "ziqa-bga-direct")]
                 if focus.0 == 0 && event.left && !self.cursor_left {
                     let screen = self.compositor.screen_rect();
-                    if let crate::native_shell::ShellAction::Launch(kind) =
-                        self.native_shell.hit_test(self.cursor_x, self.cursor_y, &screen)
+                    if let crate::native_shell::ShellAction::Launch(kind) = self
+                        .native_shell
+                        .hit_test(self.cursor_x, self.cursor_y, &screen)
                     {
-                        if let Some(existing_id) = self.native_shell.window_for_app(kind) {
-                            self.restore_or_focus_window(existing_id);
-                        } else {
-                            let (w, h, title) = match kind {
-                                crate::native_shell::NativeAppKind::Terminal => {
-                                    (600, 400, "Terminal")
-                                }
-                                crate::native_shell::NativeAppKind::Files => {
-                                    (500, 350, "Files")
-                                }
-                                crate::native_shell::NativeAppKind::Settings => {
-                                    (400, 300, "Settings")
-                                }
-                            };
-                            if let Ok(id) = self.window_new(-1, -1, w, h, "r", title.to_string()) {
-                                self.native_shell.register_app(id, kind);
-                            }
-                        }
+                        self.launch_native_app(kind);
                     }
                 }
 
@@ -1929,6 +2098,19 @@ impl OrbitalScheme {
                     #[cfg(feature = "ziqa-bga-direct")]
                     self.native_shell.remove_app(id);
                     self.handle_window_close(id);
+                }
+
+                // Launcher tile pick → open the chosen app (after the order
+                // iterator's borrow ended).
+                #[cfg(feature = "ziqa-bga-direct")]
+                if let Some(kind) = pending_launch {
+                    self.launch_native_app(kind);
+                }
+
+                // Quick-settings volume button → adjust and repaint window+bar.
+                #[cfg(feature = "ziqa-bga-direct")]
+                if let Some(delta) = pending_volume {
+                    self.adjust_volume(delta);
                 }
             }
             _ => {

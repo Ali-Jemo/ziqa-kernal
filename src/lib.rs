@@ -33,13 +33,13 @@ pub mod doom;
 pub mod ebpf;
 #[cfg(feature = "net")]
 pub mod net;
-#[cfg(feature = "wayland")]
-pub mod wayland;
 #[cfg(feature = "shell")]
 pub mod shell;
 #[cfg(feature = "games")]
 pub mod tetris;
 pub mod userspace;
+#[cfg(feature = "wayland")]
+pub mod wayland;
 #[cfg(feature = "you-shell-checkpoint")]
 pub mod you_shell_checkpoint;
 #[cfg(feature = "zig-hotpaths")]
@@ -49,9 +49,17 @@ pub mod zig_kernel_ops;
 
 // tests always available but some test bodies may be cfg-gated
 pub mod tests;
-pub mod tests_fix;
+pub mod tests_fixed;
+pub mod tests_mem;
 #[cfg(feature = "net")]
 pub mod tests_net;
+pub mod tests_sched;
+pub mod tests_security;
+
+#[cfg(feature = "fault-injection")]
+pub mod fault_injection;
+#[cfg(feature = "soak")]
+pub mod soak;
 
 pub use init::{init, init_abi_registry};
 

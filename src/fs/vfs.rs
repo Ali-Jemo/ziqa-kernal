@@ -120,27 +120,9 @@ impl Vfs {
     pub fn handle_scheme(&self, path: &str, flags: usize) -> Option<Result<usize, AbiError>> {
         if let Some(pos) = path.find(':') {
             let scheme_name = &path[..pos];
-            crate::println!(
-                "[VFS::handle_scheme] path='{}' -> scheme='{}'",
-                path,
-                scheme_name
-            );
             let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(scheme_name);
-            let result = scheme.map(|scheme| scheme.open(path, flags));
-            if result.is_some() {
-                crate::println!("[VFS::handle_scheme] scheme '{}' handled OK", scheme_name);
-            } else {
-                crate::println!(
-                    "[VFS::handle_scheme] scheme '{}' NOT FOUND in registry",
-                    scheme_name
-                );
-            }
-            result
+            scheme.map(|scheme| scheme.open(path, flags))
         } else {
-            crate::println!(
-                "[VFS::handle_scheme] path='{}' has no colon, not a scheme path",
-                path
-            );
             None
         }
     }
@@ -166,7 +148,17 @@ impl Vfs {
             let next = {
                 let guard = current.read();
                 match &*guard {
-                    VfsNode::Directory { children, .. } => children.get(part).cloned(),
+                    // FAT LFNs preserve creator case while short names are
+                    // lowercased on mount; exact BTreeMap lookup then misses
+                    // "/fat/UL-TEST.CMD" vs "ul-test.cmd". Match ignore-case.
+                    VfsNode::Directory { children, .. } => {
+                        children.get(part).cloned().or_else(|| {
+                            children
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(part))
+                                .map(|(_, v)| v.clone())
+                        })
+                    }
                     VfsNode::File { .. } => return Err(AbiError::Other("ENOTDIR")),
                 }
             };
@@ -664,14 +656,7 @@ impl Vfs {
     ) -> Result<usize, AbiError> {
         match handle {
             VfsHandle::File(file) => file.lock().read(buf, offset),
-            VfsHandle::Scheme { scheme, handle_id } => {
-                let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(scheme);
-                if let Some(s) = scheme {
-                    s.read(*handle_id, buf)
-                } else {
-                    Err(AbiError::Other("Scheme not found"))
-                }
-            }
+            VfsHandle::Scheme { scheme, handle_id } => drop_scheme_read(scheme, *handle_id, buf),
         }
     }
 
@@ -736,4 +721,24 @@ pub fn register_mount(source: &str, target: &str, fstype: &str) {
         target: target.to_string(),
         fstype: fstype.to_string(),
     });
+}
+
+/// Route a path with a scheme prefix to the scheme registry, holding no VFS
+/// guard. Scheme opens may block, so they must never run under the VFS lock.
+pub fn handle_scheme_unlocked(path: &str, flags: usize) -> Option<Result<usize, AbiError>> {
+    let pos = path.find(':')?;
+    let scheme_name = &path[..pos];
+    let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(scheme_name);
+    scheme.map(|s| s.open(path, flags))
+}
+
+/// Perform a scheme read with no VFS guard held. Scheme reads may block
+/// (`irq:` waits for an interrupt); holding the VFS lock across that blocked
+/// task is what starved every writer.
+pub fn drop_scheme_read(name: &str, handle_id: usize, buf: &mut [u8]) -> Result<usize, AbiError> {
+    let scheme = crate::scheme::SCHEME_REGISTRY.lock().get(name);
+    match scheme {
+        Some(s) => s.read(handle_id, buf),
+        None => Err(AbiError::Other("Scheme not found")),
+    }
 }

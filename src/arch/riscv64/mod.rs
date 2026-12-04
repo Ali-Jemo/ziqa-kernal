@@ -1,6 +1,5 @@
 /// RISC-V (RV64) specific architecture support for ZiqaKernel
 /// Based on Redox OS implementation.
-
 pub mod consts;
 pub mod device;
 pub mod interrupt;
@@ -51,10 +50,39 @@ pub struct CpuState {
 impl CpuState {
     pub const fn zero() -> Self {
         Self {
-            ra: 0, sp: 0, gp: 0, tp: 0, t0: 0, t1: 0, t2: 0, s0: 0, s1: 0,
-            a0: 0, a1: 0, a2: 0, a3: 0, a4: 0, a5: 0, a6: 0, a7: 0, s2: 0,
-            s3: 0, s4: 0, s5: 0, s6: 0, s7: 0, s8: 0, s9: 0, s10: 0, s11: 0,
-            t3: 0, t4: 0, t5: 0, t6: 0, sepc: 0, sstatus: 0,
+            ra: 0,
+            sp: 0,
+            gp: 0,
+            tp: 0,
+            t0: 0,
+            t1: 0,
+            t2: 0,
+            s0: 0,
+            s1: 0,
+            a0: 0,
+            a1: 0,
+            a2: 0,
+            a3: 0,
+            a4: 0,
+            a5: 0,
+            a6: 0,
+            a7: 0,
+            s2: 0,
+            s3: 0,
+            s4: 0,
+            s5: 0,
+            s6: 0,
+            s7: 0,
+            s8: 0,
+            s9: 0,
+            s10: 0,
+            s11: 0,
+            t3: 0,
+            t4: 0,
+            t5: 0,
+            t6: 0,
+            sepc: 0,
+            sstatus: 0,
         }
     }
 }
@@ -214,23 +242,27 @@ pub fn init_kthread_stack(proc: &mut crate::process::Process, entry: u64, arg: u
             sp -= 112;
             let slots = sp as *mut u64;
             slots.add(13).write(proc.entry_point.as_u64()); // RA
-            slots.add(12).write(0);  // S0
-            slots.add(11).write(0);  // S1
-            slots.add(10).write(0);  // S2
-            slots.add(9).write(0);   // S3
-            slots.add(8).write(0);   // S4
-            slots.add(7).write(0);   // S5
-            slots.add(6).write(0);   // S6
-            slots.add(5).write(0);   // S7
-            slots.add(4).write(0);   // S8
-            slots.add(3).write(0);   // S9
-            slots.add(2).write(0);   // S10
+            slots.add(12).write(0); // S0
+            slots.add(11).write(0); // S1
+            slots.add(10).write(0); // S2
+            slots.add(9).write(0); // S3
+            slots.add(8).write(0); // S4
+            slots.add(7).write(0); // S5
+            slots.add(6).write(0); // S6
+            slots.add(5).write(0); // S7
+            slots.add(4).write(0); // S8
+            slots.add(3).write(0); // S9
+            slots.add(2).write(0); // S10
             slots.add(1).write(entry); // S11 -> entry
             // S11 is used by trampoline to call the function
             slots.add(11).write(arg); // S1 -> arg
             proc.kernel_stack_ptr = sp;
         }
     }
+}
+
+pub fn cpu_count() -> u32 {
+    1
 }
 
 pub fn current_pid() -> Option<crate::process::Pid> {
@@ -277,7 +309,9 @@ where
 }
 
 pub fn yield_now() {
-    unsafe { core::arch::asm!("ecall"); }
+    unsafe {
+        core::arch::asm!("ecall");
+    }
 }
 
 pub fn init_process_stack(proc: &mut crate::process::Process) {
@@ -287,9 +321,11 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             let kstack_top = proc.kernel_stack_top;
             // Setup CpuState on kernel stack for jump_to_user_stub
             let mut sp = kstack_top;
-            sp -= 8; *(sp as *mut u64) = 0x20; // sstatus (User mode + SPIE)
-            sp -= 8; *(sp as *mut u64) = proc.entry_point.as_u64(); // sepc
-            
+            sp -= 8;
+            *(sp as *mut u64) = 0x20; // sstatus (User mode + SPIE)
+            sp -= 8;
+            *(sp as *mut u64) = proc.entry_point.as_u64(); // sepc
+
             // Registers x31 down to x0 (32 registers)
             // x2 is user sp
             for i in (0..32).rev() {
@@ -300,14 +336,16 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
                     *(sp as *mut u64) = 0;
                 }
             }
-            
+
             let ret_addr_ptr = (sp - 8) as *mut u64;
             ret_addr_ptr.write(jump_to_user_stub as *const () as u64);
-            
+
             // Context switch preserved registers (ra, s0-s11 - 13 registers)
             let mut ctx_sp = sp - 8;
-            for _ in 0..14 { // ra + s0-s11 + padding
-                ctx_sp -= 8; *(ctx_sp as *mut u64) = 0;
+            for _ in 0..14 {
+                // ra + s0-s11 + padding
+                ctx_sp -= 8;
+                *(ctx_sp as *mut u64) = 0;
             }
             proc.kernel_stack_ptr = ctx_sp;
         }

@@ -647,6 +647,20 @@ pub fn run_all() {
     // ── Network loopback tests ───────────────────────────────────────────────
     #[cfg(feature = "net")]
     {
+        test!("net: tcp scheme parses endpoints", {
+            use crate::scheme::tcp::TcpScheme;
+            use smoltcp::wire::{IpAddress, Ipv4Address};
+
+            let ok = match TcpScheme::parse_endpoint("tcp://127.0.0.1:8080") {
+                Ok(ep) => {
+                    ep.port == 8080 && ep.addr == IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1))
+                }
+                Err(_) => false,
+            };
+            ok && TcpScheme::parse_endpoint("tcp:127.0.0.1:bad").is_err()
+                && TcpScheme::parse_endpoint("tcp:").is_err()
+        });
+
         test!("net: loopback transmit echoes to rx", {
             use crate::net::NET;
             let mut net = NET.lock();
@@ -964,6 +978,175 @@ pub fn run_all() {
                     ok && restored
                 })()
             });
+
+            test!("ziqafs: journal replays an inode on mount", {
+                (|| -> bool {
+                    use crate::drivers::block::{BlockDevice, SECTOR_SIZE};
+                    use crate::fs::ziqafs::{self, Inode, JournalOp, inode, journal};
+                    use alloc::sync::Arc;
+
+                    struct MemDev(spin::Mutex<alloc::vec::Vec<u8>>);
+                    impl BlockDevice for MemDev {
+                        fn read_sectors(
+                            &self,
+                            sector: u64,
+                            count: u32,
+                            buf: &mut [u8],
+                        ) -> Result<(), crate::abi::AbiError> {
+                            let data = self.0.lock();
+                            let off = sector as usize * SECTOR_SIZE;
+                            let len = count as usize * SECTOR_SIZE;
+                            if off + len > data.len() || buf.len() < len {
+                                return Err(crate::abi::AbiError::OutOfBounds);
+                            }
+                            buf[..len].copy_from_slice(&data[off..off + len]);
+                            Ok(())
+                        }
+                        fn write_sectors(
+                            &self,
+                            sector: u64,
+                            count: u32,
+                            buf: &[u8],
+                        ) -> Result<(), crate::abi::AbiError> {
+                            let mut data = self.0.lock();
+                            let off = sector as usize * SECTOR_SIZE;
+                            let len = count as usize * SECTOR_SIZE;
+                            if off + len > data.len() || buf.len() < len {
+                                return Err(crate::abi::AbiError::OutOfBounds);
+                            }
+                            data[off..off + len].copy_from_slice(&buf[..len]);
+                            Ok(())
+                        }
+                        fn total_sectors(&self) -> u64 {
+                            (self.0.lock().len() / SECTOR_SIZE) as u64
+                        }
+                    }
+
+                    let dev: Arc<dyn BlockDevice> =
+                        Arc::new(MemDev(spin::Mutex::new(alloc::vec![0u8; 8 * 1024 * 1024])));
+                    let formatted = match ziqafs::ZiqaFs::format(dev.clone()) {
+                        Ok(fs) => fs,
+                        Err(_) => return false,
+                    };
+                    let inode_id = 1; // root inode created by format
+                    let mut ino = match inode::read_inode(&*dev, inode_id) {
+                        Ok(i) => i,
+                        Err(_) => return false,
+                    };
+                    ino.nlink = 7;
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            &ino as *const Inode as *const u8,
+                            core::mem::size_of::<Inode>(),
+                        )
+                    };
+                    if journal::journal_commit(&*dev, JournalOp::WriteInode, inode_id, bytes)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    // Simulate a crash after commit but before the inode write:
+                    // mount must restore nlink from the journal.
+                    ino.nlink = 1;
+                    if inode::write_inode(&*dev, inode_id, &ino).is_err() {
+                        return false;
+                    }
+                    drop(formatted);
+                    let mounted = match ziqafs::ZiqaFs::mount(dev.clone()) {
+                        Ok(fs) => fs,
+                        Err(_) => return false,
+                    };
+                    let guard = mounted.lock();
+                    let restored = match inode::read_inode(&*guard.device, inode_id) {
+                        Ok(i) => i.nlink == 7,
+                        Err(_) => false,
+                    };
+                    let (_, hdr) = match journal::journal_read(&*guard.device) {
+                        Ok(v) => v,
+                        Err(_) => return false,
+                    };
+                    // Replayed log is retired so later mounts do not reapply it.
+                    restored && hdr.committed == 0
+                })()
+            });
+
+            // Differential: clean image is ok; a bogus allocated bitmap bit is a leak.
+            test!("ziqafs: fsck clean ok + leaked bitmap bit fails", {
+                (|| -> bool {
+                    use crate::drivers::block::{BlockDevice, SECTOR_SIZE};
+                    use crate::fs::ziqafs::{self, BITMAP_BLOCK, BLOCK_SIZE, block};
+                    use alloc::sync::Arc;
+
+                    struct MemDev(spin::Mutex<alloc::vec::Vec<u8>>);
+                    impl BlockDevice for MemDev {
+                        fn read_sectors(
+                            &self,
+                            sector: u64,
+                            count: u32,
+                            buf: &mut [u8],
+                        ) -> Result<(), crate::abi::AbiError> {
+                            let data = self.0.lock();
+                            let off = sector as usize * SECTOR_SIZE;
+                            let len = count as usize * SECTOR_SIZE;
+                            if off + len > data.len() || buf.len() < len {
+                                return Err(crate::abi::AbiError::OutOfBounds);
+                            }
+                            buf[..len].copy_from_slice(&data[off..off + len]);
+                            Ok(())
+                        }
+                        fn write_sectors(
+                            &self,
+                            sector: u64,
+                            count: u32,
+                            buf: &[u8],
+                        ) -> Result<(), crate::abi::AbiError> {
+                            let mut data = self.0.lock();
+                            let off = sector as usize * SECTOR_SIZE;
+                            let len = count as usize * SECTOR_SIZE;
+                            if off + len > data.len() || buf.len() < len {
+                                return Err(crate::abi::AbiError::OutOfBounds);
+                            }
+                            data[off..off + len].copy_from_slice(&buf[..len]);
+                            Ok(())
+                        }
+                        fn total_sectors(&self) -> u64 {
+                            (self.0.lock().len() / SECTOR_SIZE) as u64
+                        }
+                    }
+
+                    let dev: Arc<dyn BlockDevice> =
+                        Arc::new(MemDev(spin::Mutex::new(alloc::vec![0u8; 8 * 1024 * 1024])));
+                    let fs = match ziqafs::ZiqaFs::format(dev.clone()) {
+                        Ok(fs) => fs,
+                        Err(_) => return false,
+                    };
+                    let mut guard = fs.lock();
+                    let before = ziqafs::ZiqaFs::fsck(&mut guard);
+                    let mut bitmap = [0u8; BLOCK_SIZE];
+                    if block::read_block(&*dev, BITMAP_BLOCK, &mut bitmap).is_err() {
+                        return false;
+                    }
+                    // Flip a free data-area bit so bitmap says allocated but no inode owns it.
+                    let start = guard.sb.first_data_block as usize;
+                    let end = guard.sb.total_blocks as usize;
+                    let mut flipped = false;
+                    for b in start..end {
+                        if bitmap[b / 8] & (1 << (b % 8)) == 0 {
+                            bitmap[b / 8] |= 1 << (b % 8);
+                            flipped = true;
+                            break;
+                        }
+                    }
+                    if !flipped || block::write_block(&*dev, BITMAP_BLOCK, &bitmap).is_err() {
+                        return false;
+                    }
+                    let after = ziqafs::ZiqaFs::fsck(&mut guard);
+                    let leak_grew = after.leaked_blocks > before.leaked_blocks;
+                    guard.sb.magic = 0;
+                    let bad_magic = ziqafs::ZiqaFs::fsck(&mut guard);
+                    leak_grew && !bad_magic.ok
+                })()
+            });
         }
 
         test!("memory: contiguous DMA frame run is physically adjacent", {
@@ -1065,7 +1248,26 @@ pub fn run_all() {
         crate::tests_net::run_socket_tests();
     }
 
-    crate::tests_fix::run_all();
+    {
+        let (p, f) = crate::tests_sched::run_all();
+        passed += p;
+        failed += f;
+    }
+    {
+        let (p, f) = crate::tests_mem::run_all();
+        passed += p;
+        failed += f;
+    }
+    {
+        let (p, f) = crate::tests_security::run_all();
+        passed += p;
+        failed += f;
+    }
+    {
+        let (p, f) = crate::tests_fixed::run_all();
+        passed += p;
+        failed += f;
+    }
 
     println!("[TEST] Results: {}/{} passed", passed, passed + failed);
 

@@ -153,7 +153,7 @@ build_shlib() {
 }
 
 # --------------------------------------------------------------- probe table
-probe_names() { echo "mmap alias tail hash read id reuse signal reap auxv shlib"; }
+probe_names() { echo "mmap alias tail hash read id reuse signal reap auxv shlib userptr fd_stress mmap_stress signal_stress libc_smoke"; }
 
 probe_source() {
   case "$1" in
@@ -167,6 +167,11 @@ probe_source() {
     signal) echo "$ROOT/userspace/probes/signal.c" ;;
     reap)   echo "$ROOT/userspace/probes/reap_probe.c" ;;
     auxv)   echo "$ROOT/userspace/probes/auxv.c" ;;
+    userptr) echo "$ROOT/userspace/probes/userptr.c" ;;
+    fd_stress) echo "$ROOT/userspace/probes/fd_stress.c" ;;
+    mmap_stress) echo "$ROOT/userspace/probes/mmap_stress.c" ;;
+    signal_stress) echo "$ROOT/userspace/probes/signal_stress.c" ;;
+    libc_smoke) echo "$ROOT/userspace/probes/libc_smoke.c" ;;
   esac
 }
 
@@ -184,6 +189,11 @@ probe_expect() {
     reap)   echo 'REAPCHECK phases=2 verdict=PASS' ;;
     auxv)   echo 'AUXVCHECK .*verdict=PASS' ;;
     shlib) echo 'GLIBC_SHARED value=43 verdict=PASS' ;;
+    userptr) echo 'USERPTRCHECK .*verdict=PASS' ;;
+    fd_stress) echo 'FDSTRESS .*verdict=PASS' ;;
+    mmap_stress) echo 'MMAPSTRESS .*verdict=PASS' ;;
+    signal_stress) echo 'SIGNALSTRESS .*verdict=PASS' ;;
+    libc_smoke) echo 'LIBCPASS' ;;
   esac
 }
 
@@ -200,6 +210,11 @@ probe_fail_re() {
     reap)   echo 'REAPCHECK .*verdict=FAIL' ;;
     auxv)   echo 'AUXVCHECK .*verdict=FAIL' ;;
     shlib) echo 'GLIBC_SHARED .*verdict=FAIL|error while loading|undefined symbol' ;;
+    userptr) echo 'USERPTRFAIL|USERPTRCHECK .*verdict=FAIL' ;;
+    fd_stress) echo 'FDSTRESS .*verdict=FAIL' ;;
+    mmap_stress) echo 'MMAPSTRESS .*verdict=FAIL' ;;
+    signal_stress) echo 'SIGNALSTRESS .*verdict=FAIL' ;;
+    libc_smoke) echo 'LIBCFAIL' ;;
   esac
 }
 

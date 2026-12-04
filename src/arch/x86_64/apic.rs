@@ -75,7 +75,11 @@ pub fn init(acpi: &crate::drivers::acpi::AcpiInfo) {
     crate::klog!(
         crate::klog::Level::Info,
         "APIC: Local APIC at {:#x} (virt {:#x}), I/O APIC at {:#x} (virt {:#x}) ({} entries)",
-        lapic_phys, lapic_virt, ioapic_phys, ioapic_virt, unsafe { IOAPIC_COUNT },
+        lapic_phys,
+        lapic_virt,
+        ioapic_phys,
+        ioapic_virt,
+        unsafe { IOAPIC_COUNT },
     );
 }
 
@@ -83,7 +87,11 @@ pub fn enable() {
     write_lapic(LAPIC_TPR, 0);
     let svr = read_lapic(LAPIC_SVR);
     write_lapic(LAPIC_SVR, svr | 0x100 | SPURIOUS_VECTOR as u32);
-    crate::klog!(crate::klog::Level::Info, "APIC: enabled (SVR={:#x})", svr | 0x100 | SPURIOUS_VECTOR as u32);
+    crate::klog!(
+        crate::klog::Level::Info,
+        "APIC: enabled (SVR={:#x})",
+        svr | 0x100 | SPURIOUS_VECTOR as u32
+    );
 }
 
 pub fn disable_pic() {
@@ -153,7 +161,9 @@ pub fn redirect_irq(irq: u8, vector: u8, apic_id: u32) {
     crate::klog!(
         crate::klog::Level::Info,
         "IOAPIC: IRQ {} -> vector {} (dest APIC {})",
-        irq, vector, apic_id,
+        irq,
+        vector,
+        apic_id,
     );
 }
 
@@ -179,10 +189,12 @@ pub fn send_init_ipi(apic_id: u32) {
 }
 
 pub fn send_sipi(apic_id: u32, vector: u8) {
+    // SIPI vector: AP starts at physical address (vector << 4). The trampoline
+    // lives at 0x7000, so the caller MUST pass 0x70. Vector range is 0x20-0xFF.
     write_lapic(LAPIC_ICR_HIGH, apic_id << 24);
     write_lapic(
         LAPIC_ICR_LOW,
-        (vector as u32) | (IcrDeliveryMode::StartUp as u32) << 8,
+        ((vector as u32) << 8) | ((IcrDeliveryMode::StartUp as u32) << 8),
     );
     wait_icr_idle();
 }
@@ -191,7 +203,7 @@ pub fn send_ipi_fixed(apic_id: u32, vector: u8) {
     write_lapic(LAPIC_ICR_HIGH, apic_id << 24);
     write_lapic(
         LAPIC_ICR_LOW,
-        (vector as u32) | (IcrDeliveryMode::Fixed as u32) << 8,
+        ((vector as u32) << 8) | ((IcrDeliveryMode::Fixed as u32) << 8),
     );
     wait_icr_idle();
 }
@@ -199,15 +211,28 @@ pub fn send_ipi_fixed(apic_id: u32, vector: u8) {
 pub fn send_ipi_broadcast(vector: u8, shorthand: IcrDestShorthand) {
     write_lapic(
         LAPIC_ICR_LOW,
-        (vector as u32)
-            | (IcrDeliveryMode::Fixed as u32) << 8
-            | (shorthand as u32) << 18,
+        ((vector as u32) << 8)
+            | ((IcrDeliveryMode::Fixed as u32) << 8)
+            | ((shorthand as u32) << 18),
     );
     wait_icr_idle();
 }
 
 fn wait_icr_idle() {
+    // ponytail: bound the ICR-busy wait. INIT/SIPI IPIs don't need an ack, and
+    // QEMU TCG's APIC emulation can leave the delivery-status bit stuck; an
+    // unbounded spin here wedged SMP bringup entirely. 2M spins is ~ms on
+    // real HW and still generous under TCG.
+    let mut spins = 0u32;
     while read_lapic(LAPIC_ICR_LOW) & (1 << 12) != 0 {
+        spins += 1;
+        if spins == 2_000_000 {
+            crate::println!(
+                "[APIC-DBG] ICR busy stuck, ICR_LOW={:#x}",
+                read_lapic(LAPIC_ICR_LOW)
+            );
+            break;
+        }
         core::hint::spin_loop();
     }
 }
@@ -342,4 +367,3 @@ pub const ERROR_VECTOR: u8 = 0x31;
 pub const IPI_RESCHEDULE_VECTOR: u8 = 0x34;
 pub const IPI_TLB_SHOOTDOWN_VECTOR: u8 = 0x35;
 pub const IPI_HALT_VECTOR: u8 = 0x36;
-

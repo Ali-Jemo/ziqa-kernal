@@ -33,6 +33,7 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_FCHOWN => Some(ret(sys_fchown(ctx))),
         nr::SYS_FSYNC => Some(ret(sys_fsync(ctx))),
         nr::SYS_FTRUNCATE => Some(ret(sys_ftruncate(ctx))),
+        nr::SYS_FALLOCATE => Some(ret(sys_fallocate(ctx))),
         _ => None,
     }
 }
@@ -116,8 +117,13 @@ fn sys_dup3(ctx: &mut SyscallContext) -> Result<u64, u64> {
     if flags & !O_CLOEXEC != 0 || oldfd == newfd {
         return Err(errno::EINVAL);
     }
+    let pid = ctx.process.pid.0;
     match ctx.process.fds.dup(oldfd as usize, Some(newfd as usize)) {
-        Some(fd) => Ok(fd as u64),
+        Some(fd) => {
+            #[cfg(feature = "net")]
+            crate::net::socket::clone_socket_for(pid, oldfd as usize, fd);
+            Ok(fd as u64)
+        }
         // matches sys_dup2's -EBADF for a bad source fd
         None => Err(errno::EBADF),
     }
@@ -351,4 +357,53 @@ fn sys_ftruncate(ctx: &mut SyscallContext) -> Result<u64, u64> {
         // do not pretend the size changed on a filesystem that ignored it
         Err(_) => Err(EOPNOTSUPP),
     }
+}
+
+/// sys_fallocate(fd, mode, offset, len) → 0 / -errno
+///
+/// Weston's os_create_anonymous_file() reserves space on the memfd it just
+/// made for a compiled keymap. The backing store here is RAM, so succeeding
+/// after validating the arguments is the honest behaviour; reporting ENOSYS
+/// made Weston abort keymap setup ("failed to create anonymous file").
+fn sys_fallocate(ctx: &mut SyscallContext) -> Result<u64, u64> {
+    const EINVAL: u64 = 22;
+    const EBADF: u64 = 9;
+    const EFBIG: u64 = 27;
+
+    let fd = ctx.args[0] as usize;
+    let mode = ctx.args[1] as u32;
+    let offset = ctx.args[2] as i64;
+    let len = ctx.args[3] as i64;
+
+    let Some(desc) = ctx.process.fds.get(fd) else {
+        return Err(EBADF);
+    };
+    if offset < 0 || len <= 0 || mode != 0 {
+        // Non-zero modes (punch-hole, collapse, zero-range, keep-size) need
+        // real block management; only plain allocation is meaningful here.
+        return Err(EINVAL);
+    }
+
+    let id = match desc.target {
+        crate::process::FdTarget::MemFd(id) => id,
+        _ => return Err(EINVAL),
+    };
+
+    // Plain fallocate EXTENDS the file. Returning success without growing it
+    // left the object shorter than the mapping that followed, so the first
+    // write into the new range was an unbacked page (fatal for Weston's
+    // keymap and shadow buffers).
+    let end = (offset as u64).saturating_add(len as u64);
+    let Some(cur) = crate::ipc::memfd::size(id) else {
+        return Err(EBADF);
+    };
+    if end > (i32::MAX as u64) * 4096 {
+        return Err(EFBIG);
+    }
+    if (end as usize) > cur {
+        if crate::ipc::memfd::truncate(id, end as usize).is_err() {
+            return Err(EINVAL);
+        }
+    }
+    Ok(0)
 }

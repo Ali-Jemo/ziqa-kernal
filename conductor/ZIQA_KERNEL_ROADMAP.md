@@ -1,6 +1,6 @@
 # ZiqaKernel / Axiq-IQ: Status & Engineering Roadmap
-*Updated: Sunday, July 5, 2026*
-This document provides a comprehensive overview of the current state of the ZiqaKernel, its features from the low-level base to the high-level services, and the roadmap of what has been implemented and what remains for the future.
+> **Historical roadmap:** The sections below record 2026 plans and observations, not a current capability or security assessment. Some claims were superseded by later changes. For current source-oriented guidance and the latest scoped boot result, see the [README](../README.md), [syscall ABI](SYSCALLS.md), and [GUI paths](../gui/LIVE_PATH.md). In particular, ignore the historical 50 ms, hardware, full-compatibility, and “verified gaps” claims unless independently re-tested against the revision being used.
+The remainder preserves earlier roadmap notes for historical context.
 
 ---
 
@@ -16,7 +16,8 @@ As of June 2026, **ZiqaKernel** is a sophisticated architectural scaffold and OS
 *   **Security Research**: Experiment with **Instant Recursive Capability Revocation** to sever process access system-wide.
 *   **Bare-metal Demos**: Run DOOM fire effects, a standalone Doom ELF process (via `int 0x80` syscall forwarding), and graphical Tetris directly from the boot screen.
 *   **GPU-Accelerated Compositing**: VirtIO GPU framebuffer with kernel-mode compositor (IPC protocol: CreateSurface, Flush, Damage, BufferAttach, SetPosition, Input) — spawnable via `games` feature flag. Demo client renders to compositor surfaces via SHM buffers.
-*   **Instant-On Resume**: Process snapshot save/restore through FAT32-backed storage. Full process state (registers, VMAs, FDs) serialized and restored at boot for instant-on resume.
+*   **ZDP Display Protocol**: Session-scoped display protocol (`src/ipc/zdp.rs`, `src/scheme/display.rs`) with typed LE wire format, capability-gated open, owner checks, and `PresentAck` gated on real framebuffer output. Smoke-tested by `userspace/zdp_demo.c` / `scripts/zdp-smoke.sh` (untracked as of 2026-11).
+*   **Instant-On Resume**: Process snapshot save/restore through FAT32-backed storage. Full process state (registers, VMAs, FDs) serialized and restored at boot for instant-on resume. *(Caveat: restore silently drops fds ≥ 3 and cannot encode Redox-ABI processes — see Verified gaps.)*
 *   **50ms Boot**: Optimized boot path reaches interactive shell in ~50ms on QEMU/KVM with spin-based APIC calibration and minimal debug output.
 *   **Orbital GUI from Disk**: Orbital compositor loaded from FAT32 disk (`/fat/bin/orbital.elf`) or embedded compressed binary, with full capability grants for File, Memory, DeviceIo, and IPC.
 ---
@@ -40,20 +41,22 @@ As of June 2026, **ZiqaKernel** is a sophisticated architectural scaffold and OS
 *   **Filesystems**:
     *   **VFS**: Virtual Filesystem Switch with mount support.
     *   **ZiqaFS**: Journaling filesystem (Custom).
-    *   **FAT32**: Pure-Rust host-interop driver with file write, cluster allocation, file creation, directory creation, rename, and truncate support.
-    *   **RamFS & Page Cache**: High-speed memory-backed storage and LRU caching.
+    *   **FAT32**: Pure-Rust host-interop driver mounted at `/fat`; read/write and cluster allocation work, but `truncate_on_disk` exists yet is unwired through the VFS (`File::truncate` is unimplemented), and VFS mutations hardcode the `/fat/` prefix — `/disk/` (ZiqaFS) create/remove are disconnected.
+    *   **RamFS**: Memory-backed storage. (`pagecache.rs` exists but is dead code — never invoked.)
 *   **Network Stack**: `smoltcp`-based TCP/UDP socket layer with full server/client support, VirtIO-Net drivers.
-*   **Input/Output**: PS/2 Mouse (clamped 1080p), PS/2 Keyboard, UART serial, VGA LFB. **xHCI USB 3.0 HID** (keyboard/mouse with scancode decoding). **Intel HDA Audio** (codec enumeration via CORB/RIRB).
+*   **Input/Output**: PS/2 Mouse, PS/2 Keyboard, UART serial, VGA/BGA LFB — all functional. **xHCI USB** and **Intel HDA Audio** are registered skeletons (probe/MMIO scaffolding; `poll()` no-op, no PCM path). **VirtIO-GPU** drives the real framebuffer used by the compositor.
 *   **Process Management**:
-    *   **MLFQ Scheduler**: Multi-Level Feedback Queue with priority boosting.
+    *   **CFS-style Scheduler**: Ready-set ordered by virtual runtime (`BTreeSet<(vruntime, Pid)>`); process `priority` is stored but not yet charged into vruntime. (Roadmap previously called this MLFQ — the implementation is DWRR/CFS-like, not multi-level feedback.)
     *   **Ring 3 Isolation**: Full privilege separation with assembly-hardened syscall trampolines.
-    *   **IPC**: Bounded Channels, Signals, Shared Memory (SHM), and `io_uring`.
+    *   **IPC**: Bounded ring-buffer channels (note: channel id 0 is unusable due to an off-by-one), Signals, Shared Memory (SHM, 32×16 MiB regions), AF_UNIX sockets, and a partial `io_uring` fast path.
 *   **Security & Capabilities**:
     *   **Capability Space**: Per-process resource tokens (Files, Devices, IPC).
     *   **Recursive Revocation**: Instant severance of delegated capabilities across descendants.
-*   **ABI Plugin System**:
-    *   **Linux ABI**: 112 unique registered syscalls with 85+ functional implementations.
-    *   **WASM ABI**: Experimental WebAssembly runtime integration.
+    *   **ABI Plugin System**:
+    *   **Linux ABI**: Broad syscall coverage across modular handlers (memory/process/fs/time/net/signal/misc/ebpf), but with stubs — `clone` behaves as `fork` (no threads), `getrandom` is a deterministic LCG, and several calls (`access`, `sysinfo`, `getrlimit`, `chmod`, `link`, `symlink`, `umask`, `madvise`, `msync`, `timerfd_settime`, …) return fabricated success. See `conductor/SYSCALLS.md` §5.
+    *   **Redox ABI**: Registered; delegates most numbers to Linux handlers plus `SYS_FMAP`. ELF `detect` prefers Linux for all `\x7fELF` — Redox ELFs load only via explicit `spawn_redox_elf*`.
+    *   **WASM ABI**: Experimental; interpreter runs in Ring 0 with only `yield`/`random_get`/`proc_exit` host calls.
+    *   **ZiqaNative**: ABI kind exists but **no plugin is registered** — ZiqaNative processes get `UnsupportedSyscall` for non-core/non-ZIQA numbers.
 *   **eBPF Obsidian-Tier**: Advanced VM with Maps (Hash/Array/RingBuf), Tail Calls, Bounded Loops, and Tracepoints.
 *   **Compositor (NWCC)**: VGA-downsampled text-mode window manager with an application API.
 
@@ -78,7 +81,7 @@ As of June 2026, **ZiqaKernel** is a sophisticated architectural scaffold and OS
 *   **BGA Console Fallback**: If VirtIO GPU framebuffer setup fails, the compositor does not take over the display; the BGA framebuffer console remains active so QEMU GTK continues mirroring shell output.
 *   **Keyboard Driver ABI Detection**: Orbital gets Redox ABI by name; keyboard driver ABI detection improved for compatibility.
 *   **Demand Paging Foundation**: Not-present page faults allocate and populate process pages from VMA metadata and stored ELF bytes.
-*   **FAT32**: Full read/write, rename, and truncate functionality.
+*   **FAT32**: Read/write and cluster allocation; rename/truncate routines exist but are not fully wired through the VFS (see Verified gaps).
 *   **Doom ELF Port**: Standalone Doom ELF binary (`src/zig/doom_port.zig`) compiled for x86_64-linux-musl, embedded in the kernel VFS at `/bin/doom`, and executed as a userspace process via `int 0x80` syscall forwarding (FB_BLIT, GET_TICKS, GET_KEY syscalls).
 
 ### 🧪 IN-PROGRESS (Experimental / Needs Maturation)
@@ -93,8 +96,8 @@ As of June 2026, **ZiqaKernel** is a sophisticated architectural scaffold and OS
 *   **Production-grade Graphics**: Move from VGA LFB to real DRM/KMS acceleration. **Progress**: VirtIO GPU driver with framebuffer init, IPC listener, `get_fb_info()`. Kernel-mode compositor with IPC protocol (CreateSurface, Flush, Damage, BufferAttach, SetPosition, Input) and demo client. DRM damage tracking via `MODE_DAMAGE` ioctl and `DrmRect`.
 *   **Multi-Architecture**: Support for `aarch64` (ARM64) or `riscv64`.
 *   **Production Demand Paging**: Current demand paging is functional but rough; anonymous/file-backed page policy, eviction, swap, and stricter VMA source handling are still missing.
-*   **USB Stack**: xHCI USB 3.0 HID driver implemented (PCI probe, MMIO mapping, command/event rings, port enumeration, USB HID boot-keyboard/mouse). Mass storage not yet implemented.
-*   **Sound Subsystem**: Intel HDA driver (PCI class 0x04/0x03 detection, MMIO BAR mapping, CORB/RIRB DMA buffers, codec enumeration). Audio ABI not yet exposed.
+*   **USB Stack**: xHCI scaffolding exists (PCI probe, MMIO mapping, command/event rings) but `poll()` is a no-op — no functional HID input yet. Mass storage not implemented.
+*   **Sound Subsystem**: Intel HDA skeleton (PCI detection, MMIO BAR mapping, CORB/RIRB buffers, codec enumeration scaffolding). No PCM path; audio ABI not exposed.
 *   **Production Kernel Threading**: Need worker pools and affinity controls.
 ---
 
@@ -104,6 +107,20 @@ As of June 2026, **ZiqaKernel** is a sophisticated architectural scaffold and OS
 3.  **Zig Hot-paths (Expansion)**: Extend Zig usage beyond the blitter to VFS, networking, and filesystem hot-paths. The `build.zig` + `build.rs` infrastructure is in place for integrating more Zig code into the kernel.
 4.  **Doom ELF Maturation**: Connect the standalone `doom_port.zig` with `doomgeneric` C source (when imported) for a full playable Doom port. Currently the DG_* exports and syscall layer are ready for linking.
 5.  **Self-Hosting**: Port a compiler (Rustc/Zig) and build tools to run natively on ZiqaKernel.
+
+---
+
+## ⚠️ Historical gaps (static source audit, 2026-11-12; superseded)
+
+Claims above describe implemented source, not runtime-verified behavior. Confirmed defects/gaps, severity-ordered:
+
+*   **Privilege escalation:** ~~`memory:` scheme `write()` performs arbitrary physical-memory writes gated only by a *read* capability~~ **FIXED 2026-11-15** (`src/scheme/memory.rs`: `write()` now requires a write-capable Memory capability, captured at open; boot test in `src/tests_fix.rs`). Redox `SYS_FMAP` framebuffer path still lacks a DeviceIo check (`src/abi/redox.rs`).
+*   **Kernel-memory hazard:** kernel heap `0x4444_4444_0000` sits inside the user half; `mmap(MAP_FIXED)` can overwrite kernel mappings (`src/abi/linux/mod.rs`, `src/memory/paging.rs`).
+*   **Correctness:** FPU double-save clobbers user FPU state per context switch; `sched_yield` never schedules; `rt_sigreturn` clobbers restored RAX; `exit` leaks orphaned children; snapshot restore drops fds ≥ 3.
+*   **Memory leaks:** unmap/PROT_NONE leak frames; LZ4 store costs one frame per compressed page and leaks the source frame; swap/eviction is dead code.
+*   **ABI:** `ZiqaNative` plugin unregistered; WASM interpreter runs in Ring 0; `int 0x80` skips signal delivery and rflags sanitization; no `swapgs`/user GS.
+*   **VFS:** `/fat/` hardcoded in mutations; `/disk/` disconnected for create/remove; rename never persists; truncate unimplemented.
+*   **Perf:** unconditional ready-queue `println!`+`String` alloc every `schedule()`; serial byte writes in the timer tick ISR.
 
 ---
 *ZiqaKernel is an architectural laboratory for exploring the limits of safety-critical systems.*

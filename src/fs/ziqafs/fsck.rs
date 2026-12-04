@@ -1,4 +1,8 @@
 //! Filesystem consistency check (fsck) for ZiqaFS.
+//!
+//! Differential coverage lives in the boot-time suite
+//! (`ziqafs: fsck clean ok + leaked bitmap bit fails` in `src/tests.rs`) —
+//! host `#[cfg(test)]` can't link `zig_kernel_ops` FFI.
 
 use super::block::read_block;
 use super::inode::{inode_get_block, read_inode};
@@ -11,14 +15,24 @@ pub fn fsck(device: &dyn BlockDevice, sb: &Superblock) -> FsckResult {
     let mut leaked_inodes = 0u32;
 
     if sb.magic != MAGIC {
-        return FsckResult { ok: false, errors: 1, leaked_blocks: 0, leaked_inodes: 0 };
+        return FsckResult {
+            ok: false,
+            errors: 1,
+            leaked_blocks: 0,
+            leaked_inodes: 0,
+        };
     }
 
     let mut bitmap = [0u8; BLOCK_SIZE];
     // ARCH: [fsck→block] CS-24 fsck reads BITMAP_BLOCK to compare allocated bits against
     //       blocks reachable from live inodes. Detects leaked blocks; read-only, no writes.
     if read_block(device, BITMAP_BLOCK, &mut bitmap).is_err() {
-        return FsckResult { ok: false, errors: 1, leaked_blocks: 0, leaked_inodes: 0 };
+        return FsckResult {
+            ok: false,
+            errors: 1,
+            leaked_blocks: 0,
+            leaked_inodes: 0,
+        };
     }
 
     let mut reachable = [0u8; BLOCK_SIZE];
@@ -52,7 +66,10 @@ pub fn fsck(device: &dyn BlockDevice, sb: &Superblock) -> FsckResult {
     }
 
     let leaked_blocks = zig_kernel_ops::bitmap_count_leaked(
-        &bitmap, &reachable, sb.first_data_block, sb.total_blocks,
+        &bitmap,
+        &reachable,
+        sb.first_data_block,
+        sb.total_blocks,
     );
     if leaked_blocks > 0 {
         errors += leaked_blocks;
@@ -64,5 +81,10 @@ pub fn fsck(device: &dyn BlockDevice, sb: &Superblock) -> FsckResult {
         errors += 1;
     }
 
-    FsckResult { ok: errors == 0, errors, leaked_blocks, leaked_inodes }
+    FsckResult {
+        ok: errors == 0,
+        errors,
+        leaked_blocks,
+        leaked_inodes,
+    }
 }

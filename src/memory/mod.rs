@@ -223,7 +223,14 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), ()> {
                     return Err(());
                 }
             }
-            None => return Err(()),
+            // Untouched stack/heap pages are in a writable VMA but have no PTE
+            // yet. Demand-page them here so rt_sigprocmask(oldset)/etc. do not
+            // spuriously return EFAULT for a perfectly valid user buffer.
+            None => {
+                if !ensure_writable_user_page(vaddr) {
+                    return Err(());
+                }
+            }
         }
         page += PAGE_SIZE as u64;
     }
@@ -233,4 +240,42 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), ()> {
         });
     }
     Ok(())
+}
+
+/// Map one anonymous page for a writable user VMA (demand paging for usercopy).
+fn ensure_writable_user_page(vaddr: x86_64::VirtAddr) -> bool {
+    let page = vaddr.as_u64() & !(PAGE_SIZE as u64 - 1);
+    let raw = crate::arch::x86_64::per_cpu::current_cpu()
+        .current_process_raw
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let (root, flags) = if raw != 0 {
+        let proc = unsafe { &*(raw as *const crate::process::Process) };
+        let vma = match proc
+            .vmas
+            .iter()
+            .find(|v| v.flags.writable && page >= v.start.as_u64() && page < v.end.as_u64())
+        {
+            Some(v) => v,
+            None => return false,
+        };
+        (
+            proc.page_table_frame,
+            paging::region_flags_to_page_flags(&vma.flags),
+        )
+    } else {
+        match crate::process::scheduler::with_current_task(|proc| {
+            let vma = proc
+                .vmas
+                .iter()
+                .find(|v| v.flags.writable && page >= v.start.as_u64() && page < v.end.as_u64())?;
+            Some((
+                proc.page_table_frame,
+                paging::region_flags_to_page_flags(&vma.flags),
+            ))
+        }) {
+            Some(Some(pair)) => pair,
+            _ => return false,
+        }
+    };
+    paging::demand_page_for_root(root, vaddr, flags, None)
 }

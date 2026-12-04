@@ -567,6 +567,45 @@ pub fn run_all() {
             vm.execute(&prog) == Ok(0xDEADBEEF)
         });
 
+        test!("ebpf: verifier rejects R10 writes, loops, pointer confusion", {
+            use crate::ebpf::verifier::BpfVerifier;
+            use crate::ebpf::{BpfInstruction, helpers, op};
+
+            let mov_r10 = [
+                BpfInstruction { code: op::MOV, regs: 0x0A, off: 0, imm: 0 },
+                BpfInstruction { code: op::RET, regs: 0x00, off: 0, imm: 0 },
+            ];
+            let self_jump = [
+                BpfInstruction { code: op::JMP_JA, regs: 0x00, off: -1, imm: 0 },
+                BpfInstruction { code: op::RET, regs: 0x00, off: 0, imm: 0 },
+            ];
+            // MAP_LOOKUP dereferences R2; a scalar must not be accepted there.
+            let scalar_key_ptr = [
+                BpfInstruction { code: op::MOV, regs: 0x00, off: 0, imm: 0 },
+                BpfInstruction { code: op::MOV, regs: 0x02, off: 0, imm: 0 },
+                BpfInstruction { code: op::CALL, regs: 0x00, off: 0, imm: helpers::MAP_LOOKUP_ELEM },
+                BpfInstruction { code: op::RET, regs: 0x00, off: 0, imm: 0 },
+            ];
+            // Derived frame pointer is a valid key pointer.
+            let stack_key_ptr = [
+                BpfInstruction { code: op::MOV, regs: 0x00, off: 0, imm: 0 },
+                BpfInstruction { code: op::MOV_X, regs: 0xA2, off: 0, imm: 0 }, // r2 = r10
+                BpfInstruction { code: op::ST_W, regs: 0x0A, off: -4, imm: 0 },
+                BpfInstruction { code: op::CALL, regs: 0x00, off: 0, imm: helpers::MAP_LOOKUP_ELEM },
+                BpfInstruction { code: op::RET, regs: 0x00, off: 0, imm: 0 },
+            ];
+            let valid = [
+                BpfInstruction { code: op::MOV, regs: 0x00, off: 0, imm: 1 },
+                BpfInstruction { code: op::RET, regs: 0x00, off: 0, imm: 0 },
+            ];
+
+            BpfVerifier::new(&mov_r10).verify().is_err()
+                && BpfVerifier::new(&self_jump).verify().is_err()
+                && BpfVerifier::new(&scalar_key_ptr).verify().is_err()
+                && BpfVerifier::new(&stack_key_ptr).verify().is_ok()
+                && BpfVerifier::new(&valid).verify().is_ok()
+        });
+
         test!("ebpf: hash maps", {
             use crate::ebpf::map::{BPF_MAPS, BpfMap, BpfMapType};
             use crate::ebpf::vm::BpfVm;
@@ -854,6 +893,15 @@ pub fn run_all() {
                     VirtAddr::new(0),
                 );
                 proc.add_region(Vma::new(addr, 4096, MemoryRegionFlags::read_write()));
+                // cap_request now enforces the caller's File capability before
+                // minting an fd token. Grant it explicitly, as a spawned
+                // userland process would have.
+                proc.capabilities.grant(
+                    crate::capability::ResourceKind::File,
+                    crate::capability::Permissions::read_write(),
+                    0,
+                    None,
+                );
                 let cpu = crate::arch::x86_64::per_cpu::current_cpu();
                 let previous = cpu
                     .current_process_raw
@@ -874,7 +922,7 @@ pub fn run_all() {
                     }
                     let mut request = SyscallContext::new(
                         nr::ZIQA_CAP_REQUEST,
-                        [1, addr.as_u64(), path.len() as u64, 0, 0, 0],
+                        [1, addr.as_u64(), path.len() as u64, 2, 0, 0], // O_RDWR
                         &mut proc,
                     );
                     let cap_id = match crate::abi::syscall::dispatch_syscall(

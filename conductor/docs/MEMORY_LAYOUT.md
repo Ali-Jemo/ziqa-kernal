@@ -9,7 +9,7 @@ ZiqaKernel splits the 64-bit virtual address space into Low Half (User Space) an
 ```text
 +------------------------------------+ 0xFFFF_FFFF_FFFF_FFFF
 |                                    |
-|          Kernel Stack / Heap       |
+|          Kernel mappings           |
 |                                    |
 +------------------------------------+
 |                                    |
@@ -22,7 +22,16 @@ ZiqaKernel splits the 64-bit virtual address space into Low Half (User Space) an
 :                                    :
 +------------------------------------+ 0x0000_7FFF_FFFF_FFFF (User Space End)
 |                                    |
-|         User Stack & Heap          |
++------------------------------------+ 0x0000_4444_5554_0000  kernel heap end
+|   Kernel heap: 128 MiB @           |
+|   0x0000_4444_4444_0000            |
+|   (inside the canonical user       |
+|    half — see hazard note below)   |
++------------------------------------+
+|   SHM slots: 16 MiB stride         |
+|   base 0x0000_0000_8000_0000       |
++------------------------------------+
+|       User Stack & Heap            |
 |                                    |
 +------------------------------------+
 |       User Program Segments        |
@@ -32,7 +41,18 @@ ZiqaKernel splits the 64-bit virtual address space into Low Half (User Space) an
 ```
 
 * **Physical Memory Mapping**: The bootloader maps all physical memory starting at `physical_memory_offset`. Any physical address `P` can be accessed virtually at `physical_memory_offset + P`.
-* **Kernel Heap**: Initialized in `src/memory/heap.rs` with a custom allocator size (typically 8 MiB) mapped in the kernel virtual memory range.
+* **Kernel Heap**: 128 MiB (`HEAP_START = 0x4444_4444_0000`, `HEAP_SIZE` in `src/memory/heap.rs`), backed by the frame allocator — **not** a fixed 8 MiB region.
+* **SHM**: `ipc::shm` computes each region's base from `SHM_BASE = 0x8000_0000` and a 16 MiB stride; a region is at most 16 MiB. Attach maps frames after owner/capability checks. This layout does not establish a 32-slot limit.
+
+### Low-half kernel heap
+
+The exclusive `USER_ADDR_MAX` is `0x0000_8000_0000_0000`; the kernel heap at `0x4444_4444_0000` is inside that canonical half. The current Linux `sys_mmap` explicitly rejects any range overlapping the heap, including `MAP_FIXED` (`src/abi/linux/mod.rs`). The ELF loader also checks overlap. This targeted guard does not by itself prove overall address-space isolation.
+
+### Paging model notes
+
+- Each process gets its own L4 (`create_process_page_table`), cloned via `clone_user_table_tree` (`src/memory/paging.rs`), which **deep-copies all four levels** including kernel-half subtrees — there is no phys/virt split in the clone.
+- Page faults demand-populate VMA-covered not-present pages; `verify_user_region` (`src/memory/mod.rs`) checks VMA containment only, not page-table presence.
+- Kernel `.text` sits at `0x100000` (per `linker.ld`), also below `USER_ADDR_MAX`.
 
 ## 2. Four-Level Paging (x86_64)
 

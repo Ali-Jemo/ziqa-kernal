@@ -102,3 +102,13 @@ pub fn record_dealloc(size: u64) {
 pub fn get_stats() -> HeapStats {
     HEAP_PROFILER.lock().get_stats()
 }
+
+/// Bytes currently live on the heap (allocated − freed).
+pub fn allocated_bytes() -> u64 {
+    get_stats().current_usage_bytes()
+}
+
+/// Snapshot of heap counters for leak deltas.
+pub fn snapshot() -> HeapStats {
+    get_stats()
+}

@@ -76,6 +76,7 @@ pub fn journal_replay(device: &dyn BlockDevice) -> u32 {
     let live = (hdr.committed as usize).min(JOURNAL_ENTRIES);
     let start = (hdr.head as usize + JOURNAL_ENTRIES - live) % JOURNAL_ENTRIES;
     let mut replayed = 0u32;
+    let mut all_applied = true;
     for k in 0..live {
         let i = (start + k) % JOURNAL_ENTRIES;
         let off = core::mem::size_of::<JournalHeader>() + i * JOURNAL_ENTRY_SIZE;
@@ -88,17 +89,17 @@ pub fn journal_replay(device: &dyn BlockDevice) -> u32 {
         let computed_crc = zig_kernel_ops::crc32(&entry.data[..52]);
 
         if stored_crc != computed_crc {
+            all_applied = false;
             continue;
         }
         // ARCH: [journal→inode] CS-22 journal_replay patches inode directly via
         //       inode::patch_inode_raw helper. Crash-recovery path.
         if entry.op == JournalOp::WriteInode as u8 {
             let inode_id = entry.block;
-            if inode_id < INODE_COUNT {
-                // Payload excludes CRC bytes (52..56).
-                if patch_inode_raw(device, inode_id, 0, &entry.data[..52]).is_ok() {
-                    replayed += 1;
-                }
+            if inode_id < INODE_COUNT && patch_inode_raw(device, inode_id, 0, &entry.data[..52]).is_ok() {
+                replayed += 1;
+            } else {
+                all_applied = false;
             }
         } else if entry.op == JournalOp::WriteBitmap as u8 {
             // ARCH: [journal→block] CS-23 journal_replay patches bitmap directly via
@@ -108,8 +109,35 @@ pub fn journal_replay(device: &dyn BlockDevice) -> u32 {
             // encapsulation and maintainability.
             if patch_bitmap_byte(device, entry.block as usize, entry.data[0]).is_ok() {
                 replayed += 1;
+            } else {
+                all_applied = false;
             }
+        } else {
+            all_applied = false;
         }
     }
+
+    // Once every entry has been applied, retire the log. Keeping it live would
+    // replay stale inode/bitmap snapshots on every later mount, clobbering
+    // metadata written after this recovery.
+    if replayed != 0 && all_applied {
+        let fresh = JournalHeader {
+            magic: JOURNAL_MAGIC,
+            head: 0,
+            committed: 0,
+            _pad: [0u8; 52],
+        };
+        let mut clear_buf = [0u8; BLOCK_SIZE];
+        clear_buf.copy_from_slice(&buf);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                &fresh as *const JournalHeader as *const u8,
+                clear_buf.as_mut_ptr(),
+                core::mem::size_of::<JournalHeader>(),
+            );
+        }
+        let _ = write_block(device, JOURNAL_BLOCK, &clear_buf);
+    }
+
     replayed
 }

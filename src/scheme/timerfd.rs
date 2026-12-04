@@ -153,6 +153,17 @@ pub fn gettime(id: usize) -> Result<(u64, u64), crate::abi::AbiError> {
     Ok((remaining, t.interval_ms))
 }
 
+/// Poll support: a timerfd is readable only once an expiration is due.
+/// Reporting it ready unconditionally made Watcom/Weston poll loops spin and
+/// then see EAGAIN on read ("repaint timer read failed").
+pub fn poll_readable(id: usize) -> Option<bool> {
+    let mut map = TIMERFDS.lock();
+    let t = map.get_mut(&id)?;
+    let now = now_ms();
+    let _ = accrue(t, now);
+    Some(t.expirations > 0)
+}
+
 /// The `Scheme` surface.
 pub struct TimerFdScheme;
 

@@ -6,8 +6,15 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
     match ctx.number {
         nr::SYS_UNAME => Some(super::sys_uname(ctx)),
         nr::SYS_IOCTL => Some(super::sys_ioctl(ctx)),
-        nr::SYS_POLL | nr::SYS_SELECT | nr::SYS_PPOLL | nr::SYS_PSELECT6 => {
-            Some(super::sys_poll(ctx))
+        nr::SYS_POLL | nr::SYS_SELECT => Some(super::sys_poll(ctx)),
+        // ppoll/pselect6 take a `struct timespec *` where poll/select take an
+        // int millisecond count. Reading that pointer as an integer made a
+        // NULL (wait forever) look like a 0 ms timeout, so the call returned
+        // "nothing ready" instantly and libwayland tripped
+        // `wl_display_dispatch_queue: Assertion 'ret == -1 || ret > 0'`.
+        nr::SYS_PPOLL | nr::SYS_PSELECT6 => {
+            let timeout_ms = super::sys_ppoll_timeout_ms(ctx.args[2]);
+            Some(super::sys_poll_with_timeout(ctx, timeout_ms))
         }
         nr::SYS_GETRLIMIT => Some(super::sys_getrlimit(ctx)),
         nr::SYS_SETRLIMIT => Some(super::sys_setrlimit(ctx)),

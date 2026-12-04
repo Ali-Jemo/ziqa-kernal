@@ -26,7 +26,7 @@ Once the temporary bump allocator is live:
 1. **Buddy Allocation Setup**: The kernel instantiates a buddy allocator (`BuddyAllocator`) using the temporary bump allocator.
 2. **Global Registration**: The initialized buddy allocator is stored in a thread-safe global `RMM_ALLOC` static mutex:
    ```rust
-   static RMM_ALLOC: Mutex<Option<rmm::BuddyAllocator<rmm::x86_64::X8664Arch>>> = Mutex::new(None);
+   static RMM_ALLOC: IrqMutex<Option<rmm::BuddyAllocator<rmm::x86_64::X8664Arch>>> = IrqMutex::new(None);
    ```
 
 All subsequent dynamic page frame allocations utilize the buddy allocator for optimal physical page distribution.

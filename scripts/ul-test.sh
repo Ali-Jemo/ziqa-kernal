@@ -17,6 +17,7 @@ TIMEOUT="${UL_TIMEOUT:-45}"
 MODE="${UL_MODE:-static}"
 BIN_NAME="${UL_BIN_NAME:-test.bin}"
 CMD_LINE="${UL_CMD:-$BIN_NAME hello world}"
+PASS_MARKER="${UL_PASS_MARKER:-ULPASS argc=}"
 ALPINE_MUSL_URL="https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/musl-1.2.5-r4.apk"
 
 mkdir -p "$OUT"
@@ -110,11 +111,15 @@ deadline=$((SECONDS + TIMEOUT))
 status=1
 while kill -0 "$QPID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
   if [ -f "$LOG" ]; then
-    if grep -q 'ULPASS' "$LOG"; then
+    if grep -qE 'ULFAIL|\[UL\] FAIL|\[PANIC\]|KERNEL PANIC' "$LOG"; then
+      status=1
+      break
+    fi
+    if grep -Fq "$PASS_MARKER" "$LOG"; then
       status=0
       break
     fi
-    if grep -qE '\[UL\] FAIL|\[PANIC\]|KERNEL PANIC' "$LOG"; then
+    if grep -q '\[UL\] cmd not on /fat; using embedded static musl test' "$LOG"; then
       status=1
       break
     fi
@@ -130,8 +135,8 @@ tail -n 40 "$LOG" 2>/dev/null || true
 echo "-------------------------"
 
 if [ "$status" -eq 0 ]; then
-  echo "[ul-test] PASS: $(grep -m1 ULPASS "$LOG")"
+  echo "[ul-test] PASS: $(grep -Fm1 "$PASS_MARKER" "$LOG")"
   exit 0
 fi
-echo "[ul-test] FAIL: no ULPASS within ${TIMEOUT}s ($MODE)" >&2
+echo "[ul-test] FAIL: no '$PASS_MARKER' within ${TIMEOUT}s ($MODE)" >&2
 exit 1

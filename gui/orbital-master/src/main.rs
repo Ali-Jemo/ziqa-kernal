@@ -19,6 +19,8 @@ mod native_shell;
 #[cfg(feature = "ziqa-bga-direct")]
 mod prof; // PROF-TEMP: remove to revert instrumentation
 mod scheme;
+#[cfg(feature = "ziqa-bga-direct")]
+mod shoji_bar;
 mod widget;
 mod window;
 mod window_order;

@@ -11,7 +11,9 @@ pub mod signal;
 pub mod zdp;
 
 use crate::process::Pid;
+use crate::sync::WaitCondition;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::{Mutex, RwLock};
 
 /// Maximum bytes in a single IPC message
@@ -59,6 +61,11 @@ struct ChannelInner {
 
 pub struct Channel {
     inner: Mutex<ChannelInner>,
+    /// Open `PipeWrite` fds across all processes. Read returns EOF only when
+    /// this hits zero and the ring is empty (Linux pipe semantics).
+    writers: AtomicUsize,
+    readers: AtomicUsize,
+    read_wait: WaitCondition,
 }
 
 impl Channel {
@@ -69,7 +76,34 @@ impl Channel {
                 head: 0,
                 tail: 0,
             }),
+            writers: AtomicUsize::new(0),
+            readers: AtomicUsize::new(0),
+            read_wait: WaitCondition::new(),
         }
+    }
+
+    pub fn add_writer(&self) {
+        self.writers.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn add_reader(&self) {
+        self.readers.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn drop_writer(&self) {
+        let prev = self.writers.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            // Last writer gone: wake blocked readers so they observe EOF.
+            self.read_wait.notify();
+        }
+    }
+
+    pub fn drop_reader(&self) {
+        let _ = self.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn writer_count(&self) -> usize {
+        self.writers.load(Ordering::SeqCst)
     }
 
     pub fn send(&self, msg: Message) -> Result<(), IpcError> {
@@ -81,6 +115,8 @@ impl Channel {
         let head = inner.head;
         inner.ring[head] = Some(msg);
         inner.head = next_head;
+        drop(inner);
+        self.read_wait.notify();
         Ok(())
     }
 
@@ -105,6 +141,10 @@ impl Channel {
     pub fn is_full(&self) -> bool {
         let inner = self.inner.lock();
         (inner.head + 1) % RING_CAP == inner.tail
+    }
+
+    pub fn wait_readable(&self) {
+        self.read_wait.wait("pipe_read");
     }
 }
 
@@ -183,6 +223,48 @@ pub fn send(channel_id: u32, sender: Pid, data: &[u8]) -> Result<(), IpcError> {
 pub fn recv(channel_id: u32) -> Result<Message, IpcError> {
     let chan = IPC.read().get(channel_id).ok_or(IpcError::InvalidChannel)?;
     chan.recv()
+}
+
+/// Blocking pipe read helper: returns `Ok(msg)`, `Ok(None)` for EOF, or
+/// `Err(InvalidChannel)`.
+pub fn recv_pipe_blocking(channel_id: u32) -> Result<Option<Message>, IpcError> {
+    let chan = IPC.read().get(channel_id).ok_or(IpcError::InvalidChannel)?;
+    loop {
+        match chan.recv() {
+            Ok(msg) => return Ok(Some(msg)),
+            Err(IpcError::Empty) => {
+                if chan.writer_count() == 0 {
+                    return Ok(None); // EOF
+                }
+                chan.wait_readable();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub fn pipe_add_writer(channel_id: u32) {
+    if let Some(c) = IPC.read().get(channel_id) {
+        c.add_writer();
+    }
+}
+
+pub fn pipe_add_reader(channel_id: u32) {
+    if let Some(c) = IPC.read().get(channel_id) {
+        c.add_reader();
+    }
+}
+
+pub fn pipe_drop_writer(channel_id: u32) {
+    if let Some(c) = IPC.read().get(channel_id) {
+        c.drop_writer();
+    }
+}
+
+pub fn pipe_drop_reader(channel_id: u32) {
+    if let Some(c) = IPC.read().get(channel_id) {
+        c.drop_reader();
+    }
 }
 
 /// Non-destructive empty check for poll(2); unknown channels report empty.

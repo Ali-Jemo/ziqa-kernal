@@ -97,6 +97,22 @@ static void wx_case(void) {
   fd = input();
   if (call3(SYS_READ, fd, (long)p, 1) != -EFAULT || p[0] != 'Z')
     fail("LIFECYCLE_FAIL readonly read\n");
+
+  /* A read fault on PROT_NONE must kill only the child, not map a zero page. */
+  long child = call3(SYS_FORK, 0, 0, 0);
+  if (child < 0)
+    fail("LIFECYCLE_FAIL prot-none fork\n");
+  if (child == 0) {
+    if (call3(SYS_MPROTECT, (long)p, PAGE, 0) != 0)
+      finish(2);
+    volatile unsigned char value = p[0];
+    (void)value;
+    finish(3);
+  }
+  int status = 0;
+  if (call6(SYS_WAIT4, child, (long)&status, 0, 0, 0, 0) != child ||
+      (status & 0x7f) != 11)
+    fail("LIFECYCLE_FAIL prot-none read did not SIGSEGV\n");
   say("ULPASS lifecycle wx\n");
 }
 

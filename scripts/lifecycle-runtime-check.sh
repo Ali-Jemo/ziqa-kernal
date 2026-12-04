@@ -27,10 +27,10 @@ for case_name in "$@"; do
   # ul-test.sh builds the kernel and uses build/ul; invoke sequentially and do
   # not run concurrently with another copy of that shared harness.
   UL_MODE=static UL_BIN_NAME=lifecycle.bin UL_BIN_PATH="$SCRATCH/lifecycle.bin" \
-    UL_CMD="lifecycle.bin $case_name" UL_EXTRA="lc-data=$SCRATCH/lc-data" \
+    UL_CMD="lifecycle.bin $case_name" UL_PASS_MARKER="ULPASS lifecycle $case_name" \
+    UL_EXTRA="lc-data=$SCRATCH/lc-data" \
     bash "$ROOT/scripts/ul-test.sh"
-  # The shared harness accepts any ULPASS; reject explicit failures and check
-  # the exact case marker as well.
+  # Reject explicit failures and verify the exact case marker in the serial log.
   if grep -Fq 'LIFECYCLE_FAIL' "$ROOT/build/ul/serial.log"; then
     printf '[lifecycle] FAIL: failure marker present for %s\n' "$case_name" >&2
     exit 1

@@ -84,7 +84,7 @@ impl AbiPlugin for RedoxAbiPlugin {
             let path = fd_path(ctx, fd);
             match path {
                 Some(path_str) => {
-                    let display_path = b"orbital:/1280/960";
+                    let display_path = b"orbital:/800/600";
                     let bytes = if path_str == "orbital:99.0" {
                         display_path.as_slice()
                     } else {

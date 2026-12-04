@@ -1,3 +1,63 @@
+# 2026-11-16 — Report defect fixes (fix-all pass)
+
+| Defect | Fix |
+| :--- | :--- |
+| `sched_yield` returned `Ok(0)` without scheduling — the core dispatch arm shadowed the Linux plugin for every ABI | `src/abi/syscall.rs`: `nr::SCHED_YIELD` now calls `SCHEDULER.schedule()` |
+| Compressed tombstones and `PROT_NONE` pages leaked their source frames at address-space teardown (non-present leaves were skipped) | `src/memory/paging.rs`: `release_user_page_table` frees owned frames on any non-present user leaf with a nonzero address |
+| `munmap`/`MAP_FIXED`/`mremap` unmapped pages but never freed frames or released compressed store slots | `src/abi/linux/mod.rs`: `unmap_range_pages` releases frames via `release_unmapped_frame` and `PAGE_STORE.release_in` |
+| `memory:physical` scheme let any user process read/write arbitrary physical RAM (all user procs hold a write-capable Memory grant) | `src/scheme/memory.rs`: `physical` additionally requires `DeviceIo`; test updated + denial case added |
+| `link`/`symlink`/`linkat`/`symlinkat` fabricated success for links the VFS cannot represent | all four now return `-EOPNOTSUPP` |
+| `access()` always returned success | `src/abi/linux/mod.rs`: resolves path and reports real VFS existence (`-ENOENT`) |
+| `rt_sigreturn` restored `cpu_state` but the int80 epilogue overwrote restored RAX with 0 | `src/abi/linux/signal.rs`: returns the frame's restored RAX |
+| `umask` returned a constant and stored nothing | per-process `umask` field (`src/process/mod.rs`), inherited on fork/clone, real `sys_umask` |
+| `ftruncate` on FAT32/RAMFS files always failed | `File::truncate` implemented for `RamFile` (bounded) and `Fat32File` (FAT chain shrink/grow + directory entry persist) |
+| `ZiqaNative` ABI had no registered plugin — its processes got `ENOSYS` for every non-core syscall | `src/abi/ziqa.rs` module wired (`pub mod ziqa`) and `ZIQA_PLUGIN` registered; Linux-compatible handlers delegated |
+| Kernel-heap `MAP_FIXED`/anonymous mappings could collide with the low-half kernel heap | `sys_mmap`, `map_redox_anonymous`, ELF `PT_LOAD`/`PT_INTERP` reject ranges overlapping `[HEAP_START, HEAP_START+HEAP_SIZE)` |
+| `getrandom`/`/dev/random`/`rand:`/WASI `random_get` used a predictable LCG | RDRAND was added; current `src/scheme/rand.rs` falls back to a non-cryptographic TSC-seeded SplitMix64 when hardware randomness is unavailable. Do not treat the fallback as secure entropy. |
+| VFS `create/remove/rename/mkdir/rmdir` reported success on failure; `sys_rmdir` called `remove` | fallible `Result<(),AbiError>` propagated through ABI, shell, edit, snapshot; FAT32 rename persists; `ENOTEMPTY`/`EOPNOTSUPP` errnos added |
+| IPC legacy channel table disagreed with the 1-based `ChannelTable` (id 0 unusable) | legacy table removed; `get_channel`/`register_channel` use `IPC` directly |
+| Snapshot save/restore accepted non-regular/volatile FDs and unsupported targets | rejects non-regular FDs, dupes, out-of-bounds; `/fat/` regular files only |
+| `execve` mapped page-table alloc failure to success-path errno and bad format to wrong errno | alloc failure → `ENOMEM`, bad format → `ENOEXEC` |
+| Scheduler spawn/fork/`exec_process` ignored page-table alloc failure | refuse on alloc failure; `exec_process` preserves the old address space |
+| `readv` only worked on stdin; `writev` gathered correctly but `pread64` was stdio-only | `sys_readv` dispatches every iovec through `sys_read` (all fd types, short-read/error semantics); `sys_pread64` routes real fds through `sys_read` with a temporary offset override and returns `-ESPIPE` for non-seekable fds |
+| `futex` returned `EFAULT` on demand-paged anonymous VMAs | `sys_futex` faults in non-present anonymous private pages via `demand_page_for_root` before translating; file-backed/memfd pages keep strict `EFAULT` |
+| `openat`/`openat2` never checked the File capability for existing files | `sys_openat` requires `ResourceKind::File` read capability for all opens, matching `sys_open` |
+| `/disk/` (ZiqaFS) `create/remove/rename/mkdir` were no-ops while other mounts worked | ZiqaFS helpers (`resolve_parent`, `create_handle`, `remove_path`, `rename_path`) wired into `Vfs` under `#[cfg(feature = "ziqafs")]`; `rmdir` stays honestly unsupported |
+
+Verified limitations (documented, not fixed):
+
+- The LZ4 `CompressedPageStore` still costs one 4 KiB frame per compressed page and the swap/eviction tier remains dead code — architectural, tracked in `conductor/docs/IMPLEMENTATION_ROADMAP.md`.
+- Thread exit reclamation is not race-free: `reap_dead_thread` can free a thread's kernel stack/CR3 while another CPU still runs it, and `kill_thread_group` may reap threads on other CPUs without quiescence. Needs deferred post-switch reclamation; fork/exit-heavy workloads are the risk surface.
+- Process snapshots capture VMAs/FD table/cpu state but not transient resources (open sockets, scheme handles, IPC channel endpoints); restoring such a snapshot yields a process with dangling references — snapshot/restore is for RAM-state debugging, not live-process migration.
+- `umask` is not persisted in the snapshot format (restored processes get the default `0o022`).
+
+# 2026-11-16 — Display ownership fix
+
+When the kernel compositor owns an initialized display, startup no longer launches a competing disk Orbital. QEMU boots with and without the disk executable confirmed kernel-compositor selection; a display-less boot still attempted disk Orbital.
+
+# 2026-11-16 — DRM feature-gate build fix
+
+Linux `read` and `poll` compile DRM event handling only when the `drm` feature is enabled. The `fast-dev`, Orbital, Wayland, and default x86_64 configurations pass `cargo check`.
+
+# 2026-11-12 — Documentation audit & ZDP display protocol
+
+| Item | Status |
+| :--- | :--- |
+| **Full read-only source audit** | All subsystems reviewed against source; findings recorded in README "Known Limitations" and `conductor/SYSCALLS.md` §5. No kernel code changed. |
+| **ZDP display protocol** | New untracked stack: `src/ipc/zdp.rs` (16-byte LE header, 15 typed payloads, unit-tested wire vectors), `src/scheme/display.rs` (`zdp`/`ziqa_display` schemes, capability-gated sessions, owner checks, `PresentAck` gated on real framebuffer output), `src/ipc/compositor_ring.rs` (SPSC event ring), `userspace/zdp_demo.c` + `scripts/zdp-smoke.sh`. |
+| **Doc corrections** | `COMPOSITOR_IPC.md` opcode table completed (opcodes 7–13 were undocumented; `CreateSurfaceMsg`/`InputMsg` fields corrected). `MEMORY_LAYOUT.md` updated with real heap/SHM addresses and the low-half kernel-heap `MAP_FIXED` hazard. `IMPLEMENTATION_ROADMAP.md` compression claims corrected (daemon is a no-op; store costs a frame per page; swap is dead code). `SYSCALLS.md` gained entry-path divergence notes and a verified-gaps section. |
+
+| Verified defects (top) | Location |
+| :--- | :--- |
+| FPU double-save clobbers user FPU state every context switch | `src/process/scheduler.rs` |
+| ~~`memory:` scheme write = arbitrary physical write behind read cap~~ **FIXED 2026-11-15** — write requires a write-capable Memory cap; boot test `memory scheme: write needs a write-capable Memory cap` | `src/scheme/memory.rs` |
+| User `mmap(MAP_FIXED)` can overwrite low-half kernel heap | `src/abi/linux/mod.rs` + `src/memory/paging.rs` |
+| Snapshot restore drops fds ≥ 3 | `src/process/snapshot.rs` |
+| `sched_yield` never calls `schedule()` | `src/abi/syscall.rs` |
+| IPC channel id 0 unusable (off-by-one) | `src/ipc/mod.rs` |
+
+---
+
 # 2026-07-05 — Shell Architecture, Typed IDs, and Cursor States
 
 | Issue / Gap | Fix / Implementation |

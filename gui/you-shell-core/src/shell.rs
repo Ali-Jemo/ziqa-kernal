@@ -11,10 +11,10 @@ use crate::render::{draw_diamond, draw_diamond_outline, draw_dot, fill_rect, rec
 use crate::theme::*;
 use crate::window::{Anim, Kind, Window};
 use crate::{
-    DisplayBackend, InputBackend, TimeBackend, ZiqaInputEvent, EVENT_KEY, EVENT_MOUSE_BTN,
-    EVENT_MOUSE_MOVE, MOUSE_BTN_LEFT, SCANCODE_H, SCANCODE_J, SCANCODE_K, SCANCODE_L,
-    SCANCODE_LEFT_GUI, SCANCODE_NUM_0, SCANCODE_NUM_1, SCANCODE_NUM_9, SCANCODE_RIGHT_GUI,
-    SCANCODE_SPACE, SCANCODE_TAB,
+    DisplayBackend, EVENT_KEY, EVENT_MOUSE_BTN, EVENT_MOUSE_MOVE, InputBackend, MOUSE_BTN_LEFT,
+    SCANCODE_H, SCANCODE_J, SCANCODE_K, SCANCODE_L, SCANCODE_LEFT_GUI, SCANCODE_NUM_0,
+    SCANCODE_NUM_1, SCANCODE_NUM_9, SCANCODE_RIGHT_GUI, SCANCODE_SPACE, SCANCODE_TAB, TimeBackend,
+    ZiqaInputEvent,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -381,7 +381,10 @@ impl Shell {
         }
         // 3) Topmost visible window under the cursor.
         for i in (0..self.windows.len()).rev() {
-            if self.windows[i].minimized || !self.windows[i].contains(px, py) {
+            if self.windows[i].minimized
+                || self.windows[i].space_id != self.active_space
+                || !self.windows[i].contains(px, py)
+            {
                 continue;
             }
             let win = &self.windows[i];
@@ -1506,11 +1509,7 @@ impl Shell {
             .and_then(|kind| visible.iter().position(|&k| k == kind))
             .unwrap_or(0);
         let next = if dir < 0 {
-            if pos == 0 {
-                visible.len() - 1
-            } else {
-                pos - 1
-            }
+            if pos == 0 { visible.len() - 1 } else { pos - 1 }
         } else {
             (pos + 1) % visible.len()
         };
@@ -2157,10 +2156,12 @@ mod tests {
                 .count(),
             initial_terminal_count + 1
         );
-        assert!(shell
-            .windows
-            .iter()
-            .any(|win| win.kind == Kind::Terminal && win.space_id == SPACE_HOME));
+        assert!(
+            shell
+                .windows
+                .iter()
+                .any(|win| win.kind == Kind::Terminal && win.space_id == SPACE_HOME)
+        );
     }
 
     #[test]
@@ -2319,6 +2320,38 @@ mod tests {
         assert_eq!(
             shell.focused, before,
             "inactive-space window geometry must not steal focus"
+        );
+    }
+
+    #[test]
+    fn clicks_ignore_inactive_workspace_windows() {
+        let mut shell = Shell::new(1024, 768, DUMMY_FONT);
+        let terminal = shell
+            .windows
+            .iter()
+            .position(|w| w.kind == Kind::Terminal)
+            .unwrap();
+        let (x, y) = (
+            shell.windows[terminal].x + shell.windows[terminal].w as i32 - 12,
+            shell.windows[terminal].y + 12,
+        );
+
+        shell.switch_space(1);
+        shell.on_press(x, y, 0);
+        assert!(
+            shell
+                .windows
+                .iter()
+                .any(|w| w.kind == Kind::Terminal && w.space_id == 0)
+        );
+
+        shell.switch_space(0);
+        shell.on_press(x, y, 0);
+        assert!(
+            !shell
+                .windows
+                .iter()
+                .any(|w| w.kind == Kind::Terminal && w.space_id == 0)
         );
     }
 

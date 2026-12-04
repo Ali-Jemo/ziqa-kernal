@@ -64,31 +64,15 @@ Specifies the Rust toolchain used for development.
 
 - **channel**: `"nightly"` - We use the nightly channel for unstable features needed in OS development.
 - **components**: `[ "rust-src", "llvm-tools-preview" ]` - Rust source (for OS development) and LLVM tools (for tools like `llvm-objdump`).
-- **targets**: `[ "x86_64-unknown-none" ]` - We only build for our custom target.
+- **targets**: `x86_64-unknown-none`, `x86_64-unknown-redox`, and `aarch64-unknown-none`. The x86-64 bare-metal target is the principal boot path; listing a target does not prove its runtime support.
 
 ## How It All Comes Together
 
-When you run `make` or `cargo build`, the following happens:
-
-1. `rustc` compiles the kernel source using the target specification (`x86_64-unknown-none.json`).
-2. The linker uses `linker.ld` to place sections in the binary.
-3. The resulting binary is passed to `bootimage` which, according to `bootimage.toml`, creates a bootable disk image.
-4. The disk image can be run with QEMU using the command specified in `bootimage.toml`.
-
-This configuration ensures that the kernel is built as a bare-metal ELF executable that can be loaded by BIOS/UEFI (via the bootimage tool) and run in a QEMU virtual machine.
+`make build` compiles the kernel for the built-in `x86_64-unknown-none` target; `.cargo/config.toml` supplies `linker.ld`. `make boot` additionally invokes `cargo bootimage` to create a bootable image. `make run` boots it in QEMU. The repository also contains a custom target JSON, but the Makefile's normal x86-64 command selects the built-in target by name. A successful build is not a hardware or UEFI boot test.
 
 ## Build Script (`build.rs`)
 
-The Rust build script (`build.rs`) runs before the kernel is compiled. It handles:
-
-- Building the Zig code that is linked into the kernel
-- Setting up environment for the bootimage tool
-- Generating or processing any build-time configuration
-
-### Key Functions
-
-- **main()**: Entry point for the build script.
-- **build()**: Build function for Zig integration.
+The Rust build script (`build.rs`) runs before the kernel is compiled. Its `main()` invokes `zig build` and links the blitter and kernel-operations libraries when `zig-hotpaths` is enabled; it also declares the build inputs that should trigger a rerun.
 
 ## Zig Build (`build.zig`)
 
@@ -117,10 +101,12 @@ The `Cargo.toml` defines the Rust project structure:
 
 ## Graphics & Compositor Architecture
 
-- **Kernel-mode Compositor**: Implemented in `src/userspace/compositor.rs`, this thread manages display surfaces, tracks dirty regions, and composites only after a working VirtIO GPU framebuffer is available.
-- **BGA Fallback**: The display system falls back to the Bochs Graphics Adapter (BGA) if VirtIO GPU framebuffer setup is unavailable. In that mode the framebuffer console remains active, so QEMU GTK continues mirroring shell output instead of handing the display to the compositor.
-- **Client Protocol**: IPC-based protocol (channel 3) for clients to create surfaces, attach SHM buffers, set positions, and flush updates.
-- **Input Forwarding**: The foreground shell owns serial/PS/2 input while line editing. Compositor clients receive input events through the compositor input channel when the compositor display path is active.
+- **Kernel-mode compositor**: `src/userspace/compositor.rs` manages surfaces and dirty regions. Startup can select it after VirtIO GPU or BGA initialization when `orbital`, `ul-test`, and `you-shell-checkpoint` do not own the display. It copies client SHM into compositor-owned storage and uses a triple-buffered path.
+- **BGA fallback**: If VirtIO GPU setup fails, startup tries the Bochs Graphics Adapter. The selected compositor or console behavior depends on the feature gates; see `src/main.rs`.
+- **Client Protocols**:
+  - *Legacy channel-3 IPC* (`src/ipc/gui.rs`): raw opcode+`#[repr(C)]` payloads — Connect, CreateSurface, Flush, Input, BufferAttach, SetPosition, RegisterEventChannel, Resize, DestroySurface, LowerSurface, FocusNotify, SetWindowKind, SetCursorShape. See `conductor/docs/COMPOSITOR_IPC.md`.
+  - *ZDP* (`src/ipc/zdp.rs` + `src/scheme/display.rs`): session-scoped protocol on the `zdp`/`ziqa_display` schemes with a 16-byte LE header, typed LE payloads, capability-gated open, owner checks on every op, and real `PresentAck` gating via `note_frame_presented()`. Seat events (key/pointer/focus) are quota-limited per surface and globally.
+- **Input Forwarding**: The foreground shell owns serial/PS/2 input while line editing. Compositor clients receive input events through the compositor input channel (legacy) or ZDP seat events (new path) when the compositor display path is active.
 
 ## Makefile (`Makefile`)
 
@@ -135,10 +121,7 @@ The `Makefile` provides convenience commands for building and running the kernel
 ## Docker Configuration
 
 ### `Dockerfile`
-The Dockerfile sets up the development environment with all necessary tools:
-- Rust toolchain (nightly)
-- QEMU for running the kernel
-- Essential build tools and libraries
+The Dockerfile installs nightly Rust, bootimage, QEMU and LLD. Its default-feature build also requires Zig, which the Dockerfile does not install; do not assume the container build is currently reproducible without additional setup.
 
 ### `docker-compose.yml`
 Docker Compose configuration for easy development setup:

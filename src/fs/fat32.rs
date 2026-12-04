@@ -719,12 +719,8 @@ pub fn find_fat32_partition(disk: &dyn BlockDevice) -> Option<(u64, u64)> {
 /// Recursively walk a FAT32 directory and mount each regular file into the VFS.
 fn walk_and_mount(disk: &Arc<dyn BlockDevice>, bpb: &Fat32Bpb, dir_cluster: u32, vfs_prefix: &str) {
     let entries = read_directory(&**disk, bpb, dir_cluster);
-    crate::println!(
-        "[FAT32-WALK] dir_cluster={} prefix={} entries={}",
-        dir_cluster,
-        vfs_prefix,
-        entries.len()
-    );
+    // ponytail: no per-entry FAT32-WALK println — flooded serial/VGA under TCG
+    // and made the live desktop feel multi-second laggy.
     let mut vfs = VFS.write();
 
     for entry in &entries {
@@ -738,14 +734,6 @@ fn walk_and_mount(disk: &Arc<dyn BlockDevice>, bpb: &Fat32Bpb, dir_cluster: u32,
         } else {
             alloc::format!("{}/{}", vfs_prefix, entry.name)
         };
-        crate::println!(
-            "[FAT32-WALK]   entry name={} is_dir={} cl={} size={} -> {}",
-            entry.name,
-            entry.is_dir,
-            entry.first_cluster,
-            entry.file_size,
-            path
-        );
 
         if entry.is_dir {
             vfs.mount_dir(&path);

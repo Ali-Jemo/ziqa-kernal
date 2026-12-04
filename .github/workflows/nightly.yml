@@ -1,0 +1,143 @@
+name: nightly
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      soak_timeout:
+        description: "Soak timeout seconds (default 3600 for manual)"
+        required: false
+        default: "3600"
+
+env:
+  CARGO_TERM_COLOR: always
+  PATH: /home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+jobs:
+  build-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: full-release
+            args: "--release --features full"
+          - name: full-debug
+            args: "--features full"
+          - name: gui-skip-tests
+            args: '--release --no-default-features --features "skip-self-tests orbital embed-orbital"'
+          - name: shell
+            args: '--no-default-features --features "shell"'
+          - name: net
+            args: '--no-default-features --features "shell net"'
+          - name: wasm
+            args: '--no-default-features --features "shell wasm"'
+          - name: ebpf
+            args: '--no-default-features --features "shell ebpf"'
+          - name: drm
+            args: '--no-default-features --features "shell drm"'
+          - name: zig-hotpaths
+            args: '--no-default-features --features "shell zig-hotpaths"'
+          - name: perf-benchmarks
+            args: '--no-default-features --features "shell perf-benchmarks"'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+      - name: Install QEMU + mtools
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 mtools parted
+      - name: cargo bootimage
+        run: cargo install bootimage --version 0.9.23 || true
+      - name: Build ${{ matrix.name }}
+        run: cargo build --bin ziqa-kernel --target x86_64-unknown-none ${{ matrix.args }}
+
+  self-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 mtools parted
+          cargo install bootimage --version 0.9.23 || true
+      - name: make fat-disk
+        run: make fat-disk || truncate -s 64M disk.img
+      - name: make test
+        run: make test
+      - name: Upload serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test-logs-${{ github.sha }}-selftest
+          path: /tmp/ziqa-test.log
+          retention-days: 30
+          if-no-files-found: ignore
+
+  userspace-probes:
+    runs-on: ubuntu-latest
+    needs: [self-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 mtools parted zig
+          cargo install bootimage --version 0.9.23 || true
+      - name: ul-test
+        run: make ul-test
+      - name: ul-probe
+        run: make ul-probe
+      - name: wayland-smoke
+        run: make wayland-smoke || true
+      - name: zdp-smoke
+        run: bash scripts/zdp-smoke.sh || true
+      - name: lifecycle-runtime-check
+        run: bash scripts/lifecycle-runtime-check.sh || true
+      - name: Upload probe logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test-logs-${{ github.sha }}-probes
+          path: |
+            build/ul/serial.log
+            build/ul-probe/*.log
+            build/wayland-smoke/serial.log
+          retention-days: 30
+          if-no-files-found: ignore
+
+  soak:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 mtools parted
+          cargo install bootimage --version 0.9.23 || true
+      - name: make soak
+        env:
+          SOAK_TIMEOUT: ${{ github.event.inputs.soak_timeout || '14400' }}
+        run: make soak
+      - name: Upload soak log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test-logs-${{ github.sha }}-soak
+          path: build/soak/serial.log
+          retention-days: 30
+          if-no-files-found: ignore

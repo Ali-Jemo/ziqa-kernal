@@ -100,6 +100,7 @@ fn release_queued_fds(entry: &mut SocketEntry) {
     }
 }
 
+#[derive(Clone)]
 pub struct SocketEntry {
     pub domain: SockDomain,
     pub socktype: SockType,
@@ -149,22 +150,83 @@ pub type SocketKey = (u64, usize); // (pid, fd)
 
 pub struct SocketManager {
     sockets: BTreeMap<SocketKey, SocketEntry>,
+    /// `dup()`/`fork()` make several fd numbers name one socket. Those extra
+    /// numbers are recorded here so every alias resolves to the canonical
+    /// entry; storing a *copy* instead would give each fd its own receive
+    /// buffer, and data written to one would never be visible on the other.
+    aliases: BTreeMap<SocketKey, SocketKey>,
 }
 
 impl SocketManager {
     pub const fn new() -> Self {
         Self {
             sockets: BTreeMap::new(),
+            aliases: BTreeMap::new(),
         }
     }
 
+    /// A new socket at (pid, fd) must not inherit a stale alias left by an
+    /// earlier close: removing only that fd's entry would otherwise leave the
+    /// alias pointing at a dead canonical key, and every use of the new socket
+    /// would resolve to nothing (EBADF).
+    fn clear_alias(&mut self, pid: u64, fd: usize) {
+        self.aliases.remove(&(pid, fd));
+    }
+
     pub fn create(&mut self, pid: u64, fd: usize, domain: u32, socktype: u32, protocol: u32) {
+        // Drop any alias that a previously closed fd left behind at this
+        // number; otherwise the new socket would resolve to a dead canonical
+        // key and every call on it would fail EBADF.
+        self.clear_alias(pid, fd);
         self.sockets
             .insert((pid, fd), SocketEntry::new(fd, domain, socktype, protocol));
     }
 
     pub fn remove(&mut self, pid: u64, fd: usize) {
         let key = (pid, fd);
+
+        // Closing a fork/dup alias drops only that name. The canonical entry
+        // (and its peer link) stay put — otherwise Weston's socketpair child
+        // close of the parent end would tear the live connection down.
+        if !self.sockets.contains_key(&key) {
+            self.aliases.remove(&key);
+            return;
+        }
+
+        // A name may have been duplicated (dup/dup2/fork). Closing this name
+        // must not destroy the socket while other names still reference it:
+        // libwayland always does `dup2(sock, fd); close(sock)`, so dropping
+        // the canonical entry here would kill the live duplicate.
+        if let Some(new_key) = self
+            .aliases
+            .iter()
+            .find(|(_, canon)| **canon == key)
+            .map(|(alias, _)| *alias)
+        {
+            if let Some(entry) = self.sockets.remove(&key) {
+                // Peer still holds `paired = old key`. Retarget it before the
+                // old key disappears, or the next sendmsg sees EPIPE and
+                // libwayland logs "message too short" / "client communication".
+                if let Some(peer_key) = entry.paired {
+                    if let Some(pk) = self.resolve(peer_key.0, peer_key.1) {
+                        if let Some(peer) = self.sockets.get_mut(&pk) {
+                            if peer.paired == Some(key) {
+                                peer.paired = Some(new_key);
+                            }
+                        }
+                    }
+                }
+                self.sockets.insert(new_key, entry);
+            }
+            self.aliases.remove(&new_key);
+            self.aliases.retain(|_, canon| *canon != key);
+            return;
+        }
+
+        // Last name for this socket: drop it. The peer is told only that its
+        // other end is gone — it keeps a usable fd so it can drain and then
+        // read EOF. Marking it Closed made every later call fail EBADF, which
+        // libwayland treats as a fatal connection error.
         let paired = if let Some(entry) = self.sockets.get_mut(&key) {
             release_queued_fds(entry);
             entry.paired
@@ -172,25 +234,39 @@ impl SocketManager {
             None
         };
         if let Some(paired_key) = paired {
-            if let Some(p) = self.sockets.get_mut(&paired_key) {
-                p.state = SocketState::Closed;
-                p.paired = None;
-                release_queued_fds(p);
+            if let Some(k) = self.resolve(paired_key.0, paired_key.1) {
+                if let Some(p) = self.sockets.get_mut(&k) {
+                    p.paired = None;
+                    release_queued_fds(p);
+                }
             }
         }
         self.sockets.remove(&key);
+        self.aliases.retain(|_, canon| *canon != key);
+    }
+
+    /// Canonical key for a socket fd: an alias (dup/fork duplicate) resolves to
+    /// the entry that actually owns the buffers.
+    fn resolve(&self, pid: u64, fd: usize) -> Option<SocketKey> {
+        let key = (pid, fd);
+        if self.sockets.contains_key(&key) {
+            return Some(key);
+        }
+        self.aliases.get(&key).copied()
     }
 
     pub fn get(&self, pid: u64, fd: usize) -> Option<&SocketEntry> {
-        self.sockets.get(&(pid, fd))
+        let k = self.resolve(pid, fd)?;
+        self.sockets.get(&k)
     }
 
     pub fn get_mut(&mut self, pid: u64, fd: usize) -> Option<&mut SocketEntry> {
-        self.sockets.get_mut(&(pid, fd))
+        let k = self.resolve(pid, fd)?;
+        self.sockets.get_mut(&k)
     }
 
     pub fn exists(&self, pid: u64, fd: usize) -> bool {
-        self.sockets.contains_key(&(pid, fd))
+        self.resolve(pid, fd).is_some()
     }
 
     /// Find a listening socket matching the target address/port.
@@ -211,15 +287,27 @@ impl SocketManager {
     /// Bytes waiting to be read on this socket, and whether the write side is
     /// still connected. Returns `None` when the fd is not a socket.
     pub fn socket_readiness(&self, pid: u64, fd: usize) -> Option<(usize, bool)> {
-        let entry = self.sockets.get(&(pid, fd))?;
+        let k0 = self.resolve(pid, fd)?;
+        let entry = self.sockets.get(&k0)?;
         let buffered = entry.rx_buf.len().saturating_sub(entry.rx_pos);
+        // `paired` may name an alias whose canonical entry was re-homed by a
+        // close; resolve before concluding the peer is gone, otherwise poll
+        // reports POLLHUP and libwayland destroys a perfectly live client.
+        // A listening socket has no peer by design. Report it readable only
+        // when a connection is actually queued, and never as hung up: doing
+        // otherwise made every event loop spin in accept() returning EAGAIN.
+        if entry.state == SocketState::Listening {
+            return Some((entry.pending.len(), true));
+        }
         let peer_open = match entry.paired {
             Some(key) => self
-                .sockets
-                .get(&key)
+                .get(key.0, key.1)
                 .map(|p| p.state != SocketState::Closed)
                 .unwrap_or(false),
-            None => entry.state != SocketState::Closed,
+            // No peer link left means the far end closed (or this is a
+            // listening socket, which never has one). Report "not open" so the
+            // reader observes EOF instead of blocking forever.
+            None => false,
         };
         Some((buffered, peer_open))
     }
@@ -277,7 +365,7 @@ impl SocketManager {
         loop {
             let client = self.get_mut(listener.0, listener.1)?.pending.pop()?;
             // Client may have exited/closed while queued.
-            if self.sockets.get(&client).is_none() {
+            if self.get(client.0, client.1).is_none() {
                 continue;
             }
             let accepted = (server_pid, slot);
@@ -311,7 +399,10 @@ impl SocketManager {
 
     /// Put an AF_INET TCP socket into the listening state.
     pub fn tcp_listen(&mut self, pid: u64, fd: usize, _backlog: i32) -> Result<(), &'static str> {
-        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get_mut(&k).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -341,7 +432,10 @@ impl SocketManager {
 
         drop(stack_guard);
 
-        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get_mut(&k).ok_or("socket: bad fd")?;
         entry.smoltcp_handle = Some(handle);
         entry.state = SocketState::Listening;
 
@@ -451,7 +545,10 @@ impl SocketManager {
         addr: [u8; 4],
         port: u16,
     ) -> Result<(), &'static str> {
-        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get_mut(&k).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -505,7 +602,10 @@ impl SocketManager {
         // hold two locks simultaneously (stack_guard is dropped here).
         drop(stack_guard);
 
-        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get_mut(&k).ok_or("socket: bad fd")?;
         entry.smoltcp_handle = Some(handle);
         entry.state = SocketState::Connected;
         entry.remote_addr = Some(SockAddrInet {
@@ -535,7 +635,10 @@ impl SocketManager {
         addr: [u8; 4],
         port: u16,
     ) -> Result<(), &'static str> {
-        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get_mut(&k).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -568,7 +671,10 @@ impl SocketManager {
 
             drop(stack_guard);
 
-            let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
+            let Some(k) = self.resolve(pid, fd) else {
+                return Err("socket: bad fd");
+            };
+            let entry = self.sockets.get_mut(&k).ok_or("socket: bad fd")?;
             entry.smoltcp_handle = Some(handle);
         }
 
@@ -588,7 +694,10 @@ impl SocketManager {
     ///
     /// Returns the number of bytes accepted by the smoltcp send buffer.
     pub fn tcp_send(&mut self, pid: u64, fd: usize, data: &[u8]) -> Result<usize, &'static str> {
-        let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get(&k).ok_or("socket: bad fd")?;
 
         if entry.state != SocketState::Connected {
             return Err("socket: not connected");
@@ -617,7 +726,10 @@ impl SocketManager {
     /// Returns the number of bytes read into `buf`.  Returns 0 when the
     /// remote end has closed the connection gracefully.
     pub fn tcp_recv(&mut self, pid: u64, fd: usize, buf: &mut [u8]) -> Result<usize, &'static str> {
-        let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get(&k).ok_or("socket: bad fd")?;
 
         if entry.state != SocketState::Connected {
             return Err("socket: not connected");
@@ -668,7 +780,10 @@ impl SocketManager {
         port: u16,
         data: &[u8],
     ) -> Result<usize, &'static str> {
-        let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get(&k).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -702,7 +817,10 @@ impl SocketManager {
             // borrowing `self` via `entry` already.  Drop the immutable
             // borrow and re-borrow mutably after we finish with the stack.
             drop(stack_guard);
-            let entry_mut = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
+            let Some(k) = self.resolve(pid, fd) else {
+                return Err("socket: bad fd");
+            };
+            let entry_mut = self.sockets.get_mut(&k).ok_or("socket: bad fd")?;
             entry_mut.smoltcp_handle = Some(h);
             entry_mut.state = SocketState::Bound;
 
@@ -738,7 +856,10 @@ impl SocketManager {
         fd: usize,
         buf: &mut [u8],
     ) -> Result<(usize, [u8; 4], u16), &'static str> {
-        let entry = self.sockets.get(&(pid, fd)).ok_or("socket: bad fd")?;
+        let Some(k) = self.resolve(pid, fd) else {
+            return Err("socket: bad fd");
+        };
+        let entry = self.sockets.get(&k).ok_or("socket: bad fd")?;
 
         if entry.domain != SockDomain::Inet {
             return Err("socket: not AF_INET");
@@ -783,7 +904,17 @@ impl SocketManager {
     ///
     /// After this call the fd is no longer valid.
     pub fn close(&mut self, pid: u64, fd: usize) -> Result<(), &'static str> {
-        let entry = self.sockets.get_mut(&(pid, fd)).ok_or("socket: bad fd")?;
+        let key = (pid, fd);
+        // Closing a dup/fork alias drops only that name. Must check the
+        // exact key before resolve(): otherwise closing the child's alias
+        // would rehome the parent's canonical entry onto the child.
+        if !self.sockets.contains_key(&key) {
+            if self.aliases.remove(&key).is_some() {
+                return Ok(());
+            }
+            return Err("socket: bad fd");
+        }
+        let entry = self.sockets.get_mut(&key).ok_or("socket: bad fd")?;
 
         // If there is a smoltcp socket backing this entry, clean it up.
         if let Some(handle) = entry.smoltcp_handle.take() {
@@ -809,23 +940,115 @@ impl SocketManager {
             }
         }
 
-        // Handle loopback socket pair clean-up (existing behaviour).
+        // A dup/fork name exists: hand the entry to it instead of destroying
+        // the socket. Do this BEFORE notifying the peer — otherwise a parent
+        // closing the child's socketpair end after fork falsely marks the
+        // surviving end unpaired and Weston dies with "client communication".
+        if let Some(new_key) = self
+            .aliases
+            .iter()
+            .find(|(_, canon)| **canon == key)
+            .map(|(alias, _)| *alias)
+        {
+            if let Some(entry) = self.sockets.remove(&key) {
+                if let Some(peer_key) = entry.paired {
+                    if let Some(pk) = self.resolve(peer_key.0, peer_key.1) {
+                        if let Some(peer) = self.sockets.get_mut(&pk) {
+                            if peer.paired == Some(key) {
+                                peer.paired = Some(new_key);
+                            }
+                        }
+                    }
+                }
+                self.sockets.insert(new_key, entry);
+            }
+            self.aliases.remove(&new_key);
+            self.aliases.retain(|_, canon| *canon != key);
+            return Ok(());
+        }
+
+        // Last name: tell the peer its other end is gone, then drop.
         let paired = {
+            let entry = self.sockets.get_mut(&key).ok_or("socket: bad fd")?;
             release_queued_fds(entry);
             entry.paired
         };
         if let Some(paired) = paired {
-            if let Some(p) = self.sockets.get_mut(&paired) {
-                p.state = SocketState::Closed;
-                p.paired = None;
-                release_queued_fds(p);
+            if let Some(pk) = self.resolve(paired.0, paired.1) {
+                if let Some(p) = self.sockets.get_mut(&pk) {
+                    // The peer lost its other end, but its own fd stays open:
+                    // it must be able to drain and then read EOF. Marking it
+                    // Closed made every later call on it fail EBADF, which
+                    // libwayland treats as a fatal connection error.
+                    p.paired = None;
+                    release_queued_fds(p);
+                }
             }
         }
 
-        self.sockets.remove(&(pid, fd));
+        self.sockets.remove(&key);
+        self.aliases.retain(|_, canon| *canon != key);
         Ok(())
     }
 }
 
 /// Global socket manager
 pub static SOCKETS: spin::Mutex<SocketManager> = spin::Mutex::new(SocketManager::new());
+
+/// Duplicate the socket table entry for `src_fd` onto `dst_fd`.
+///
+/// The socket table is keyed by (pid, fd) while `dup()` only copies the process
+/// fd table, so without this the duplicate looks like a regular file and any
+/// connect/read on it fails EBADF. libwayland duplicates its display socket,
+/// which made every client fail with "Bad file descriptor".
+pub fn clone_socket_for(pid: u64, src_fd: usize, dst_fd: usize) {
+    let mut socks = SOCKETS.lock();
+    let Some(canon) = socks.resolve(pid, src_fd) else {
+        return;
+    };
+    // Alias, do not copy: a dup'd fd must share the one receive buffer.
+    socks.aliases.insert((pid, dst_fd), canon);
+}
+
+/// Copy every socket entry owned by `parent` to `child` at the same fd
+/// numbers. Filed around fork: the child's fd table is already cloned, so
+/// any fd present there is one it inherited.
+pub fn inherit_sockets(parent: u64, child: u64, child_fds: &crate::process::FdTable) {
+    let mut socks = SOCKETS.lock();
+    let mut moved: alloc::vec::Vec<(usize, SocketKey)> = alloc::vec::Vec::new();
+    for key in socks.sockets.keys() {
+        if key.0 == parent && child_fds.get(key.1).is_some() {
+            moved.push((key.1, *key));
+        }
+    }
+    // Parent may also hold dup aliases (libwayland does dup2 on the display
+    // socket). Those fd numbers exist in the child's table too and must keep
+    // resolving to the same canonical entry — otherwise close/rehome on the
+    // parent end cannot find the child's name.
+    let mut alias_moved: alloc::vec::Vec<(usize, SocketKey)> = alloc::vec::Vec::new();
+    for (alias_key, canon) in socks.aliases.iter() {
+        if alias_key.0 == parent && child_fds.get(alias_key.1).is_some() {
+            alias_moved.push((alias_key.1, *canon));
+        }
+    }
+    // Alias the child's fd numbers to the parent's entries rather than copying
+    // them: fork must share the socket, including its receive buffer.
+    for (fd, canon) in moved {
+        socks.aliases.insert((child, fd), canon);
+    }
+    for (fd, canon) in alias_moved {
+        socks.aliases.insert((child, fd), canon);
+    }
+}
+
+/// Peer credentials for `fd`: (peer pid, uid, gid).
+///
+/// Backs SO_PEERCRED. Until the kernel tracks real uids, uid/gid are 0 and the
+/// peer pid comes from the socket pairing, which is what a compositor needs to
+/// attribute a client connection.
+pub fn peer_cred(pid: u64, fd: usize) -> Option<(u32, u32, u32)> {
+    let socks = SOCKETS.lock();
+    let entry = socks.get(pid, fd)?;
+    let peer = entry.paired.map(|(p, _)| p as u32).unwrap_or(pid as u32);
+    Some((peer, 0, 0))
+}

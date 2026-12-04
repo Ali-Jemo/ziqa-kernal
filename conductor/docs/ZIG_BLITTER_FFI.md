@@ -71,11 +71,28 @@ export fn zig_draw_embers(fb: [*]u8, pitch: u32, fb_w: u32, fb_h: u32, particles
 ```
 Draws animated firefly/ember particles from a packed particle array buffer.
 
+### Effects & Demos
+
+```zig
+export fn zig_doom_fire_step(fb: [*]u8, pitch: u32, w: u32, h: u32, ...) void
+export fn zig_doom_fire_step_seeded(fb: [*]u8, pitch: u32, w: u32, h: u32, ..., seed: u64) void
+export fn zig_doom_fire_to_ascii(fire_buf: [*]const u8, w: u32, h: u32, ...) void
+export fn zig_fireworks_burst(fb: [*]u8, pitch: u32, fb_w: u32, fb_h: u32, ...) void
+export fn zig_fireworks_update(fb: [*]u8, pitch: u32, fb_w: u32, fb_h: u32, ..., dt: u32) void
+export fn zig_trail_blur(fb: [*]mut u8, pitch: u32, w: u32, h: u32, ghost: [*]mut u8, decay: u32) void
+export fn zig_save_ghost(fb: [*]const u8, pitch: u32, w: u32, h: u32, ghost: [*]mut u8) void
+export fn zig_scanline_overlay(fb: [*]mut u8, pitch: u32, w: u32, h: u32, strength: u32, phase: u32) void
+export fn zig_vignette(fb: [*]mut u8, pitch: u32, w: u32, h: u32, radius: u32, strength: u32) void
+export fn zig_draw_line(fb: [*]mut u8, pitch: u32, x0: u32, y0: u32, x1: u32, y1: u32, color: u32) void
+```
+
+Exact parameter lists are authoritative in `src/zig_ffi.rs` (`unsafe extern "C"` block); the signatures above are abbreviated where the demo helpers take packed state buffers.
+
 ## 3. Memory Safety & Validation Contracts
 
 Since the Zig library compiled with `-O ReleaseFast` performs no bounds checking:
 
-1. **Rust Responsibility**: The Rust wrapper `src/zig_ffi.rs` MUST perform bounds checks before calling the raw FFI functions.
+1. **Caller responsibility**: Bounds checks are required before calling the raw FFI functions. The unsafe wrappers in `src/zig_ffi.rs` do not themselves establish that all pointers and dimensions are valid; callers must enforce the contract.
 2. **Buffer Overrun Prevention**:
    ```rust
    // Example validation check in Rust wrapper

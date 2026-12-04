@@ -61,7 +61,8 @@ unsafe extern "C" {
     fn pf_dump_entry();
 }
 
-/// Runs on every #PF (wired via `pf_dump_entry`). Dumps the user GP registers,
+/// Runs on every #PF (wired via `pf_dump_entry`). Optionally dumps the user GP
+/// registers (rate-limited — logging every demand-page stalls Weston/TCG),
 /// rebuilds the InterruptStackFrame from the stack, then delegates to `pf_body`
 /// so normal demand-paging / fatal handling still occurs.
 #[unsafe(no_mangle)]
@@ -76,27 +77,35 @@ pub extern "C" fn pf_shim(regs: *const u64, errcode_ptr: *const u64) {
         let rflags = *errcode_ptr.add(3);
         let ursp = *errcode_ptr.add(4);
         let ss = *errcode_ptr.add(5);
-        crate::println!(
-            "[PFREGS] rip={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} err={:#x}",
-            rip,
-            r[14],
-            r[11],
-            r[13],
-            r[12],
-            r[9],
-            r[8],
-            r[10],
-            ursp,
-            r[7],
-            r[6],
-            r[5],
-            r[4],
-            r[3],
-            r[2],
-            r[1],
-            r[0],
-            err
-        );
+        // Full register dumps on every #PF make mmap of multi-MB ELF/.so/dumb
+        // buffers crawl (thousands of serial lines). Keep a short sample only.
+        static PFREGS_LOGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let n = PFREGS_LOGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n < 32 {
+            crate::println!(
+                "[PFREGS] rip={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} err={:#x}",
+                rip,
+                r[14],
+                r[11],
+                r[13],
+                r[12],
+                r[9],
+                r[8],
+                r[10],
+                ursp,
+                r[7],
+                r[6],
+                r[5],
+                r[4],
+                r[3],
+                r[2],
+                r[1],
+                r[0],
+                err
+            );
+        } else if n == 32 {
+            crate::println!("[PFREGS] further dumps suppressed");
+        }
         let fval = InterruptStackFrameValue {
             instruction_pointer: VirtAddr::new(rip),
             code_segment: cs,
@@ -365,6 +374,106 @@ extern "x86-interrupt" fn segment_not_present_handler(frame: InterruptStackFrame
         "EXCEPTION: SEGMENT NOT PRESENT (code={:#x})\n{:#?}",
         error_code, frame
     );
+    // User-mode #NP must kill only the offending process — never halt the
+    // kernel. Kernel-mode #NP is a real bug: report and halt.
+    if is_user_frame(&frame) {
+        let raw = crate::arch::x86_64::per_cpu::current_cpu()
+            .current_process_raw
+            .load(core::sync::atomic::Ordering::Acquire);
+        let rip = frame.instruction_pointer.as_u64();
+        let pid = crate::process::scheduler::SCHEDULER.current_pid();
+        if raw != 0 {
+            let proc = unsafe { &*(raw as *const crate::process::Process) };
+            if let Some(v) = proc
+                .vmas
+                .iter()
+                .find(|v| rip >= v.start.as_u64() && rip < v.end.as_u64())
+            {
+                let off = rip - v.start.as_u64();
+                match &v.file_path {
+                    Some(p) => println!("  [np] pid={:?} rip in {}+{:#x}", pid, p, off),
+                    None => println!("  [np] pid={:?} rip in [anon]+{:#x}", pid, off),
+                }
+            } else {
+                println!("  [np] pid={:?} rip {:#x} in NO vma", pid, rip);
+            }
+            // Instruction bytes identify the segment-load opcode
+            // (8e/1f/07/17/cb/ca/9a/ea/0f 00/01/02/03/06 ...).
+            let bytes = unsafe { core::ptr::read_volatile(rip as *const [u8; 16]) };
+            println!("  [np] bytes@rip = {:02x?}", bytes);
+            // #NP is raised by a segment load/iret, but the RIPs seen are SSE
+            // ops. Dump surrounding bytes and the live data-segment selectors:
+            // DS/ES/FS keep their user values across the interrupt entry, so a
+            // bad selector there (matching error_code) names the real cause.
+            let around = unsafe { core::ptr::read_volatile((rip - 16) as *const [u8; 32]) };
+            println!("  [np] bytes@rip-16 = {:02x?}", around);
+            use x86_64::instructions::segmentation::{DS, ES, FS, GS, Segment};
+            let ds = DS::get_reg().0;
+            let es = ES::get_reg().0;
+            let fs = FS::get_reg().0;
+            let gs = GS::get_reg().0;
+            println!(
+                "  [np] segs ds={:#06x} es={:#06x} fs={:#06x} gs={:#06x}",
+                ds, es, fs, gs
+            );
+            // Descriptor-table state: a #NP whose error selector has TI=1
+            // (LDT) is self-contradictory when LDTR is null or the GDT limit
+            // excludes that index — that combination can only come from a
+            // KVM delivery bug, not a real segment load.
+            let mut gdtr = [0u8; 10];
+            let mut idtr = [0u8; 10];
+            let mut ldt_sel: u16 = 0;
+            let mut tr_sel: u16 = 0;
+            unsafe {
+                core::arch::asm!(
+                    "sgdt [{gdtr}]",
+                    "sidt [{idtr}]",
+                    "sldt {ldt}",
+                    "str {tr}",
+                    gdtr = in(reg) gdtr.as_mut_ptr(),
+                    idtr = in(reg) idtr.as_mut_ptr(),
+                    ldt = out(reg) ldt_sel,
+                    tr = out(reg) tr_sel,
+                    options(nostack),
+                );
+            }
+            let gdt_base = u64::from_le_bytes(gdtr[2..10].try_into().unwrap());
+            let gdt_limit = u16::from_le_bytes([gdtr[0], gdtr[1]]);
+            let idt_base = u64::from_le_bytes(idtr[2..10].try_into().unwrap());
+            println!(
+                "  [np] gdtr base={:#x} limit={:#x} idt base={:#x} ldt={:#06x} tr={:#06x}",
+                gdt_base, gdt_limit, idt_base, ldt_sel, tr_sel
+            );
+            // error_code=0x9b -> selector index 19. If the GDT limit covers
+            // byte offset 19*8=152, dump that entry to see what it describes.
+            if gdt_limit as usize >= 152 + 8 {
+                let ent = unsafe { core::ptr::read_volatile((gdt_base + 152) as *const u64) };
+                println!("  [np] gdt[19] = {:#018x}", ent);
+            } else {
+                println!("  [np] gdt limit {:#x} excludes index 19", gdt_limit);
+            }
+            let rsp = frame.stack_pointer.as_u64();
+            for off in (0u64..0x40).step_by(8) {
+                let val = unsafe { core::ptr::read_volatile((rsp + off) as *const u64) };
+                let desc = proc
+                    .vmas
+                    .iter()
+                    .find(|v| val >= v.start.as_u64() && val < v.end.as_u64())
+                    .map(|v| {
+                        let o = val - v.start.as_u64();
+                        match &v.file_path {
+                            Some(p) => alloc::format!("{}+0x{:x}", p, o),
+                            None => alloc::format!("[anon]+0x{:x}", o),
+                        }
+                    })
+                    .unwrap_or_else(|| alloc::format!("{:#x}", val));
+                println!("  [nusp+{:#x}] = {}", off, desc);
+            }
+        }
+        // A user-mode #NP must kill only the offending process — never halt
+        // the kernel. (Diagnostics above identify the faulting RIP/VMA.)
+        terminate_current_user_process(-11);
+    }
     loop {
         x86_64::instructions::hlt();
     }
@@ -448,11 +557,6 @@ fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
     use x86_64::registers::control::Cr2;
     let fault_addr = Cr2::read();
 
-    // Fast path: Check if this is a compressed page fault
-    if crate::memory::compression::fault::handle_compressed_fault(fault_addr, error_code) {
-        return;
-    }
-
     let handle_fault_for = |proc: &crate::process::Process| -> bool {
         // Bit 1 in page-fault error code = write access
         let is_write = (error_code.bits() & 2) != 0;
@@ -470,12 +574,19 @@ fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
             None => return false,
         };
 
-        // Verify permissions
+        // x86 permits reads from writable or executable pages. A VMA with no
+        // permissions (PROT_NONE) must never be demand-mapped on a read fault.
+        if !vma.flags.readable && !vma.flags.writable && !vma.flags.executable {
+            return false;
+        }
         if access_flags.contains(PageTableFlags::WRITABLE) && !vma.flags.writable {
             return false;
         }
         if is_instruction_fetch && !vma.flags.executable {
             return false;
+        }
+        if crate::memory::compression::fault::handle_compressed_fault(fault_addr, error_code) {
+            return true;
         }
 
         // COW: write fault on a present, read-only PTE in a writable VMA.
@@ -504,7 +615,9 @@ fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
                     frame,
                     page_flags,
                 ),
-                None => false, // beyond EOF: SIGBUS-like failure
+                // Beyond EOF: a real SIGBUS. Silent — the caller sees the
+                // fault, and logging here floods serial on every bad access.
+                None => false,
             };
         }
 
@@ -513,24 +626,26 @@ fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
             let file_offset = vma.file_offset.saturating_add(page_offset_in_vma);
             if file_offset < vma.file_size {
                 let want = ((vma.file_size - file_offset).min(4096)) as usize;
-                let vfs = crate::fs::vfs::VFS.read();
+                // Never fabricate a zero page if backing data is unavailable.
+                // IRQ context cannot wait for a VFS writer; fail this fault.
+                let Some(vfs) = crate::fs::vfs::VFS.try_read() else {
+                    return false;
+                };
                 match vfs.read_raw(path, &mut temp_buf[..want], file_offset as usize) {
+                    Ok(n) if n == want => init_data = Some(&temp_buf[..n]),
                     Ok(n) => {
-                        // temp_buf is zero-initialised: short reads leave zeros.
-                        let filled = n.min(want);
-                        init_data = Some(&temp_buf[..filled.max(1)]);
-                        if n < want {
-                            println!(
-                                "[PF] short read {} off={} want={} got={}",
-                                path, file_offset, want, n
-                            );
-                        }
+                        println!(
+                            "[PF] short read {} off={} want={} got={}",
+                            path, file_offset, want, n
+                        );
+                        return false;
                     }
                     Err(e) => {
                         println!(
                             "[PF] read FAIL {} off={} want={} err={:?}",
                             path, file_offset, want, e
                         );
+                        return false;
                     }
                 }
             }
@@ -595,9 +710,20 @@ fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
             frame.instruction_pointer,
             vma_path
         );
-        // Diagnostic: dump the top user stack qwords with their VMA so the
-        // caller chain can be symbolized offline.
-        if raw != 0 {
+        // Only inspect stack words if the complete diagnostic range is mapped;
+        // dereferencing an unmapped user stack here causes a nested kernel fault.
+        let rsp = frame.stack_pointer.as_u64();
+        let stack_mapped = rsp.checked_add(0x8000).is_some_and(|end| {
+            end <= crate::memory::USER_ADDR_MAX
+                && ((rsp & !0xfff)..end).step_by(4096).all(|page| {
+                    crate::memory::paging::get_leaf_entry_mut(VirtAddr::new(page)).is_some_and(
+                        |entry| entry.flags().contains(PageTableFlags::USER_ACCESSIBLE),
+                    )
+                })
+        });
+        if raw != 0 && stack_mapped {
+            // SAFETY: every page in the diagnostic range was checked above.
+            unsafe { crate::arch::x86_64::cpu_features::stac() };
             let proc = unsafe { &*(raw as *const crate::process::Process) };
             let rsp = frame.stack_pointer.as_u64();
             // Scan deep enough to pass vfscanf's ~0x6e8 frame and surface the
@@ -643,6 +769,8 @@ fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
                     .unwrap_or_else(|| alloc::format!("{:#x}", val));
                 println!("  [fr+{:#x}] = {}", off, desc);
             }
+            // SAFETY: closes the user-memory access window opened above.
+            unsafe { crate::arch::x86_64::cpu_features::clac() };
         }
         // Diagnostic: read back the page containing RIP from the VMA file and
         // print a checksum so we can compare against the host file and detect
@@ -660,21 +788,22 @@ fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
                     let mut buf = [0u8; 4096];
                     if file_off < vma.file_size {
                         let want = ((vma.file_size - file_off).min(4096)) as usize;
-                        let vfs = crate::fs::vfs::VFS.read();
-                        if let Ok(n) = vfs.read_raw(path, &mut buf[..want], file_off as usize) {
-                            let filled = n.min(want);
-                            let mut sum: u64 = 0;
-                            for b in &buf[..filled] {
-                                sum = sum.wrapping_add(*b as u64);
+                        if let Some(vfs) = crate::fs::vfs::VFS.try_read() {
+                            if let Ok(n) = vfs.read_raw(path, &mut buf[..want], file_off as usize) {
+                                let filled = n.min(want);
+                                let mut sum: u64 = 0;
+                                for b in &buf[..filled] {
+                                    sum = sum.wrapping_add(*b as u64);
+                                }
+                                println!(
+                                    "  [pagechk] {} file_off={:#x} n={} sum={:#x} first16={:02x?}",
+                                    path,
+                                    file_off,
+                                    filled,
+                                    sum,
+                                    &buf[..16.min(filled)]
+                                );
                             }
-                            println!(
-                                "  [pagechk] {} file_off={:#x} n={} sum={:#x} first16={:02x?}",
-                                path,
-                                file_off,
-                                filled,
-                                sum,
-                                &buf[..16.min(filled)]
-                            );
                         }
                     }
                 }
@@ -757,7 +886,13 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
             p.abi == crate::process::AbiKind::LinuxElf && !p.userspace_entered
         })
         .unwrap_or(false);
-        if !at_user_entry {
+        // A preempted socket-table holder can strand another task spinning
+        // on that lock. Keep timer/network progress, but let the holder finish.
+        #[cfg(feature = "net")]
+        let socket_table_busy = crate::net::socket::SOCKETS.is_locked();
+        #[cfg(not(feature = "net"))]
+        let socket_table_busy = false;
+        if !at_user_entry && !socket_table_busy {
             crate::process::scheduler::preempt_current();
         }
     }
@@ -765,9 +900,16 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
     use x86_64::instructions::port::Port;
-    let mut port = Port::new(0x60);
-    let scancode: u8 = unsafe { port.read() };
-    crate::drivers::keyboard::push_scancode(scancode);
+    // Only consume keyboard bytes (OBF set, AUX clear). Mouse packets that
+    // race onto port 0x60 must stay for IRQ12 — otherwise the mouse state
+    // machine desyncs and later keyboard IRQs can be lost in the controller.
+    let mut status_port: Port<u8> = Port::new(0x64);
+    let status = unsafe { status_port.read() };
+    if status & 0x01 != 0 && status & 0x20 == 0 {
+        let mut port: Port<u8> = Port::new(0x60);
+        let scancode: u8 = unsafe { port.read() };
+        crate::drivers::keyboard::push_scancode(scancode);
+    }
 
     notify_irq(InterruptIndex::Keyboard as u8);
     send_eoi(InterruptIndex::Keyboard as u8);

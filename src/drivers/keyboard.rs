@@ -165,9 +165,13 @@ pub fn init() {
     } else {
         0
     };
-    if cfg!(feature = "orbital") || cfg!(feature = "you-shell-checkpoint") {
-        config |= 0x01; // IRQ1 enabled: PS/2 keys delivered via IRQ1 (Orbital
-    // compositor, or the you-shell checkpoint's IRQ-driven loop).
+    // IRQ1 delivers scancodes into push_scancode → evdev. Without it,
+    // Weston/libinput never sees QMP keys: read_stdin() polling only runs
+    // for the kernel text shell, not while DRM clients hold the seat
+    // (wterm31–34: 0 [wterm] key). Enable for Orbital, checkpoint, and DRM.
+    if cfg!(feature = "orbital") || cfg!(feature = "you-shell-checkpoint") || cfg!(feature = "drm")
+    {
+        config |= 0x01;
     } else {
         config &= !0x01; // Text shell path polls PS/2 from read_stdin().
     }
@@ -228,6 +232,15 @@ pub fn push_scancode(scancode: u8) {
         scancode,
         COMPOSITOR_MODS.load(Ordering::Relaxed)
     );
+    // DRM smoke: prove IRQ1 → push_scancode for the first few QMP keys.
+    #[cfg(feature = "drm")]
+    {
+        static KBD_LOG: AtomicU32 = AtomicU32::new(0);
+        let n = KBD_LOG.fetch_add(1, Ordering::Relaxed);
+        if n < 16 {
+            crate::println!("[KBD] sc=0x{:02x}", scancode);
+        }
+    }
     let mut kb = KB.lock();
     if let Ok(Some(key_event)) = kb.add_byte(scancode) {
         let pressed = key_event.state == pc_keyboard::KeyState::Down;
@@ -360,7 +373,9 @@ pub fn read_stdin(buf: &mut [u8]) -> usize {
             }
         }
 
-        if route_ps2_to_kernel_shell() {
+        // When IRQ1 is armed (drm/orbital/checkpoint), the ISR owns the
+        // output buffer — polling here would race and drop scancodes.
+        if route_ps2_to_kernel_shell() && !cfg!(feature = "drm") {
             poll_ps2_keyboard();
         }
     });

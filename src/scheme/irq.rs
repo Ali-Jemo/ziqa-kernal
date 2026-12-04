@@ -1,11 +1,11 @@
-use alloc::sync::Arc;
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
-use spin::Mutex;
-use crate::scheme::{Scheme, SchemeResult};
 use crate::abi::AbiError;
 use crate::capability::ResourceKind;
+use crate::memory::IrqMutex;
+use crate::scheme::{Scheme, SchemeResult};
 use crate::sync::WaitCondition;
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 pub struct IrqState {
     pub condition: Arc<WaitCondition>,
@@ -13,15 +13,18 @@ pub struct IrqState {
 }
 
 pub struct IrqScheme {
-    pub irqs: Mutex<BTreeMap<u8, IrqState>>,
+    // Interrupt handlers acquire this same map; mask local IRQs while it is held.
+    pub irqs: IrqMutex<BTreeMap<u8, IrqState>>,
 }
 
 impl IrqScheme {
     pub fn open(&self, path: &str, _flags: usize) -> SchemeResult<usize> {
         // Check capability
         let has_cap = crate::process::scheduler::with_current_task(|proc| {
-            proc.capabilities.has_permission(ResourceKind::DeviceIo, false, false)
-        }).unwrap_or(false);
+            proc.capabilities
+                .has_permission(ResourceKind::DeviceIo, false, false)
+        })
+        .unwrap_or(false);
 
         if !has_cap {
             return Err(AbiError::PermissionDenied);
@@ -29,7 +32,9 @@ impl IrqScheme {
 
         // Parse IRQ number
         let irq_num = if let Some(pos) = path.find(':') {
-            path[pos + 1..].parse::<u8>().map_err(|_| AbiError::Other("Invalid argument"))?
+            path[pos + 1..]
+                .parse::<u8>()
+                .map_err(|_| AbiError::Other("Invalid argument"))?
         } else {
             return Err(AbiError::Other("Invalid argument"));
         };
@@ -45,10 +50,13 @@ impl IrqScheme {
         // Initialize state for this IRQ if not already present
         let mut irqs = self.irqs.lock();
         if !irqs.contains_key(&vector_num) {
-            irqs.insert(vector_num, IrqState {
-                condition: Arc::new(WaitCondition::new()),
-                queue: Vec::new(),
-            });
+            irqs.insert(
+                vector_num,
+                IrqState {
+                    condition: Arc::new(WaitCondition::new()),
+                    queue: Vec::new(),
+                },
+            );
         }
 
         // Return the IRQ number as the handle ID
@@ -99,7 +107,7 @@ impl IrqScheme {
 
 lazy_static::lazy_static! {
     pub static ref IRQ_SCHEME: IrqScheme = IrqScheme {
-        irqs: Mutex::new(BTreeMap::new()),
+        irqs: IrqMutex::new(BTreeMap::new()),
     };
 }
 

@@ -64,8 +64,29 @@ unsafe impl<A: Arch> FrameAllocator for BumpAllocator<A> {
         }
     }
 
-    unsafe fn free(&mut self, _address: PhysicalAddress, _count: FrameCount) {
-        unimplemented!("BumpAllocator::free not implemented");
+    unsafe fn free(&mut self, address: PhysicalAddress, count: FrameCount) {
+        // A bump allocator can only reclaim the most recent allocation. Buddy
+        // never delegates frees here, but callers using BumpAllocator directly
+        // must not hit `unimplemented!()` in kernel context. Arbitrary interior
+        // frees stay no-ops: the region cannot be reused without a free list.
+        let Some(req_size) = count.data().checked_mul(A::PAGE_SIZE) else {
+            return;
+        };
+        if req_size == 0 {
+            return;
+        }
+        let Some(area) = self.cur_areas.0.first() else {
+            return;
+        };
+        let Some(end) = address.data().checked_add(req_size) else {
+            return;
+        };
+        if end == area.base.add(self.cur_areas.1).data() && self.cur_areas.1 >= req_size {
+            self.cur_areas.1 -= req_size;
+            unsafe {
+                A::write_bytes(A::phys_to_virt(address), 0, req_size);
+            }
+        }
     }
 
     fn usage(&self) -> FrameUsage {

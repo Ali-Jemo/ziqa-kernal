@@ -329,3 +329,86 @@ fn release(id: MemFdId, from_fd: bool) {
         }
     }
 }
+
+/// Copy `out.len()` bytes starting at `offset` out of the object.
+///
+/// Used by the DRM scanout path, which has to read a dumb buffer's pixels out
+/// of its memfd and push them to the display.
+pub fn read_into(id: MemFdId, offset: usize, out: &mut [u8]) -> Result<(), AbiError> {
+    let table = MEMFDS.lock();
+    let m = table.map.get(&id).ok_or(AbiError::Other("EBADF"))?;
+    if offset.saturating_add(out.len()) > m.size {
+        return Err(AbiError::Other("EINVAL"));
+    }
+    copy_linear(m, offset, out.as_mut_ptr(), out.len());
+    Ok(())
+}
+
+/// Copy one linear range from a locked memfd into `dst` (sparse → zero).
+///
+/// Caller holds `MEMFDS` and has already bounds-checked
+/// `offset + len <= m.size`.
+fn copy_linear(m: &MemFd, offset: usize, dst: *mut u8, len: usize) {
+    let mut done = 0usize;
+    while done < len {
+        let pos = offset + done;
+        let page_idx = pos / 4096;
+        let page_off = pos % 4096;
+        let n = (4096 - page_off).min(len - done);
+        let Some(frame) = m.frames.get(page_idx).copied() else {
+            // Sparse: unallocated means zero-filled.
+            unsafe {
+                core::ptr::write_bytes(dst.add(done), 0, n);
+            }
+            done += n;
+            continue;
+        };
+        // Must use the direct-map window — a raw physical address is not a
+        // valid kernel VA and #PF'd every page on the DRM present path.
+        unsafe {
+            core::ptr::copy_nonoverlapping(frame_ptr(frame).add(page_off), dst.add(done), n);
+        }
+        done += n;
+    }
+}
+
+/// Copy `nrows` rows of `row_bytes` from a pitched memfd region straight into
+/// a pitched destination. One lock for the whole call.
+///
+/// Row `i` is read from `src_off + i * src_pitch` and written to
+/// `dst.add(i * dst_pitch)`. Skips page-aligned dumb-buffer pitch padding that
+/// `read_into` of a full strip would otherwise copy (1280×4 useful vs 8192 pitch).
+///
+/// # Safety
+/// `dst` must be valid for `nrows` writes of `row_bytes` at `dst_pitch` stride.
+pub unsafe fn copy_strided(
+    id: MemFdId,
+    src_off: usize,
+    src_pitch: usize,
+    row_bytes: usize,
+    nrows: usize,
+    dst: *mut u8,
+    dst_pitch: usize,
+) -> Result<(), AbiError> {
+    if row_bytes == 0 || nrows == 0 {
+        return Ok(());
+    }
+    if src_pitch < row_bytes || dst_pitch < row_bytes {
+        return Err(AbiError::Other("EINVAL"));
+    }
+    let end = src_off
+        .checked_add((nrows - 1).saturating_mul(src_pitch))
+        .and_then(|o| o.checked_add(row_bytes))
+        .ok_or(AbiError::Other("EINVAL"))?;
+    let table = MEMFDS.lock();
+    let m = table.map.get(&id).ok_or(AbiError::Other("EBADF"))?;
+    if end > m.size {
+        return Err(AbiError::Other("EINVAL"));
+    }
+    for i in 0..nrows {
+        let soff = src_off + i * src_pitch;
+        let drow = unsafe { dst.add(i * dst_pitch) };
+        copy_linear(m, soff, drow, row_bytes);
+    }
+    Ok(())
+}

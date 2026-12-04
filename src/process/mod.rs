@@ -120,7 +120,7 @@ pub struct FileDesc {
     pub offset: usize,
 }
 
-const MAX_FDS: usize = 64;
+const MAX_FDS: usize = 256;
 
 pub struct FdTable {
     entries: [Option<FileDesc>; MAX_FDS],
@@ -175,6 +175,21 @@ impl FdTable {
     }
 
     /// Allocate a scheme-backed fd.
+    /// Scheme handle id for `fd` when its path starts with `prefix`.
+    /// Used by poll() to give scheme-backed fds real readiness instead of
+    /// treating them as always-ready regular files.
+    pub fn scheme_id_of(&self, fd: usize, prefix: &[u8]) -> Option<usize> {
+        let desc = self.entries.get(fd)?.as_ref()?;
+        if let FdTarget::Scheme(_slot, handle) = desc.target {
+            let len = *self.path_lens.get(fd)? as usize;
+            let path = &self.paths.get(fd)?[..len.min(63)];
+            if path.starts_with(prefix) {
+                return Some(handle);
+            }
+        }
+        None
+    }
+
     pub fn alloc_scheme(&mut self, path: &[u8], flags: u32, handle_id: usize) -> Option<usize> {
         for (i, slot) in self.entries.iter_mut().enumerate().skip(3) {
             if slot.is_none() {
@@ -337,10 +352,13 @@ impl FdTable {
                 slot_found
             }
         };
-        if new_fd.is_some() {
+        if let Some(nf) = new_fd {
             if let FdTarget::MemFd(id) = desc.target {
                 crate::ipc::memfd::add_fd_ref(id);
             }
+            // Sockets live in a (pid, fd)-keyed table, so a copied FileDesc is
+            // not enough: without this the duplicate is a plain file and
+            // connect()/read() on it fail EBADF. libwayland dups its socket.
         }
         new_fd
     }
@@ -359,8 +377,11 @@ impl FdTable {
         // descriptor so close ordering in either process is independent.
         for slot in self.entries.iter() {
             if let Some(desc) = slot {
-                if let FdTarget::MemFd(id) = desc.target {
-                    crate::ipc::memfd::add_fd_ref(id);
+                match desc.target {
+                    FdTarget::MemFd(id) => crate::ipc::memfd::add_fd_ref(id),
+                    FdTarget::PipeRead(id) => crate::ipc::pipe_add_reader(id),
+                    FdTarget::PipeWrite(id) => crate::ipc::pipe_add_writer(id),
+                    _ => {}
                 }
             }
         }
@@ -475,6 +496,8 @@ pub struct Process {
     /// uses it to enforce a minimum timeslice so a just-resumed process is not
     /// preempted in the iretq/sysretq-to-userspace entry window before it runs.
     pub sched_tick_at_dispatch: u64,
+    /// Times `schedule()` selected this process. Used by fairness/starvation tests.
+    pub dispatch_count: u64,
     /// Set once the memfd fd/mapping references have been dropped at exit.
     pub memfd_resources_released: bool,
     /// Set by sys_exit when the syscall was exit_group(2): the whole thread
@@ -554,6 +577,7 @@ impl Process {
             exe_path: alloc::string::String::new(),
             userspace_entered: false,
             sched_tick_at_dispatch: 0,
+            dispatch_count: 0,
             memfd_resources_released: false,
             group_exit: false,
         }
@@ -630,7 +654,12 @@ impl Process {
             FdTarget::File(_) => {
                 let path_bytes = self.fds.path_of(fd)?;
                 let path = core::str::from_utf8(path_bytes).ok()?;
-                let node = crate::fs::vfs::VFS.read().resolve_node(path).ok()?;
+                // Scoped: `ok()?` below returns early and would leak the read
+                // guard, permanently starving VFS writers.
+                let node = {
+                    let vfs = crate::fs::vfs::VFS.read();
+                    vfs.resolve_node(path).ok()?
+                };
                 let guard = node.read();
                 match &*guard {
                     crate::fs::vfs::VfsNode::File { handle, .. } => {

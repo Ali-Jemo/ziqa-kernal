@@ -87,6 +87,20 @@ fn push_report(idx: usize) {
 /// Keyboard key transition: MSC_SCAN + EV_KEY + SYN_REPORT.
 /// `keycode` is the evdev KEY_* code (0 = unmapped, event dropped except scan).
 pub fn key_transition(evdev_code: u16, scancode: u16, pressed: bool) {
+    #[cfg(feature = "drm")]
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static EVKEY_LOG: AtomicU32 = AtomicU32::new(0);
+        let n = EVKEY_LOG.fetch_add(1, Ordering::Relaxed);
+        if n < 16 {
+            crate::println!(
+                "[EVKEY] code={} sc=0x{:x} pressed={}",
+                evdev_code,
+                scancode,
+                pressed as u8
+            );
+        }
+    }
     push_event(0, EV_MSC, MSC_SCAN, scancode as i32);
     if evdev_code != 0 {
         push_event(0, EV_KEY, evdev_code, if pressed { 1 } else { 0 });
@@ -143,12 +157,23 @@ pub fn read_events(which: usize, buf: &mut [u8]) -> usize {
     let mut devs = DEVICES.lock();
     let dev = &mut devs[which];
     let mut written = 0usize;
+    // libinput button debounce / key filtering use event timestamps.
+    // Zero timeval made expiry appear tens of seconds in the past
+    // ("your system is too slow") and dropped clicks under TCG.
+    // wterm31: +250ms still saw −95ms (read→process lag ~345ms).
+    // wterm33: +2s left clicks ~2s in the future so debounce held the
+    // button until after the smoke script had already typed keys →
+    // 0 kbd_focus / 0 [wterm] key and no "too slow". Bias +500ms covers
+    // the lag without parking clicks far ahead of MONOTONIC.
+    let ms = crate::timer::uptime_ms().saturating_add(500);
+    let sec = (ms / 1000) as i64;
+    let usec = ((ms % 1000) * 1000) as i64;
     while written + 24 <= buf.len() && dev.head < dev.events.len() {
         let (t, c, v) = dev.events[dev.head];
         dev.head += 1;
         let rec = &mut buf[written..written + 24];
-        // timeval stays zeroed (kernel monotonic timestamps are a nicety
-        // libinput tolerates; SYN_REPORT ordering is what matters).
+        rec[0..8].copy_from_slice(&sec.to_ne_bytes());
+        rec[8..16].copy_from_slice(&usec.to_ne_bytes());
         rec[16..18].copy_from_slice(&t.to_ne_bytes());
         rec[18..20].copy_from_slice(&c.to_ne_bytes());
         rec[20..24].copy_from_slice(&v.to_ne_bytes());

@@ -28,7 +28,10 @@ pub mod procfs;
 pub mod pty;
 pub mod rand;
 pub mod serio;
+pub mod signal;
 pub mod sys;
+#[cfg(feature = "net")]
+pub mod tcp;
 pub mod time;
 pub mod timerfd;
 pub mod user;
@@ -51,7 +54,10 @@ use self::procfs::ProcFsScheme;
 use self::pty::PtyScheme;
 use self::rand::RandScheme;
 use self::serio::SerioScheme;
+use self::signal::SignalScheme;
 use self::sys::SysScheme;
+#[cfg(feature = "net")]
+use self::tcp::TcpScheme;
 use self::time::TimeScheme;
 use self::timerfd::TimerFdScheme;
 use self::user::UserScheme;
@@ -136,12 +142,15 @@ pub fn init() {
     registry.register("eventfd", Box::new(EventFdScheme));
     registry.register("timerfd", Box::new(TimerFdScheme));
     registry.register("inotify", Box::new(InotifyScheme));
+    registry.register("signal", Box::new(SignalScheme));
     registry.register("serio", Box::new(SerioScheme::new()));
     registry.register("user", Box::new(UserScheme::new()));
     registry.register("", Box::new(UserScheme::new()));
     registry.register("sys", Box::new(SysScheme::new()));
     registry.register("rand", Box::new(RandScheme::new()));
     registry.register("namespace", Box::new(NamespaceScheme::new()));
+    #[cfg(feature = "net")]
+    registry.register("tcp", Box::new(TcpScheme::new()));
     // Orbital/compat display bridges (existing path).
     registry.register("display_v2", Box::new(OrbitalBridge::new()));
     registry.register("display", Box::new(OrbitalBridge::new()));
@@ -158,6 +167,6 @@ pub fn init() {
     );
     crate::klog!(
         crate::klog::Level::Info,
-        "Scheme: acpi, dtb, memory, event, serio, user, sys, namespace, display(orbital), zdp/ziqa_display registered"
+        "Scheme: acpi, dtb, memory, event, serio, user, sys, namespace, tcp(net), display(orbital), zdp/ziqa_display registered"
     );
 }

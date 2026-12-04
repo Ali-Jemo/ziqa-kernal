@@ -26,6 +26,11 @@ pub struct UserSliceWo {
 
 impl UserSliceRo {
     pub fn ro(addr: u64, len: usize) -> Result<Self, AbiError> {
+        // Reject NULL / kernel / unmapped ranges up front so callers cannot
+        // skip validation when len is later trimmed to 0 after a short read.
+        if len > 0 && !crate::memory::verify_user_region(addr, len) {
+            return Err(AbiError::Other("EFAULT: bad read buffer"));
+        }
         Ok(Self { addr, len })
     }
 
@@ -51,6 +56,9 @@ impl UserSliceRo {
 
 impl UserSliceWo {
     pub fn wo(addr: u64, len: usize) -> Result<Self, AbiError> {
+        if len > 0 && !crate::memory::verify_user_region_writable(addr, len) {
+            return Err(AbiError::Other("EFAULT: bad write buffer"));
+        }
         Ok(Self { addr, len })
     }
 

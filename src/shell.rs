@@ -717,7 +717,7 @@ impl Shell {
             // Try spawning as ELF — full file (ELFs can exceed 64 KiB) with
             // the typed command line as argv.
             let resolved = self.resolve_path(name);
-            match VFS.read().read_raw_all(&resolved) {
+            match crate::fs::vfs::VFS.read().read_raw_all(&resolved) {
                 Ok(data) if !data.is_empty() => {
                     let argv: Vec<Vec<u8>> =
                         parsed.args.iter().map(|s| s.as_bytes().to_vec()).collect();
@@ -1013,7 +1013,7 @@ impl Shell {
                         print!("{}{}{}  ", C_GREEN, c, C_RESET);
                     } else if c.parse::<u64>().is_ok() {
                         print!("{}{}{}  ", C_YELLOW, c, C_RESET);
-                    } else if VFS.read().is_dir(c) {
+                    } else if crate::fs::vfs::VFS.read().is_dir(c) {
                         print!("{}{}{}  ", C_BLUE, c, C_RESET);
                     } else {
                         print!("{}  ", c);
@@ -1030,7 +1030,7 @@ impl Shell {
             cmd,
             "ls" | "cd" | "edit" | "rm" | "cat" | "mkdir" | "dir" | "spawnelf" | "spawn"
         ) {
-            let vfs = VFS.read();
+            let vfs = crate::fs::vfs::VFS.read();
             let all = vfs.list();
             let cwd = self.cwd_str();
             let search_prefix = if prefix.starts_with('/') {
@@ -2695,7 +2695,7 @@ impl Shell {
         let dir = target
             .map(|p| self.resolve_path(p))
             .unwrap_or_else(|| self.cwd_str().to_string());
-        let vfs = VFS.read();
+        let vfs = crate::fs::vfs::VFS.read();
         if !vfs.is_dir(&dir) {
             println!(
                 "{}ls{}: {}: {}No such directory{}",
@@ -2761,7 +2761,7 @@ impl Shell {
         } else {
             self.resolve_path(raw)
         };
-        let vfs = VFS.read();
+        let vfs = crate::fs::vfs::VFS.read();
         if !vfs.is_dir(&resolved) {
             println!(
                 "{}cd{}: {}: {}No such directory{}",
@@ -2856,7 +2856,7 @@ impl Shell {
         let dir = target
             .map(|p| self.resolve_path(p))
             .unwrap_or_else(|| self.cwd_str().to_string());
-        let vfs = VFS.read();
+        let vfs = crate::fs::vfs::VFS.read();
         if !vfs.is_dir(&dir) {
             println!("dir: {}: No such directory", dir);
             return 1;
@@ -2934,7 +2934,7 @@ impl Shell {
         };
         let resolved = self.resolve_path(path);
         let mut buf = [0u8; 65536];
-        match VFS.read().read_raw(&resolved, &mut buf, 0) {
+        match crate::fs::vfs::VFS.read().read_raw(&resolved, &mut buf, 0) {
             Ok(0) | Err(_) => println!("cat: {}: No such file or directory", resolved),
             Ok(n) => {
                 if let Ok(s) = core::str::from_utf8(&buf[..n]) {
@@ -3463,7 +3463,7 @@ impl Shell {
                 Err(_) => println!("stat: {}: No such file", resolved),
             }
         } else {
-            let vfs = VFS.read();
+            let vfs = crate::fs::vfs::VFS.read();
             if let Some(size) = vfs.file_size(&resolved) {
                 println!("  File:  {}", resolved);
                 println!("  Size:  {} bytes", size);
@@ -3495,7 +3495,7 @@ impl Shell {
             }
         }
 
-        let vfs = VFS.read();
+        let vfs = crate::fs::vfs::VFS.read();
         if vfs.is_dir(&p) {
             let entries = vfs.list_dir(&p);
             let mut total_size: u64 = 0;
@@ -3680,7 +3680,7 @@ impl Shell {
         } else {
             for pid in pids {
                 let path = alloc::format!("/fat/snapshots/{}.snap", pid);
-                let size = VFS.read().file_size(&path).unwrap_or(0);
+                let size = crate::fs::vfs::VFS.read().file_size(&path).unwrap_or(0);
                 println!("  PID {:>4}  ({} bytes)", pid, size);
             }
         }

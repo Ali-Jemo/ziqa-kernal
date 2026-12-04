@@ -188,6 +188,15 @@ fn populate_sysfs() {
         );
     }
 
+    // PTY nodes for glibc forkpty/openpty (weston-terminal). Opens are
+    // rewritten to `pty:ptmx` / `pty:pts/N` in the Linux ABI; dentries make
+    // access()/stat succeed before the open rewrite.
+    let _ = vfs.mkdir("/dev/pts");
+    vfs.mount(
+        "/dev/ptmx",
+        Arc::new(Mutex::new(RamFile::from_bytes(b"" as &[u8]))),
+    );
+
     // evdev input devices: /dev/input/event0 (keyboard, 13:64) and
     // /dev/input/event1 (mouse, 13:65). Same pattern as /dev/dri — real
     // dentries for libudev's /sys/class/input scan plus pseudo-device
@@ -239,7 +248,7 @@ fn populate_sysfs() {
     // records, so libinput's udev backend skips every device as
     // "unconfigured". Seed minimal records: V=database version,
     // I=usec-initialized timestamp, S=devlink under /dev.
-    for dir in ["/run", "/run/udev", "/run/udev/data"] {
+    for dir in ["/run", "/run/udev", "/run/udev/data", "/run/fontconfig"] {
         let _ = vfs.mkdir(dir);
     }
     // (db path suffix, devlink value)
@@ -356,26 +365,35 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // compositor owns the BGA framebuffer directly (ziqa-bga-direct). Spawning
     // the in-kernel compositor here too leaves both renderers painting the same
     // framebuffer → flicker/tearing and two cursors fighting over the cursor
-    // sprite. Only spawn the kernel compositor for the headless/no-orbital path.
+    // sprite. `ul-test` boots real userspace compositors (Weston/Hyprland) that
+    // need exclusive DRM/BGA ownership — keep the in-kernel painter off.
+    // Only spawn the kernel compositor for the headless/no-orbital path.
     #[cfg(not(feature = "you-shell-checkpoint"))]
-    if compositor_display && !cfg!(feature = "orbital") {
+    if compositor_display && !cfg!(feature = "orbital") && !cfg!(feature = "ul-test") {
         ziqa_kernel::process::scheduler::spawn_kthread(
             ziqa_kernel::userspace::compositor::compositor_main,
             core::ptr::null(),
         );
         ziqa_kernel::drivers::fb_console::GPU_CONSOLE_ACTIVE
             .store(false, core::sync::atomic::Ordering::SeqCst);
-
-        // Wayland forwards pixels to the compositor above; it does not own
-        // scanout. Starting it only when that compositor is running keeps
-        // gui/LIVE_PATH.md's single-owner rule intact.
-        #[cfg(feature = "wayland")]
-        {
-            ziqa_kernel::wayland::spawn_server();
-            crate::println!(
-                " ~ Wayland server ....................... listening on /run/wayland-0"
-            );
-        }
+    }
+    // The Wayland display socket is independent of the kernel compositor:
+    // clients connect, get a registry, and push pixels forward. The in-kernel
+    // compositor is only one consumer of it — Weston / userspace compositors
+    // are others — so bind the socket whenever the `wayland` feature is on,
+    // even when `ul-test` keeps the kernel painter off BGA.
+    #[cfg(feature = "wayland")]
+    {
+        ziqa_kernel::wayland::spawn_server();
+        crate::println!(" ~ Wayland server ....................... listening on /run/wayland-0");
+    }
+    // ul-test: Weston/Hyprland own BGA. If GPU_CONSOLE_ACTIVE stays true,
+    // every println (VFS scheme spam, etc.) paints Tokyo Night over the
+    // DRM present and the QEMU window only shows scrolling kernel text.
+    #[cfg(feature = "ul-test")]
+    {
+        ziqa_kernel::drivers::fb_console::GPU_CONSOLE_ACTIVE
+            .store(false, core::sync::atomic::Ordering::SeqCst);
     }
     set_fg(Color::White);
 
@@ -434,6 +452,11 @@ fn init_subsystems() {
     {
         section("Self-tests");
         println!(" ~ skipped for GUI boot");
+    }
+    #[cfg(feature = "soak")]
+    {
+        section("Soak");
+        ziqa_kernel::soak::run();
     }
 }
 
@@ -627,14 +650,23 @@ fn compatible_orbital_on_disk() -> Option<alloc::vec::Vec<u8>> {
 fn run_ul_test() {
     use alloc::vec::Vec;
 
-    let from_fat = ziqa_kernel::fs::vfs::VFS
-        .read()
-        .read_raw_all("/fat/ul-test.cmd")
-        .or_else(|_| {
-            ziqa_kernel::fs::vfs::VFS
-                .read()
-                .read_raw_all("/fat/UL-TEST.CMD")
-        });
+    // Two explicit scopes: a read guard must never overlap another read guard
+    // on the same RwLock. `.or_else(|| vfs_read()...)` kept the first guard's
+    // temporary alive inside the closure, so the second acquisition leaked and
+    // every later VFS writer (file creation) blocked forever.
+    let from_fat = {
+        let attempt = {
+            let vfs = ziqa_kernel::fs::vfs::VFS.read();
+            vfs.read_raw_all("/fat/ul-test.cmd")
+        };
+        match attempt {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let vfs = ziqa_kernel::fs::vfs::VFS.read();
+                vfs.read_raw_all("/fat/UL-TEST.CMD")
+            }
+        }
+    };
     let (file, bin, argv, envp) = if let Ok(cmd) = from_fat {
         let text = core::str::from_utf8(&cmd).unwrap_or("");
         let mut words: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
@@ -671,7 +703,10 @@ fn run_ul_test() {
             _ => return,
         };
         let path = alloc::format!("/fat/{}", file);
-        let bin = match ziqa_kernel::fs::vfs::VFS.read().read_raw_all(&path) {
+        let bin = match {
+            let vfs = ziqa_kernel::fs::vfs::VFS.read();
+            vfs.read_raw_all(&path)
+        } {
             Ok(v) => v,
             Err(e) => {
                 println!("[UL] FAIL read {} err={:?}", path, e);
@@ -734,23 +769,34 @@ fn run_ul_test() {
             // doesn't exist in the guest; point it at the staged rules data or
             // keymap compilation fails and Hyprland SIGSEGVs on the null keymap.
             b"XKB_CONFIG_ROOT=/fat/xkb".to_vec(),
+            // weston-keyboard / desktop-shell call FcInit; without a config
+            // file fontconfig prints "Cannot load default config file" and
+            // SIGABRTs. sys_open does not remap /etc→/fat/etc, so point at
+            // the staged FAT copy with an absolute /fat path. Fonts themselves
+            // live under /fat/usr/share/fonts (8.3 names; LFN broken).
+            b"FONTCONFIG_FILE=/fat/etc/fonts/fonts.conf".to_vec(),
+            b"FONTCONFIG_PATH=/fat/etc/fonts".to_vec(),
+            // weston-terminal forkpty → exe SHELL; default /bin/sh is missing
+            // on FAT, so point at the staged bash copy.
+            b"SHELL=/fat/bin/sh".to_vec(),
+            // Explicit fork+shell for wterm (NOFORK=1 is the empty-window probe).
+            b"ZIQA_WTERM_NOFORK=0".to_vec(),
             // Icon/cursor themes live under $XDG_DATA_DIRS/icons; the guest
             // rootfs has no /usr/share/icons, so prepend the FAT share dir or
             // Hyprland's cursor-theme probe loops forever on ENOENT.
             b"XDG_DATA_DIRS=/fat/share:/usr/local/share:/usr/share".to_vec(),
-            b"XCURSOR_THEME=Bibata-Modern-Classic".to_vec(),
+            // Tiny one-arrow theme (scripts/weston-desktop-wterm.py). Bibata
+            // under TCG was multi-minute and forced ziqa.skip-cursors → no mouse.
+            b"XCURSOR_THEME=ziqa".to_vec(),
             b"XCURSOR_SIZE=24".to_vec(),
             // XCURSOR_PATH overrides the whole search path — without it
             // libXcursor probes ~/.icons, /usr/share/icons and /usr/share/pixmaps
             // for every cursor AND every inherited theme, ~16 ENOENT lookups per
             // cursor under TCG. Point it at the one dir that has the theme.
             b"XCURSOR_PATH=/fat/share/icons".to_vec(),
-            // Loader/driver diagnostics land on stderr → serial while we
-            // bring the GBM path up.
-            b"LIBGL_DEBUG=verbose".to_vec(),
-            // sd-device/libudev failures are invisible at default log level;
-            // debug output lands on stderr → serial.
-            b"SYSTEMD_LOG_LEVEL=debug".to_vec(),
+            // Quiet Mesa/udev spam — serial flood was a real desktop lag source.
+            b"LIBGL_DEBUG=".to_vec(),
+            b"SYSTEMD_LOG_LEVEL=warning".to_vec(),
             b"SYSTEMD_LOG_TARGET=console".to_vec(),
         ];
         for e in ziqa_kernel::fs::vfs::VFS.read().list_dir("/fat") {

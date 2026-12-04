@@ -178,7 +178,10 @@ impl WaylandServer {
             }
             if let Some(peer) = socks.get_mut(conn.client.0, conn.client.1) {
                 const MAX_OUT: usize = 512 * 1024;
-                if peer.rx_buf.len().saturating_add(conn.out.len()) <= MAX_OUT {
+                // Only unconsumed bytes count: rx_pos marks what the client
+                // already read, and recv compacts, so len() is the backlog.
+                let backlog = peer.rx_buf.len().saturating_sub(peer.rx_pos);
+                if backlog.saturating_add(conn.out.len()) <= MAX_OUT {
                     peer.rx_buf.extend_from_slice(&conn.out);
                     conn.out.clear();
                 }

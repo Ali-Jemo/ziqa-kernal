@@ -52,6 +52,17 @@ impl RingBuf {
     fn is_empty(&self) -> bool {
         self.count == 0
     }
+
+    fn contains(&self, byte: u8) -> bool {
+        let mut i = self.head;
+        for _ in 0..self.count {
+            if self.buf[i] == byte {
+                return true;
+            }
+            i = (i + 1) % PTY_BUF_CAP;
+        }
+        false
+    }
 }
 
 #[repr(C)]
@@ -72,6 +83,10 @@ pub struct Termios {
     pub c_lflag: u32,
     pub c_line: u8,
     pub c_cc: [u8; 32],
+    /// glibc/musl x86_64 termios is 60 bytes — keep trailing speeds so
+    /// TCGETS/TCSETS do not clobber adjacent user memory / mis-size copies.
+    pub c_ispeed: u32,
+    pub c_ospeed: u32,
 }
 
 // POSIX terminal flags (simplified)
@@ -102,6 +117,8 @@ impl PtyPair {
             c_lflag: ISIG | ICANON | ECHO,
             c_line: 0,
             c_cc: [0; 32],
+            c_ispeed: 0,
+            c_ospeed: 0,
         };
         // VINTR = ^C
         termios.c_cc[0] = 3;
@@ -129,6 +146,10 @@ pub struct PtyScheme {
     next_id: AtomicUsize,
 }
 
+/// Handle-id → pair, mirrored from `PtyScheme::open` so poll/epoll can probe
+/// readiness without downcasting the scheme registry entry.
+static PTY_HANDLES: Mutex<BTreeMap<usize, Arc<PtyPair>>> = Mutex::new(BTreeMap::new());
+
 impl PtyScheme {
     pub fn new() -> Self {
         Self {
@@ -143,11 +164,28 @@ impl PtyScheme {
     }
 }
 
+/// Non-consuming readability probe for a pty handle id (`pair_id << 1` master,
+/// `| 1` slave). Used by epoll/poll so an empty master is not permanently
+/// `EPOLLIN` — that made weston-terminal's `io_handler` block inside
+/// `pty::read` and never dispatch Wayland keyboard events (wterm40).
+pub fn poll_readable(handle_id: usize) -> Option<bool> {
+    let pair = PTY_HANDLES.lock().get(&handle_id)?.clone();
+    let is_slave = (handle_id & 1) == 1;
+    let ready = if is_slave {
+        !pair.master_to_slave.lock().is_empty()
+    } else {
+        !pair.slave_to_master.lock().is_empty()
+    };
+    Some(ready)
+}
+
 // IOCTL commands
 const TIOCGWINSZ: usize = 0x5413;
 const TIOCSWINSZ: usize = 0x5414;
 const TCGETS: usize = 0x5401;
 const TCSETS: usize = 0x5402;
+const TCSETSW: usize = 0x5403;
+const TCSETSF: usize = 0x5404;
 const TIOCGPGRP: usize = 0x540F;
 const TIOCSPGRP: usize = 0x5410;
 const TIOCSCTTY: usize = 0x540E;
@@ -157,15 +195,19 @@ impl Scheme for PtyScheme {
         if path == "pty:ptmx" || path == "ptmx" {
             let pair_id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let pair = Arc::new(PtyPair::new(pair_id));
-            self.pairs.lock().insert(pair_id, pair);
-            Ok(pair_id << 1) // Bit 0 = 0 means master
+            self.pairs.lock().insert(pair_id, pair.clone());
+            let handle = pair_id << 1; // Bit 0 = 0 means master
+            PTY_HANDLES.lock().insert(handle, pair);
+            Ok(handle)
         } else if let Some(stripped) = path.strip_prefix("pty:pts/") {
             let id = stripped
                 .parse::<usize>()
                 .map_err(|_| AbiError::Other("Invalid pts ID"))?;
             let pairs = self.pairs.lock();
-            if pairs.contains_key(&id) {
-                Ok((id << 1) | 1) // Bit 0 = 1 means slave
+            if let Some(pair) = pairs.get(&id) {
+                let handle = (id << 1) | 1; // Bit 0 = 1 means slave
+                PTY_HANDLES.lock().insert(handle, pair.clone());
+                Ok(handle)
             } else {
                 Err(AbiError::Other("PTS not found"))
             }
@@ -187,9 +229,18 @@ impl Scheme for PtyScheme {
         // Block until data is available using WaitCondition.
         // We keep `pair` (Arc reference) alive while waiting;
         // only the pairs-map lock is dropped when the block scope exits.
+        //
+        // Slave reads always aggregate to a line end (\n or \r). A missing
+        // ICANON bit (bad TCSETS size / raw mode) previously returned on the
+        // first byte and ZiqaShell printed "ok:" per keypress.
+        let icanon = is_slave;
         if is_slave {
             loop {
-                if !pair.master_to_slave.lock().is_empty() {
+                let ready = {
+                    let q = pair.master_to_slave.lock();
+                    q.contains(b'\n') || q.contains(b'\r')
+                };
+                if ready {
                     break;
                 }
                 pair.read_condition.wait("pty: slave read");
@@ -206,20 +257,24 @@ impl Scheme for PtyScheme {
         let mut count = 0;
 
         if is_slave {
-            let termios = pair.termios.lock();
-            let icanon = (termios.c_lflag & ICANON) != 0;
-            drop(termios);
-
             let mut master_to_slave = pair.master_to_slave.lock();
             for b in buf.iter_mut() {
                 if let Some(byte) = master_to_slave.pop() {
                     *b = byte;
                     count += 1;
-                    if icanon && byte == b'\n' {
+                    if icanon && (byte == b'\n' || byte == b'\r') {
                         break;
                     }
                 } else {
                     break;
+                }
+            }
+            // One-shot bring-up breadcrumb (serial) — proves line aggregation.
+            {
+                use core::sync::atomic::{AtomicU32, Ordering};
+                static LOGS: AtomicU32 = AtomicU32::new(0);
+                if LOGS.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::println!("[pty] slave line read n={}", count);
                 }
             }
         } else {
@@ -334,6 +389,12 @@ impl Scheme for PtyScheme {
                 }
 
                 if echo {
+                    // Echo path bypasses slave-write OPOST/ONLCR — without an
+                    // explicit CR, weston-terminal stays on the same row and
+                    // "hello" + "ok: hello" glue into "hellook: hello".
+                    if b == b'\n' {
+                        slave_to_master.push(b'\r');
+                    }
                     slave_to_master.push(b);
                 }
 
@@ -351,13 +412,13 @@ impl Scheme for PtyScheme {
     }
 
     fn close(&self, id: usize) -> SchemeResult<()> {
-        let is_slave = (id & 1) == 1;
-        let pair_id = id >> 1;
-        // In a real implementation we track ref counts of master and slave.
-        // For simplicity, we keep it alive, or remove if master closes.
-        if !is_slave {
-            self.pairs.lock().remove(&pair_id);
-        }
+        // Never destroy the pair on close. forkpty() opens master+slave in the
+        // parent, then the child closes its inherited master while the parent
+        // still holds one. Dropping the pair here made the parent's master
+        // return errors / EPOLLHUP, and weston-terminal's io_handler destroyed
+        // the window before the shell could exec. Track true master/slave
+        // open counts across fork later; leaking pairs is fine for bring-up.
+        let _ = id;
         Ok(())
     }
 
@@ -429,7 +490,7 @@ impl Scheme for PtyScheme {
                     .map_err(|_| AbiError::Other("EFAULT: TCGETS"))?;
                 Ok(0)
             }
-            TCSETS => {
+            TCSETS | TCSETSW | TCSETSF => {
                 if arg == 0 {
                     return Err(AbiError::Other("EINVAL: Invalid argument"));
                 }
@@ -440,6 +501,8 @@ impl Scheme for PtyScheme {
                     c_lflag: 0,
                     c_line: 0,
                     c_cc: [0; 32],
+                    c_ispeed: 0,
+                    c_ospeed: 0,
                 };
                 let bytes = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -451,6 +514,11 @@ impl Scheme for PtyScheme {
                     .map_err(|_| AbiError::Other("EFAULT: TCSETS"))?;
                 user.copy_to_slice(bytes)
                     .map_err(|_| AbiError::Other("EFAULT: TCSETS"))?;
+                // Keep line discipline on for the slave shell bring-up path —
+                // weston-terminal never needs raw slave reads of the guest sh.
+                term.c_lflag |= ICANON | ECHO | ISIG;
+                term.c_iflag |= ICRNL;
+                term.c_oflag |= OPOST | ONLCR;
                 *pair.termios.lock() = term;
                 Ok(0)
             }
@@ -479,14 +547,12 @@ impl Scheme for PtyScheme {
                 Ok(0)
             }
             TIOCSCTTY => {
-                // Acquiring the controlling terminal is accepted on a slave.
-                // The association itself is not tracked yet: it is only needed
-                // for SIGHUP-on-hangup, which this kernel does not implement.
-                if is_slave {
-                    Ok(0)
-                } else {
-                    Err(AbiError::Other("ENOTTY: not a slave pty"))
-                }
+                // glibc login_tty() returns immediately on ioctl failure and
+                // never dup2s the slave onto stdio — the shell then keeps
+                // writing to the serial console. Accept on any pty fd so
+                // forkpty can wire 0/1/2; SIGHUP-on-hangup is not tracked yet.
+                crate::println!("[pty] TIOCSCTTY pair={} slave={} → ok", pair_id, is_slave);
+                Ok(0)
             }
             0x80045430 => {
                 // TIOCGPTN

@@ -1,0 +1,9 @@
+[package]
+name = "wayland-compositor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }
+nix = { version = "0.29", features = ["socket", "fs"] }
