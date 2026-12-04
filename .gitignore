@@ -64,3 +64,9 @@ low_half_boot.log
 /fat-root
 *.bak
 *.keep
+
+# Build artifacts (additional)
+target_fresh/
+
+# Session logs and generated HTML
+omp-session-*.html
