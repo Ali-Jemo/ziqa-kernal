@@ -15,9 +15,15 @@ including experimental GUI paths (YOU Shell, Orbital compositor).
 
 ## Quick Start
 
-**Prerequisites:** Rust nightly with `rust-src` and `llvm-tools-preview`, the
-`x86_64-unknown-none` target, `cargo-bootimage`, Zig (for `zig-hotpaths` feature),
-QEMU, and make. See [`rust-toolchain.toml`](rust-toolchain.toml) for the toolchain.
+**Prerequisites:** The Rust toolchain in [`rust-toolchain.toml`](rust-toolchain.toml)
+(`nightly-2026-07-07`, with `rust-src`, `llvm-tools-preview`, and
+`x86_64-unknown-none`), `cargo-bootimage` 0.10.4, Zig 0.15.2 (for the
+`zig-hotpaths` feature, which is part of the default `full` set), QEMU, and make.
+That nightly is pinned because this tree uses `x86_64` 0.14.13: nightlies from
+2026-07-09 onward require `Step::forward_overflowing` / `backward_overflowing`,
+which that crate does not implement. `x86_64` 0.15+ implements them but changes
+IDT indexing and page-table constructors this kernel still calls. Edition 2024
+also rules out nightlies from 2024.
 
 ```sh
 # Build and run in QEMU with serial console

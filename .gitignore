@@ -12,6 +12,10 @@ target/
 *.d
 *.bin
 *.elf
+# Embedded boot fixtures. These are real ELFs the kernel include_bytes!s;
+# the patterns above would otherwise drop them from a clean checkout.
+!assets/test_elf.bin
+!userspace/keyboard_driver.elf
 *.ppm
 *.img
 
