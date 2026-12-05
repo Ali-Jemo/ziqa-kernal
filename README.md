@@ -107,6 +107,12 @@ self-test is not equivalent to passing userspace or graphics tests. See
 Several harnesses build into the same default target directory or manipulate
 disk images; isolate artifacts before concurrent runs.
 
+Pull-request CI builds the feature matrix, runs `make test`, and runs the
+userspace probes. The multi-hour `make soak` job runs only on the nightly
+schedule or a manual dispatch. A hosted pull-request runner would hit its
+time limit before that soak finished, so the workflow does not treat a
+skipped soak on a pull request as a pass.
+
 ## Source map
 
 - `src/`: kernel initialization, architecture, memory, scheduling, ABIs,
