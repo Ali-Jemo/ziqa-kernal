@@ -4,6 +4,31 @@ fn main() {
     // Check if zig-hotpaths feature is enabled
     let link_zig = std::env::var("CARGO_FEATURE_ZIG_HOTPATHS").is_ok();
 
+    // ul-test embeds a static musl ELF as the fallback when /fat has no
+    // command file. scripts/ul-test.sh builds the same source for the disk;
+    // the include_bytes! still needs the file at compile time.
+    if std::env::var("CARGO_FEATURE_UL_TEST").is_ok() {
+        let status = Command::new("zig")
+            .args([
+                "cc",
+                "-target",
+                "x86_64-linux-musl",
+                "-static",
+                "-no-pie",
+                "-O2",
+                "-s",
+                "-o",
+                "assets/ulpass.elf",
+                "userspace/ul_test.c",
+            ])
+            .status()
+            .expect("Failed to execute zig cc. The ul-test feature needs Zig.");
+        if !status.success() {
+            panic!("zig cc failed to build assets/ulpass.elf");
+        }
+        println!("cargo:rerun-if-changed=userspace/ul_test.c");
+    }
+
     if link_zig {
         // Invoke `zig build` to build the blitter library
         let status = Command::new("zig")

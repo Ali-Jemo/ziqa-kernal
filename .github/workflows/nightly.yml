@@ -48,11 +48,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-07-07
           targets: x86_64-unknown-none
-      - name: Install QEMU + mtools
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 mtools parted
-      - name: cargo bootimage
-        run: cargo install bootimage --version 0.9.23 || true
+          components: rust-src, llvm-tools-preview
+      - name: Install QEMU, mtools, and Zig
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-system-x86 mtools parted dosfstools xz-utils
+          # Zig 0.15.2 matches build.zig and src/zig (0.14 cannot compile doom_port.zig).
+          # full and zig-hotpaths invoke `zig` from build.rs; games include_bytes the doom ELF.
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
+          sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
+          sudo ln -sfn /usr/local/zig-x86_64-linux-0.15.2/zig /usr/local/bin/zig
+          zig version
       - name: Build ${{ matrix.name }}
         run: cargo build --bin ziqa-kernel --target x86_64-unknown-none ${{ matrix.args }}
 
@@ -62,14 +69,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-07-07
           targets: x86_64-unknown-none
+          components: rust-src, llvm-tools-preview
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools parted
-          cargo install bootimage --version 0.9.23 || true
+          sudo apt-get install -y qemu-system-x86 mtools parted dosfstools zsh xz-utils
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
+          sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
+          sudo ln -sfn /usr/local/zig-x86_64-linux-0.15.2/zig /usr/local/bin/zig
+          zig version
+          # bootimage 0.9.23 was never published. 0.10.4 matches bootloader 0.9.
+          cargo install bootimage --version 0.10.4 --locked
       - name: make fat-disk
-        run: make fat-disk || truncate -s 64M disk.img
+        run: make fat-disk
       - name: make test
         run: make test
       - name: Upload serial log
@@ -88,22 +102,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-07-07
           targets: x86_64-unknown-none
+          components: rust-src, llvm-tools-preview
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools parted zig
-          cargo install bootimage --version 0.9.23 || true
+          sudo apt-get install -y qemu-system-x86 mtools parted dosfstools zsh xz-utils
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
+          sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
+          sudo ln -sfn /usr/local/zig-x86_64-linux-0.15.2/zig /usr/local/bin/zig
+          zig version
+          cargo install bootimage --version 0.10.4 --locked
       - name: ul-test
         run: make ul-test
       - name: ul-probe
         run: make ul-probe
       - name: wayland-smoke
-        run: make wayland-smoke || true
+        run: make wayland-smoke
       - name: zdp-smoke
-        run: bash scripts/zdp-smoke.sh || true
+        run: bash scripts/zdp-smoke.sh
       - name: lifecycle-runtime-check
-        run: bash scripts/lifecycle-runtime-check.sh || true
+        run: bash scripts/lifecycle-runtime-check.sh
       - name: Upload probe logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -118,17 +138,26 @@ jobs:
 
   soak:
     runs-on: ubuntu-latest
+    # Multi-hour QEMU soak. It is a real test when scheduled or dispatched;
+    # it is not part of pull-request CI because a hosted runner job would
+    # hit the GitHub Actions time limit before the soak finishes.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-07-07
           targets: x86_64-unknown-none
+          components: rust-src, llvm-tools-preview
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools parted
-          cargo install bootimage --version 0.9.23 || true
+          sudo apt-get install -y qemu-system-x86 mtools parted dosfstools zsh xz-utils
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
+          sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
+          sudo ln -sfn /usr/local/zig-x86_64-linux-0.15.2/zig /usr/local/bin/zig
+          zig version
+          cargo install bootimage --version 0.10.4 --locked
       - name: make soak
         env:
           SOAK_TIMEOUT: ${{ github.event.inputs.soak_timeout || '14400' }}

@@ -15,9 +15,15 @@ including experimental GUI paths (YOU Shell, Orbital compositor).
 
 ## Quick Start
 
-**Prerequisites:** Rust nightly with `rust-src` and `llvm-tools-preview`, the
-`x86_64-unknown-none` target, `cargo-bootimage`, Zig (for `zig-hotpaths` feature),
-QEMU, and make. See [`rust-toolchain.toml`](rust-toolchain.toml) for the toolchain.
+**Prerequisites:** The Rust toolchain in [`rust-toolchain.toml`](rust-toolchain.toml)
+(`nightly-2026-07-07`, with `rust-src`, `llvm-tools-preview`, and
+`x86_64-unknown-none`), `cargo-bootimage` 0.10.4, Zig 0.15.2 (for the
+`zig-hotpaths` feature, which is part of the default `full` set), QEMU, and make.
+That nightly is pinned because this tree uses `x86_64` 0.14.13: nightlies from
+2026-07-09 onward require `Step::forward_overflowing` / `backward_overflowing`,
+which that crate does not implement. `x86_64` 0.15+ implements them but changes
+IDT indexing and page-table constructors this kernel still calls. Edition 2024
+also rules out nightlies from 2024.
 
 ```sh
 # Build and run in QEMU with serial console
@@ -36,12 +42,16 @@ in shared environments.
 
 ## Verification Status
 
-**Last tested:** 2026-12-04
+**Last tested:** 2026-12-05, GitHub Actions run
+[47496712571](https://github.com/Ali-Jemo/ziqa-kernal/actions/runs/47496712571),
+commit `36ff88bb607d424bcf046787f17e155e3b6388fa` (kernel sources; this
+documentation commit does not change them).
 
-A default-feature release image built from a local working tree (with uncommitted
-changes) booted under headless x86-64 QEMU (512 MiB, VirtIO block and network
-devices). The serial log reported `[TEST] Results: 80/80 passed` and
-`ZiqaKernel v1.0 ready`; QEMU was stopped after the observation period.
+The `self-tests` job built a default-feature release image from that commit and
+booted it under headless x86-64 QEMU on a GitHub-hosted runner. The serial log
+reported `[TEST] Results: 80/80 passed` and `kernel self-tests passed`. The same
+run's `ul-test` step reported `ULPASS`. `ul-probe` passed its static probes and
+timed out on the dynamic glibc `auxv` and `shlib` probes, so that job failed.
 
 **What this demonstrates:**
 - Boot sequence and in-kernel self-tests complete in that QEMU configuration
@@ -101,6 +111,12 @@ self-test is not equivalent to passing userspace or graphics tests. See
 Several harnesses build into the same default target directory or manipulate
 disk images; isolate artifacts before concurrent runs.
 
+Pull-request CI builds the feature matrix, runs `make test`, and runs the
+userspace probes. The multi-hour `make soak` job runs only on the nightly
+schedule or a manual dispatch. A hosted pull-request runner would hit its
+time limit before that soak finished, so the workflow does not treat a
+skipped soak on a pull request as a pass.
+
 ## Source map
 
 - `src/`: kernel initialization, architecture, memory, scheduling, ABIs,
@@ -130,8 +146,8 @@ facilities are experimental and require the relevant path to be tested.
   overlapping it, but isolation and memory safety still need further audit.
 - LZ4 page compression and swap/eviction have limitations; an LZ4 store is not
   proof of memory savings or working swap.
-- The local build used ignored generated inputs and untracked source; a clean
-  checkout must be tested independently before claiming reproducibility.
+- A clean GitHub Actions checkout of `36ff88bb` passed the in-kernel suite.
+  The dynamic glibc `auxv` and `shlib` probes still time out on that runner.
 
 ## Documentation
 
