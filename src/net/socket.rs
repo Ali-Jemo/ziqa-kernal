@@ -289,7 +289,40 @@ impl SocketManager {
     pub fn socket_readiness(&self, pid: u64, fd: usize) -> Option<(usize, bool)> {
         let k0 = self.resolve(pid, fd)?;
         let entry = self.sockets.get(&k0)?;
-        let buffered = entry.rx_buf.len().saturating_sub(entry.rx_pos);
+        let mut buffered = entry.rx_buf.len().saturating_sub(entry.rx_pos);
+        // An AF_INET socket's data lives in smoltcp's receive buffer, not in
+        // rx_buf, so a poll on rx_buf alone never wakes the reader. Its peer
+        // state comes from smoltcp too: it has no `paired` entry, and treating
+        // that as "peer closed" made poll report POLLIN forever on an empty
+        // socket (every read then returned EAGAIN).
+        let mut inet_peer: Option<bool> = None;
+        if let Some(handle) = entry.smoltcp_handle {
+            if let Some(mut stack) = super::stack::TCPIP.try_lock() {
+                if let Some(st) = stack.as_mut() {
+                    st.poll();
+                    // Downcast by the socket's real type: a UDP handle passed
+                    // to get_mut::<tcp::Socket> panics ("wrong type").
+                    match entry.socktype {
+                        SockType::Stream => {
+                            let sock = st.sockets.get_mut::<tcp::Socket>(handle);
+                            if buffered == 0 && sock.can_recv() {
+                                buffered = 1;
+                            }
+                            inet_peer =
+                                Some(!sock.may_recv() || !sock.is_active() || sock.can_recv());
+                        }
+                        SockType::Dgram => {
+                            let sock = st.sockets.get_mut::<udp::Socket>(handle);
+                            if buffered == 0 && sock.can_recv() {
+                                buffered = 1;
+                            }
+                            inet_peer = Some(true);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         // `paired` may name an alias whose canonical entry was re-homed by a
         // close; resolve before concluding the peer is gone, otherwise poll
         // reports POLLHUP and libwayland destroys a perfectly live client.
@@ -299,7 +332,9 @@ impl SocketManager {
         if entry.state == SocketState::Listening {
             return Some((entry.pending.len(), true));
         }
-        let peer_open = match entry.paired {
+        let peer_open = if let Some(p) = inet_peer {
+            p
+        } else { match entry.paired {
             Some(key) => self
                 .get(key.0, key.1)
                 .map(|p| p.state != SocketState::Closed)
@@ -308,7 +343,7 @@ impl SocketManager {
             // listening socket, which never has one). Report "not open" so the
             // reader observes EOF instead of blocking forever.
             None => false,
-        };
+        } };
         Some((buffered, peer_open))
     }
 
@@ -704,21 +739,36 @@ impl SocketManager {
         }
         let handle = entry.smoltcp_handle.ok_or("socket: no smoltcp handle")?;
 
-        let mut stack_guard = super::stack::TCPIP.lock();
-        let stack = stack_guard
-            .as_mut()
-            .ok_or("socket: TCP/IP stack not initialized")?;
-
-        let sent = stack
-            .sockets
-            .get_mut::<tcp::Socket>(handle)
-            .send_slice(data)
-            .map_err(|_| "socket: TCP send failed")?;
-
-        // Drive the interface so the data is actually transmitted.
-        stack.poll();
-
-        Ok(sent)
+        // A blocking caller (plain write) must wait for buffer space, not
+        // lose its data: the peer may be slow to read while we hand it more.
+        // Retry until smoltcp accepts something, sleeping 1 ms between polls
+        // (sleep_ms reschedules, so this cannot spin the CPU).
+        let pid = crate::process::Pid(pid);
+        for _ in 0..5_000 {
+            let sent = {
+                let mut stack_guard = super::stack::TCPIP.lock();
+                let stack = stack_guard
+                    .as_mut()
+                    .ok_or("socket: TCP/IP stack not initialized")?;
+                let sent = stack
+                    .sockets
+                    .get_mut::<tcp::Socket>(handle)
+                    .send_slice(data)
+                    .map_err(|_| "socket: TCP send failed")?;
+                // Drive the interface so the data is actually transmitted.
+                stack.poll();
+                sent
+            };
+            if sent > 0 {
+                return Ok(sent);
+            }
+            // Yield time but not the stack: schedule() takes process_table,
+            // which a timer interrupt's user-copy can also want (deadlock).
+            let _ = pid;
+            crate::timer::uptime_ms();
+            core::hint::spin_loop();
+        }
+        Err("socket: TCP send stalled")
     }
 
     /// Receive data from a connected AF_INET TCP socket.

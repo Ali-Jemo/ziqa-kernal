@@ -52,6 +52,7 @@ uart_16550 = { version = "0.3.0", optional = true }
 volatile = "0.2.7"
 x86_64 = { version = "0.14.13", features = ["nightly", "instructions"], optional = true }
 smoltcp = { version = "0.11", optional = true, default-features = false, features = ["medium-ethernet", "proto-ipv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "alloc"] }
+smoltcp = { version = "0.14", path = "third_party/ferrite/third_party/smoltcp", optional = true, default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "segmentation-offload", "async"] }
 pci_types = "0.10"
 acpi = { version = "4.0", default-features = false }
 virtio-drivers = { version = "0.7.1", default-features = false, features = ["alloc"] }

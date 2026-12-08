@@ -845,7 +845,11 @@ extern crate alloc;
 
 // ── Hardware interrupt handlers ──
 
-extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn timer_handler(frame: InterruptStackFrame) {
+    // Polling drivers from here is only safe when the interrupted context
+    // was user mode: a kernel context may hold VIRTIO_NET / the xHCI ring
+    // lock (e.g. inside a syscall), and the poll would spin on it forever.
+    let from_user = frame.code_segment & 0x3 == 0x3; // CS.RPL: came from user mode
     notify_irq(InterruptIndex::Timer as u8);
     crate::arch::x86_64::per_cpu::current_cpu().tick();
     if crate::arch::x86_64::per_cpu::current_cpu().cpu_id == 0 {
@@ -855,19 +859,18 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     // Send EOI *before* schedule() — schedule() may context-switch away
     // and never return to this handler, leaving the APIC starved of EOI.
     send_eoi(InterruptIndex::Timer as u8);
-    // Drive the network stack from the timer so DHCP/RX progress without
-    // depending on the interactive shell looping on keyboard input. A real OS
-    // polls its net stack in the background; here the shell only calls
-    // poll_network() once before blocking on input, so DHCP never completes.
-    // poll_network() uses try_lock and is non-blocking, safe from IRQ context.
-    // MUST run BEFORE preempt_current() below: preempt→schedule() may
-    // context-switch away and never return to this handler, making any code
-    // placed after it unreachable.
-    #[cfg(feature = "net")]
-    if crate::arch::x86_64::per_cpu::current_cpu().cpu_id == 0 {
-        static NET_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        if NET_TICK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 10 == 0 {
-            crate::net::stack::poll_network();
+    // The network stack is NOT polled here: iface.poll takes VIRTIO_NET and
+    // other net locks, and a timer interrupt can land on a kernel context that
+    // already holds one (observed: nested timer handler spinning on
+    // VIRTIO_NET forever). The idle loop and the shell poll it instead, where
+    // no kernel lock is held.
+    // Same for USB HID: without this the interrupt-IN reports sit on the
+    // xHCI event ring forever whenever MSI-X is not armed (QEMU xHCI), so
+    // keyboard/mouse input never reaches evdev. Every tick, not every 10th:
+    // a HID report is one TRB and the drain is cheap when the ring is empty.
+    if from_user && crate::arch::x86_64::per_cpu::current_cpu().cpu_id == 0 {
+        if let Some(c) = crate::drivers::xhci::XHCI.get() {
+            c.poll_events();
         }
     }
     // Only preempt once the kernel has finished boot/init.

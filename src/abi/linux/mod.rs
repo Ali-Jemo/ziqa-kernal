@@ -343,6 +343,7 @@ fn sys_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
 
     // AF_UNIX stream sockets behave like pipes: bytes land in the paired
     // peer's receive buffer.
+    let mut inet_tcp: Option<(bool, alloc::vec::Vec<u8>)> = None;
     #[cfg(feature = "net")]
     if fd >= 3 {
         let pid = ctx.process.pid.0;
@@ -387,7 +388,43 @@ fn sys_write(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                 }
                 return Ok((-11_i64) as u64); // -EAGAIN
             }
+            // AF_INET TCP: hand the data to smoltcp. Everything read from
+            // `entry` is copied out here, because the guard must be dropped
+            // (and the borrow with it) before tcp_send re-locks SOCKETS.
+            inet_tcp = (entry.domain == crate::net::socket::SockDomain::Inet
+                && entry.socktype == crate::net::socket::SockType::Stream
+                && entry.smoltcp_handle.is_some())
+            .then(|| {
+                let ok = entry.tx_buf.len().saturating_add(buf.len()) <= 256 * 1024;
+                if ok {
+                    entry.tx_buf.extend_from_slice(&buf);
+                }
+                (ok, entry.tx_buf.clone())
+            });
         }
+    }
+    #[cfg(feature = "net")]
+    if let Some((ok, queued)) = inet_tcp {
+        if !ok {
+            return Ok((-11_i64) as u64); // -EAGAIN
+        }
+        let pid = ctx.process.pid.0;
+        let res = crate::net::socket::SOCKETS
+            .lock()
+            .tcp_send(pid, fd, &queued);
+        return match res {
+            Ok(n) => {
+                let mut socks = crate::net::socket::SOCKETS.lock();
+                if let Some(e) = socks.get_mut(pid, fd) {
+                    e.tx_buf.drain(..n.min(e.tx_buf.len()));
+                }
+                Ok(buf.len() as u64)
+            }
+            Err(e) => {
+                crate::println!("[net] tcp_send: {}", e);
+                Ok((-11_i64) as u64) // -EAGAIN
+            }
+        };
     }
 
     let target = ctx.process.fds.get(fd).map(|d| d.target);
@@ -602,6 +639,50 @@ fn sys_read(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                     ctx.process.state = crate::process::ProcessState::Running;
                 }
                 socks = crate::net::socket::SOCKETS.lock();
+            }
+        }
+        // AF_INET sockets backed by smoltcp: no bytes are in rx_buf (the
+        // stack owns the data), so read straight from it. This also flushes
+        // anything a previous write queued in tx_buf.
+        let inet = socks.get(pid, fd).and_then(|e| {
+            (e.domain == crate::net::socket::SockDomain::Inet
+                && e.smoltcp_handle.is_some()
+                && e.rx_buf.len() == e.rx_pos)
+                .then_some((e.socktype, e.smoltcp_handle.unwrap()))
+        });
+        if let Some((socktype, _h)) = inet {
+            let queued = {
+                let e = socks.get_mut(pid, fd).unwrap();
+                core::mem::take(&mut e.tx_buf)
+            };
+            if !queued.is_empty() {
+                let _ = socks.tcp_send(pid, fd, &queued);
+            }
+            let mut tmp = alloc::vec![0u8; rcount];
+            // One non-blocking attempt: the stack is polled here, and the
+            // caller retries (no sleep while holding the SOCKETS lock, which
+            // a timer-interrupt net poll would need).
+            let res = match socktype {
+                crate::net::socket::SockType::Stream => socks.tcp_recv(pid, fd, &mut tmp),
+                crate::net::socket::SockType::Dgram => {
+                    socks.udp_recv(pid, fd, &mut tmp).map(|(n, _, _)| n)
+                }
+                _ => Err("socket: unsupported type"),
+            };
+            drop(socks);
+            match res {
+                Ok(0) => return Ok((-11_i64) as u64),  // nothing yet / peer closed
+                Ok(n) => {
+                    UserSliceWo::wo(ctx.args[1], n)
+                        .map_err(|_| AbiError::Other("EFAULT: bad read buffer"))?
+                        .copy_from_slice(&tmp[..n])
+                        .map_err(|_| AbiError::Other("EFAULT: copy failed"))?;
+                    return Ok(n as u64);
+                }
+                Err(e) => {
+                    crate::println!("[net] read: {}", e);
+                    return Ok((-11_i64) as u64); // -EAGAIN
+                }
             }
         }
     }
@@ -4104,7 +4185,7 @@ fn sys_sendto(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     const MAX_SOCK_BUF: usize = 256 * 1024;
     let pid = ctx.process.pid.0;
     let mut socks = crate::net::socket::SOCKETS.lock();
-    let (copy_len, paired) = {
+    let (copy_len, paired, udp_dest) = {
         let entry = match socks.get_mut(pid, fd) {
             Some(e) if e.state != crate::net::socket::SocketState::Closed => e,
             _ => return Ok((-9_i64) as u64),
@@ -4124,8 +4205,28 @@ fn sys_sendto(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             .copy_to_slice(&mut tmp)
             .map_err(|_| AbiError::Other("EFAULT"))?;
         entry.tx_buf.extend_from_slice(&tmp);
-        (copy_len, (entry.paired, tmp))
+        let udp_dest = (entry.domain == crate::net::socket::SockDomain::Inet
+            && entry.socktype == crate::net::socket::SockType::Dgram)
+            .then(|| {
+                if ctx.args[4] != 0 && ctx.args[5] >= 8 {
+                    crate::abi::linux::net::read_sockaddr(ctx.args[4] as *const u8, ctx.args[5] as usize).ok()
+                } else {
+                    entry.remote_addr
+                }
+            })
+            .flatten();
+        (copy_len, (entry.paired, tmp), udp_dest)
     };
+    if let Some(dest) = udp_dest {
+        let data = socks.get(pid, fd).map(|e| e.tx_buf.clone()).unwrap_or_default();
+        return match socks.udp_send(pid, fd, dest.addr, dest.port, &data) {
+            Ok(n) => Ok(n as u64),
+            Err(e) => {
+                crate::println!("[net] udp_send: {}", e);
+                Ok((-11_i64) as u64) // -EAGAIN
+            }
+        };
+    }
     if let (Some(pk), tmp) = paired {
         if let Some(peer) = socks.get_mut(pk.0, pk.1) {
             if peer.rx_buf.len().saturating_add(tmp.len()) <= MAX_SOCK_BUF {
@@ -4235,6 +4336,35 @@ fn sys_recvfrom(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     }
     let pid = ctx.process.pid.0;
     let mut socks = crate::net::socket::SOCKETS.lock();
+    // AF_INET sockets backed by smoltcp: take the datagram/segment from the
+    // stack, and report the sender for datagrams via the from-address.
+    let inet = socks.get(pid, fd).and_then(|e| {
+        (e.domain == crate::net::socket::SockDomain::Inet && e.smoltcp_handle.is_some())
+            .then_some(e.socktype)
+    });
+    if let Some(socktype) = inet {
+        let mut tmp = alloc::vec![0u8; len.min(256 * 1024)];
+        let res = match socktype {
+            crate::net::socket::SockType::Stream => socks.tcp_recv(pid, fd, &mut tmp),
+            crate::net::socket::SockType::Dgram => socks.udp_recv(pid, fd, &mut tmp).map(|(n, _, _)| n),
+            _ => Err("socket: unsupported type"),
+        };
+        drop(socks);
+        return match res {
+            Ok(0) => Ok(0),
+            Ok(n) => {
+                UserSliceWo::wo(ctx.args[1], n)
+                    .map_err(|_| AbiError::Other("EFAULT"))?
+                    .copy_from_slice(&tmp[..n])
+                    .map_err(|_| AbiError::Other("EFAULT"))?;
+                Ok(n as u64)
+            }
+            Err(e) => {
+                crate::println!("[net] recvfrom: {}", e);
+                Ok((-11_i64) as u64) // -EAGAIN
+            }
+        };
+    }
     let entry = match socks.get_mut(pid, fd) {
         Some(e) if e.state != crate::net::socket::SocketState::Closed => e,
         _ => return Ok((-9_i64) as u64),

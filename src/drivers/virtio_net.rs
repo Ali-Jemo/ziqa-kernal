@@ -184,7 +184,13 @@ pub struct VirtioNet {
 unsafe impl Send for VirtioNet {}
 unsafe impl Sync for VirtioNet {}
 
-pub static VIRTIO_NET: Mutex<Option<VirtioNet>> = Mutex::new(None);
+// IrqMutex, not spin::Mutex: the NIC lock is taken from the smoltcp poll
+// path, which can be preempted by the timer. A plain mutex then leaves the
+// lock held by a descheduled task while another task spins on it forever
+// (observed as a hang inside Interface::poll). IrqMutex makes the hold
+// atomic w.r.t. the timer, the same rule the heap and page allocator follow.
+pub static VIRTIO_NET: crate::memory::IrqMutex<Option<VirtioNet>> =
+    crate::memory::IrqMutex::new(None);
 
 fn alloc_dma(pages: usize) -> Option<(*mut u8, x86_64::PhysAddr)> {
     let frames = pages.max(1);

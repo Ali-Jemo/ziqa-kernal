@@ -1264,6 +1264,11 @@ pub fn run_all() {
         failed += f;
     }
     {
+        let (p, f) = crate::tests_devices::run_all();
+        passed += p;
+        failed += f;
+    }
+    {
         let (p, f) = crate::tests_fixed::run_all();
         passed += p;
         failed += f;

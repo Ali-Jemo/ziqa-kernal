@@ -12,9 +12,9 @@ use spin::Mutex;
 /// Network configuration
 const IP_ADDR: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
 const GATEWAY: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
-// Must match the virtio-net device MAC (QEMU legacy default 52:54:00:12:34:56,
-// hardcoded in drivers/virtio_net.rs). A mismatched source MAC makes QEMU's
-// DHCP/ARP replies unreachable.
+// Source MAC used when no NIC is registered; QEMU's legacy virtio-net default,
+// which drivers/virtio_net.rs also reports. A mismatched source MAC makes
+// QEMU's DHCP/ARP replies unreachable, so with a NIC the stack uses its MAC.
 const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 pub struct TcpIpStack {
@@ -30,7 +30,7 @@ impl TcpIpStack {
     pub fn new() -> Self {
         let mut device = ZiqaDevice;
 
-        let hw_addr = HardwareAddress::Ethernet(EthernetAddress(MAC));
+        let hw_addr = HardwareAddress::Ethernet(EthernetAddress(super::nic::mac().unwrap_or(MAC)));
         let config = Config::new(hw_addr);
         // Set random/default ports and keep packet buffers simple
         let mut iface = Box::new(Interface::new(config, &mut device, Self::now()));
@@ -59,6 +59,14 @@ impl TcpIpStack {
     pub fn now() -> Instant {
         let ms = crate::timer::uptime_ms();
         Instant::from_millis(ms as i64)
+    }
+
+    /// Poll from IRQ context: NIC access is try-locked, never blocking.
+    pub fn poll_nonblocking(&mut self) -> bool {
+        self.device.set_nonblocking(true);
+        let r = self.poll();
+        self.device.set_nonblocking(false);
+        r
     }
 
     pub fn poll(&mut self) -> bool {
@@ -141,7 +149,7 @@ impl TcpIpStack {
     }
 
     pub fn mac(&self) -> [u8; 6] {
-        MAC
+        super::nic::mac().unwrap_or(MAC)
     }
 
     /// Add a TCP socket to the stack and return its handle.
@@ -190,6 +198,15 @@ pub fn poll_network() {
     if let Some(mut stack) = TCPIP.try_lock() {
         if let Some(s) = stack.as_mut() {
             s.poll();
+        }
+    }
+}
+
+/// Timer-interrupt variant: never blocks on the NIC lock (see ZiqaDevice).
+pub fn poll_network_nonblocking() {
+    if let Some(mut stack) = TCPIP.try_lock() {
+        if let Some(s) = stack.as_mut() {
+            s.poll_nonblocking();
         }
     }
 }

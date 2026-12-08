@@ -4,6 +4,15 @@ use smoltcp::time::Instant;
 
 pub struct ZiqaDevice;
 
+    /// Set for the timer-interrupt poll: NIC access must use try_lock, never
+    /// spin, because the interrupted kernel context may hold VIRTIO_NET.
+    nonblock: bool,
+impl ZiqaDevice {
+    pub fn set_nonblocking(&mut self, v: bool) {
+        self.nonblock = v;
+    }
+}
+
 pub struct ZiqaRxToken {
     buffer: [u8; 1500],
     len: usize,
@@ -78,6 +87,7 @@ impl phy::TxToken for ZiqaTxToken {
         crate::println!("[NET] smoltcp TX {} bytes", len);
         if let Some(net) = crate::drivers::virtio_net::VIRTIO_NET.lock().as_mut() {
             let _ = net.transmit(&buffer[..len]);
+            super::nic::send(&buffer[..len]);
         }
         result
     }

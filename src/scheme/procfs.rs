@@ -730,27 +730,19 @@ fn render_version(out: &mut String) {
 
 // ── /proc/net ────────────────────────────────────────────────────────────────
 
-/// Link state and MAC of the first virtio-net device, `key: value` lines so
+/// Link state and MAC of the active NIC, `key: value` lines so
 /// a shell one-liner can read it without parsing tables. Absent NIC → the
 /// file still opens and reports `operstate: down` (honest, not an error).
 fn render_net(out: &mut String) {
     #[cfg(feature = "net")]
-    {
-        let guard = crate::drivers::virtio_net::VIRTIO_NET.lock();
-        if let Some(net) = guard.as_ref() {
-            let mac = net.mac();
-            let _ = writeln!(
-                out,
-                "operstate: {}",
-                if net.link_up() { "up" } else { "down" }
-            );
-            let _ = writeln!(
-                out,
-                "address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-            );
-            return;
-        }
+    if let Some((mac, up)) = crate::net::nic::info() {
+        let _ = writeln!(out, "operstate: {}", if up { "up" } else { "down" });
+        let _ = writeln!(
+            out,
+            "address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+        return;
     }
     let _ = writeln!(out, "operstate: down");
 }

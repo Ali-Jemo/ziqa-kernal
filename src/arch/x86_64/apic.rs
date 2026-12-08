@@ -94,21 +94,15 @@ pub fn enable() {
     );
 }
 
+/// Mask every 8259 line once the APIC owns interrupt delivery. `init_pics`
+/// already remapped the PICs, so this must NOT send ICW1: that resets IMR and
+/// the vector base to 0, and an INTx pending at that moment (virtio-snd) was
+/// delivered as vector 2 before ICW2 arrived -> #NP.
 pub fn disable_pic() {
     unsafe {
         use x86_64::instructions::port::Port;
-        let mut cmd: Port<u8> = Port::new(0x20);
-        let mut data: Port<u8> = Port::new(0x21);
-        cmd.write(0xD1);
-        data.write(0xED);
-        cmd.write(0x20);
-        data.write(0xFF);
-        let mut cmd2: Port<u8> = Port::new(0xA0);
-        let mut data2: Port<u8> = Port::new(0xA1);
-        cmd2.write(0xD1);
-        data2.write(0xED);
-        cmd2.write(0x20);
-        data2.write(0xFF);
+        Port::<u8>::new(0x21).write(0xFF);
+        Port::<u8>::new(0xA1).write(0xFF);
     }
 }
 

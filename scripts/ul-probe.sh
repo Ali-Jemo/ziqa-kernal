@@ -154,6 +154,9 @@ build_shlib() {
 
 # --------------------------------------------------------------- probe table
 probe_names() { echo "mmap alias tail hash read id reuse signal reap auxv shlib userptr fd_stress mmap_stress signal_stress libc_smoke"; }
+# netio needs a kernel built with the `net` feature (UL_KERNEL_FEATURES=... net)
+# and PROBE=netio; it is not in the default list.
+probe_names() { echo "mmap alias tail hash read id reuse signal reap auxv shlib userptr fd_stress mmap_stress signal_stress libc_smoke xcopy robust shmem musl_threads lock inotify stack_grow snd snd-capture snd-race evdev"; }
 
 probe_source() {
   case "$1" in
@@ -172,6 +175,10 @@ probe_source() {
     mmap_stress) echo "$ROOT/userspace/probes/mmap_stress.c" ;;
     signal_stress) echo "$ROOT/userspace/probes/signal_stress.c" ;;
     libc_smoke) echo "$ROOT/userspace/probes/libc_smoke.c" ;;
+    snd|snd-capture) echo "$ROOT/userspace/probes/snd_probe.c" ;;
+    evdev) echo "$ROOT/userspace/probes/evdev_probe.c" ;;
+    netio) echo "$ROOT/userspace/probes/netio_probe.c" ;;
+    snd-race) echo "$ROOT/third_party/ferrite/user/sound/pcm_hwparams_race.c" ;;
   esac
 }
 
@@ -194,6 +201,10 @@ probe_expect() {
     mmap_stress) echo 'MMAPSTRESS .*verdict=PASS' ;;
     signal_stress) echo 'SIGNALSTRESS .*verdict=PASS' ;;
     libc_smoke) echo 'LIBCPASS' ;;
+    snd|snd-capture) echo 'SNDCHECK verdict=PASS' ;;
+    evdev) echo 'EVDEVCHECK verdict=PASS' ;;
+    netio) echo 'NETIOCHECK .*verdict=PASS' ;;
+    snd-race) echo 'pcm_hwparams_race: PASS' ;;
   esac
 }
 
@@ -215,8 +226,51 @@ probe_fail_re() {
     mmap_stress) echo 'MMAPSTRESS .*verdict=FAIL' ;;
     signal_stress) echo 'SIGNALSTRESS .*verdict=FAIL' ;;
     libc_smoke) echo 'LIBCFAIL' ;;
+    snd|snd-capture) echo 'SNDCHECK verdict=FAIL|SNDFAIL' ;;
+    evdev) echo 'EVDEVCHECK verdict=FAIL|EVDEVFAIL' ;;
+    netio) echo 'NETIOCHECK .*verdict=FAIL|NETIOFAIL' ;;
+    snd-race) echo 'pcm_hwparams_race: FAIL' ;;
   esac
 }
+
+probe_cmd() {
+  case "$1" in
+    snd-capture) echo "probe.bin cap" ;;
+    *)           echo "probe.bin" ;;
+  esac
+}
+
+# Extra QEMU devices a probe needs beyond blk + net.
+probe_qemu_extra() {
+  case "$1" in
+    # Output to a WAV file the host checks; capture has no input side there,
+    # so snd-capture runs on the null backend instead.
+    snd) echo "-audiodev wav,id=a0,path=$OUT/$1.wav -device virtio-sound-pci,audiodev=a0" ;;
+    snd-capture|snd-race) echo "-audiodev none,id=a0 -device virtio-sound-pci,audiodev=a0" ;;
+    # PS/2 off: every key/mouse event then comes from the USB HID port.
+    evdev) echo "-machine pc,i8042=off -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,id=kbd0 -device usb-mouse,bus=xhci.0,id=mou0" ;;
+    *) echo "" ;;
+  esac
+}
+
+# Host-side helper for the probe run: a peer server (netio) or an input
+# injector (evdev) writing to the QEMU monitor. Started backgrounded,
+# stopped after the guest run. $2 is the monitor socket, $3 the log.
+probe_host_helper() {
+  case "$1" in
+    netio) echo "python3 $ROOT/tools/netio_peer.py 17777 17778" ;;
+    evdev) echo "python3 $ROOT/tools/mon_inject.py $2 key a move 7 5 click" ;;
+  esac
+}
+
+# Host-side check run after the guest exits (the WAV header is only finalized
+# then). Non-zero turns the probe's PASS into a FAIL.
+probe_host_check() {
+  case "$1" in
+    snd) python3 "$ROOT/tools/wavcheck.py" "$OUT/$1.wav" 440 ;;
+  esac
+}
+
 
 # Fixtures the probe reads from /fat (names in userspace/probes/fixtures/).
 probe_fixtures() {
@@ -267,7 +321,7 @@ make_disk() {
     done
   fi
 
-  printf 'probe.bin\n' > "$OUT/cmd-$probe.txt"
+  printf '%s\n' "$(probe_cmd "$probe")" > "$OUT/cmd-$probe.txt"
   mcopy -o -i "$disk@@1M" "$OUT/cmd-$probe.txt" ::UL-TEST.CMD
   echo "$disk"
 }
@@ -391,8 +445,15 @@ run_probe() {
     -serial "file:$log" \
     -monitor "unix:$sock,server,nowait" \
     -device virtio-net-pci,netdev=net0 -netdev user,id=net0 \
+    $(probe_qemu_extra "$probe") \
     >/dev/null 2>"$qerr" &
   local qpid=$!
+  local HELPER_PID=""
+  local helper="$(probe_host_helper "$probe" "$sock" "$log")"
+  if [ -n "$helper" ]; then
+    ${helper} >"$OUT/$probe.helper.txt" 2>&1 &
+    HELPER_PID=$!
+  fi
 
   local expect fail deadline died=0
   expect="$(probe_expect "$probe")"
@@ -447,6 +508,7 @@ run_probe() {
   done
   if kill -0 "$qpid" 2>/dev/null; then kill -9 "$qpid" 2>/dev/null || true; fi
   wait "$qpid" 2>/dev/null || true
+  if [ -n "$HELPER_PID" ]; then kill "$HELPER_PID" 2>/dev/null || true; wait "$HELPER_PID" 2>/dev/null || true; HELPER_PID=""; fi
 
   # Belt and braces: any instance still holding THIS disk image would poison the
   # next run. Match the full image path, not the basename: matching "disk-mmap.img"
@@ -455,8 +517,13 @@ run_probe() {
     pkill -9 -f "$disk" 2>/dev/null || true
   fi
 
+  local post=""
+  if [ "$status" -eq 0 ] && [ -n "$(probe_host_check "$probe")" ]; then
+    post="$(probe_host_check "$probe" 2>&1)"
+    [ $? -eq 0 ] || status=1
+  fi
   if [ "$status" -eq 0 ]; then
-    echo "PASS $probe  $(grep -aE "$expect" "$log" | head -1 | cut -c1-150)"
+    echo "PASS $probe  $(grep -aE "$expect" "$log" | head -1 | cut -c1-150)${post:+; $post}"
   elif [ -n "$forbidden" ]; then
     echo "FAIL $probe  $forbidden"
   elif [ ! -s "$log" ]; then

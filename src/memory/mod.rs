@@ -45,6 +45,7 @@ impl<T> IrqMutex<T> {
             was_enabled,
         }
     }
+
 }
 
 pub struct IrqMutexGuard<'a, T> {

@@ -142,11 +142,8 @@ impl NetDevice {
             self.rx_packets += 1;
             self.rx_bytes += data.len().min(MTU) as u64;
         } else {
-            // Physical: transmit via VIRTIO_NET
-            #[cfg(feature = "net")]
-            if let Some(net) = crate::drivers::virtio_net::VIRTIO_NET.lock().as_mut() {
-                let _ = net.transmit(data);
-            }
+            // Physical: transmit via the registered NIC (igc) or virtio-net
+            nic::send(data);
         }
         Ok(())
     }
@@ -220,24 +217,22 @@ impl NetStack {
 pub mod device;
 pub mod dns;
 pub mod http;
+pub mod nic;
 pub mod socket;
 pub mod stack;
 
 pub static NET: Mutex<NetStack> = Mutex::new(NetStack::new());
 
 /// Initialize the network stack (registers loopback device, plus eth0 if a
-/// virtio-net device was probed during driver init).
+/// NIC probed during driver init or just below).
 pub fn init() {
     NET.lock().add_device(NetDevice::loopback());
-    // Driver init already ran (init::init -> device_manager::scan); if a
-    // virtio-net NIC probed, VIRTIO_NET holds its MAC.
-    let mac = crate::drivers::virtio_net::VIRTIO_NET
-        .lock()
-        .as_ref()
-        .map(|n| n.mac());
-    if let Some(mac) = mac {
+    // igc busy-waits on the calibrated TSC, so it probes here rather than in
+    // `device_manager::scan` (which runs before `timer::calibrate_tsc`).
+    crate::drivers::igc::probe();
+    if let Some(mac) = nic::mac() {
         NET.lock().add_device(NetDevice::physical("eth0", mac));
-        crate::println!("[NET] eth0 registered (virtio-net)");
+        crate::println!("[NET] eth0 registered");
     }
     crate::println!("[NET] Network stack initialized (lo registered)");
     stack::init();

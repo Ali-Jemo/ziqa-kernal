@@ -5,11 +5,15 @@ pub mod audio;
 pub mod block;
 pub mod block_registry;
 pub mod device_manager;
+#[cfg(feature = "net")]
+pub mod e1000e;
 #[cfg(feature = "drm")]
 pub mod drm;
 pub mod evdev;
 pub mod fb_console;
 pub mod framebuffer;
+#[cfg(feature = "net")]
+pub mod igc;
 pub mod keyboard;
 pub mod nvme;
 pub mod pci;

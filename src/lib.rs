@@ -55,6 +55,7 @@ pub mod tests_mem;
 pub mod tests_net;
 pub mod tests_sched;
 pub mod tests_security;
+pub mod tests_devices;
 
 #[cfg(feature = "fault-injection")]
 pub mod fault_injection;

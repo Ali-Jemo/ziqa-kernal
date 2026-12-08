@@ -30,15 +30,21 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
 }
 
 /// Read a SockAddrInet from userspace via UserSliceRo into a safe local copy.
-fn read_sockaddr(addr_ptr: *const u8) -> Result<SockAddrInet, AbiError> {
-    let user = UserSliceRo::ro(addr_ptr as u64, core::mem::size_of::<SockAddrInet>())
+/// Only `addrlen` bytes are read (callers pass the user's length): a short
+/// sockaddr_in leaves the rest zero, never reading past the user buffer.
+pub(crate) fn read_sockaddr(addr_ptr: *const u8, addrlen: usize) -> Result<SockAddrInet, AbiError> {
+    let len = addrlen.min(core::mem::size_of::<SockAddrInet>());
+    let user = UserSliceRo::ro(addr_ptr as u64, len)
         .map_err(|_| AbiError::Other("EFAULT: read_sockaddr"))?;
     let mut raw_buf = [0u8; core::mem::size_of::<SockAddrInet>()];
-    user.copy_to_slice(&mut raw_buf)
+    user.copy_to_slice(&mut raw_buf[..len])
         .map_err(|_| AbiError::Other("EFAULT: read_sockaddr"))?;
     Ok(SockAddrInet {
         family: u16::from_ne_bytes([raw_buf[0], raw_buf[1]]),
-        port: u16::from_ne_bytes([raw_buf[2], raw_buf[3]]),
+        // sockaddr_in carries the port in network order; keep it that way
+        // (smoltcp IpEndpoints want network order, and getsockname writes
+        // `to_be_bytes` back). Internal buffers compare ports consistently.
+        port: u16::from_ne_bytes([raw_buf[2], raw_buf[3]]).to_be(),
         addr: [raw_buf[4], raw_buf[5], raw_buf[6], raw_buf[7]],
         zero: [0; 8],
     })
@@ -115,7 +121,7 @@ fn sys_bind(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     if let Some(path) = unix_path {
         entry.unix_path = Some(path);
     } else if !addr_ptr.is_null() {
-        let raw = read_sockaddr(addr_ptr)?;
+        let raw = read_sockaddr(addr_ptr, addrlen)?;
         entry.local_addr = Some(raw);
     }
     entry.state = SocketState::Bound;
@@ -202,7 +208,7 @@ fn sys_connect(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         return Ok((-110_i64) as u64); // -ETIMEDOUT
     }
 
-    let raw = read_sockaddr(addr_ptr)?;
+    let raw = read_sockaddr(addr_ptr, addrlen)?;
 
     let mut socks = SOCKETS.lock();
 

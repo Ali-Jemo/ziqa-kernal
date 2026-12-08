@@ -509,13 +509,11 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
                     proc.cpu_state.rax = v;
                 }
                 Err(e) => {
-                    let errno_val = match e {
-                        crate::abi::AbiError::UnsupportedSyscall(_) => 38, // ENOSYS
-                        crate::abi::AbiError::PermissionDenied => 13,      // EACCES
-                        crate::abi::AbiError::Other(s) if s.contains("EFAULT") => 14,
-                        _ => 1, // EPERM or default error
-                    };
-                    proc.cpu_state.rax = -(errno_val as i64) as u64;
+                    // Same mapping as the int 0x80 path; the local match here
+                    // used to collapse every scheme errno (e.g. snd's EBUSY)
+                    // into EPERM.
+                    let errno_val = crate::abi::syscall::abi_error_to_errno(&e);
+                    proc.cpu_state.rax = (errno_val as i64).wrapping_neg() as u64;
                 }
             }
 

@@ -59,6 +59,8 @@ pub fn init(boot_info: &'static bootloader::BootInfo) {
     drivers::virtio_block::register();
     #[cfg(feature = "net")]
     drivers::virtio_net::register();
+    #[cfg(feature = "net")]
+    drivers::e1000e::register();
     drivers::ata::register();
     drivers::device_manager::DEVICE_MANAGER
         .lock()
@@ -120,6 +122,10 @@ pub fn init(boot_info: &'static bootloader::BootInfo) {
         );
         crate::timer::calibrate_tsc(10);
     }
+    // virtio-snd claims 1af4:1059 if QEMU provided it. Runs after APIC
+    // bring-up (lines above): `sound::virtio_snd::probe` needs a live LAPIC
+    // to claim an MSI-X vector, or it falls back to polling.
+    crate::sound::init();
     crate::println!(" ~ GDT, IDT, APIC, Heap, PCI, Sched ..... loaded");
     crate::println!(" ~ Memory mapper ...................... initialized");
     crate::println!(" ~ ABI plugins ........................ 2 registered");
