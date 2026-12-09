@@ -259,8 +259,9 @@ fn reap_dead_owners(current: u64) {
 /// both required (fd numbers start at 3 and are per-process) and sufficient
 /// (a closed epfd stops resolving, giving real close semantics for free).
 fn instance_of(proc: &Process, epfd: i32) -> Option<u32> {
-    let desc = proc.fds.get(epfd as usize)?;
-    match desc.target {
+    // Copy the target and drop the fd mutex before path_of re-locks it.
+    let target = proc.fds.get(epfd as usize)?.target;
+    match target {
         FdTarget::Scheme(_, id) => {
             let path = proc.fds.path_of(epfd as usize)?;
             if path == &b"epoll"[..] {

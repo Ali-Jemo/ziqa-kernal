@@ -3339,11 +3339,15 @@ fn poll_kernel(ctx: &mut SyscallContext, raw: &mut [u8], timeout_ms: i32) -> Res
             let mut revents: u16 = 0;
 
             if fd >= 0 {
-                match ctx.process.fds.get(fd as usize) {
+                // Copy the target and drop the fd mutex before matching: the
+                // File/Scheme arms call path_of/scheme_id_of, which re-lock
+                // this same fd — holding the guard here self-deadlocks.
+                let target = ctx.process.fds.get(fd as usize).map(|d| d.target);
+                match target {
                     None => revents = POLLNVAL,
-                    Some(desc) => {
+                    Some(target) => {
                         let mut mask: u16 = 0;
-                        match desc.target {
+                        match target {
                             FdTarget::Stdin => {
                                 if crate::drivers::keyboard::has_input() {
                                     mask |= POLLIN;
