@@ -152,7 +152,6 @@ build_shlib() {
   pack_libs "$(needed_of "$OUT/glprobe") $(basename "$(interp_of "$OUT/glprobe")") $(needed_of "$OUT/libmiddle.so")" || return 1
 }
 
-probe_names() { echo "mmap alias tail hash read id reuse signal reap auxv shlib userptr fd_stress mmap_stress signal_stress libc_smoke"; }
 # netio needs a kernel built with the `net` feature (UL_KERNEL_FEATURES=... net)
 # and a host peer (tools/netio_peer.py); it builds with the rest but only runs
 # when named via PROBE=netio.
@@ -176,6 +175,13 @@ probe_source() {
     mmap_stress) echo "$ROOT/userspace/probes/mmap_stress.c" ;;
     signal_stress) echo "$ROOT/userspace/probes/signal_stress.c" ;;
     libc_smoke) echo "$ROOT/userspace/probes/libc_smoke.c" ;;
+    xcopy) echo "$ROOT/userspace/probes/xcopy_probe.c" ;;
+    robust) echo "$ROOT/userspace/probes/robust_probe.c" ;;
+    shmem) echo "$ROOT/userspace/probes/shmem_probe.c" ;;
+    musl_threads) echo "$ROOT/userspace/probes/musl_threads_probe.c" ;;
+    lock) echo "$ROOT/userspace/probes/lock_probe.c" ;;
+    inotify) echo "$ROOT/userspace/probes/inotify_probe.c" ;;
+    stack_grow) echo "$ROOT/userspace/probes/stack_grow_probe.c" ;;
     snd|snd-capture) echo "$ROOT/userspace/probes/snd_probe.c" ;;
     evdev) echo "$ROOT/userspace/probes/evdev_probe.c" ;;
     netio) echo "$ROOT/userspace/probes/netio_probe.c" ;;
@@ -202,6 +208,13 @@ probe_expect() {
     mmap_stress) echo 'MMAPSTRESS .*verdict=PASS' ;;
     signal_stress) echo 'SIGNALSTRESS .*verdict=PASS' ;;
     libc_smoke) echo 'LIBCPASS' ;;
+    xcopy) echo 'XCOPYCHECK .*verdict=PASS' ;;
+    robust) echo 'ROBUSTCHECK .*verdict=PASS' ;;
+    shmem) echo 'SHMEMCHECK .*verdict=PASS' ;;
+    musl_threads) echo 'MUSL_THREADS .*verdict=PASS' ;;
+    lock) echo 'LOCKCHECK .*verdict=PASS' ;;
+    inotify) echo 'INOTIFYCHECK .*verdict=PASS' ;;
+    stack_grow) echo 'STACKGROW .*verdict=PASS' ;;
     snd|snd-capture) echo 'SNDCHECK verdict=PASS' ;;
     evdev) echo 'EVDEVCHECK verdict=PASS' ;;
     netio) echo 'NETIOCHECK .*verdict=PASS' ;;
@@ -279,7 +292,7 @@ probe_host_check() {
 probe_fixtures() {
   case "$1" in
     mmap|alias) echo "map-a map-b" ;;
-    tail|hash|read) echo "large-a" ;;
+    tail|hash|read|xcopy|lock) echo "large-a" ;;
     *)          echo "" ;;
   esac
 }
@@ -440,7 +453,7 @@ run_probe() {
   # Keep stderr: when QEMU refuses to start (image write lock from a leftover
   # instance, missing KVM, bad -device) the ONLY explanation is on stderr, and
   # discarding it turns a one-line diagnosis into a bare "no serial output".
-  qemu-system-x86_64 \
+  qemu-system-x86_64 -cpu qemu64,+popcnt,+abm,+bmi1,+bmi2,+movbe \
     -drive format=raw,file="$OUT/boot-$probe.bin" \
     -drive file="$disk",if=none,format=raw,id=hdr0 \
     -device virtio-blk-pci,drive=hdr0 \

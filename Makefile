@@ -2,9 +2,14 @@
 
 SHELL := /bin/zsh
 
-.PHONY: build run run-gui run-headless run-vnc clean test profile fat-disk ul-test soak run-aarch64 run-riscv64
-# Ensure rustup nightly is used (distro cargo/rustc may shadow it).
-export PATH := $(HOME)/.cargo/bin:$(PATH)
+.PHONY: build run run-gui run-headless run-vnc clean test profile fat-disk ul-test soak run-aarch64 run-riscv64 ferrite-verify ferrite-report ferrite-fetch wayland-smoke gears-motion
+ # Forge nightly matches the installed codegen plugin. Distro rustc must not shadow it.
+ export PATH := $(HOME)/.forge/bin:$(HOME)/.cargo/bin:$(PATH)
+ export RUSTUP_TOOLCHAIN := nightly-2026-11-13
+ # ponytail: backend must not invent SSE before CR4.OSFXSR is set
+ export FORGE_X86_NO_PEEPHOLE := 1
+ # rustc 1.102 emits popcnt/lzcnt/movbe/BMI without target_feature. qemu64 #UDs.
+ QEMU_CPU := -cpu qemu64,+popcnt,+abm,+bmi1,+bmi2,+movbe
 
 # Build targets
 TARGET := x86_64-unknown-none
@@ -18,11 +23,11 @@ default: build
 
 # Fast debug build
 build:
-	cargo build --bin ziqa-kernel --target x86_64-unknown-none
+	forge build --bin ziqa-kernel --target $(TARGET)
 
 # Release build
 release:
-	cargo build --release --bin ziqa-kernel --target x86_64-unknown-none
+	forge build --release --bin ziqa-kernel --target $(TARGET)
 
 # Kill any leftover QEMU from interrupted runs (avoids "Failed to get write lock")
 kill-qemu:
@@ -30,7 +35,7 @@ kill-qemu:
 
 # Run on QEMU (headless)
 run: kill-qemu boot disk.img
-	qemu-system-x86_64 -drive format=raw,file=$(BOOT_IMAGE) -drive file=disk.img,if=none,format=raw,id=hdr0 -device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -device virtio-net-pci,netdev=net0 -netdev user,id=net0
+	qemu-system-x86_64 $(QEMU_CPU) -drive format=raw,file=$(BOOT_IMAGE) -drive file=disk.img,if=none,format=raw,id=hdr0 -device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -device virtio-net-pci,netdev=net0 -netdev user,id=net0
 
 # Run with graphical display AND interactive serial in THIS terminal.
 # Uses TCP serial + socat to avoid Wayland/GTK keyboard-grab issues.
@@ -39,11 +44,11 @@ run-gui: kill-qemu
 
 # Run headless with terminal-only I/O (debug build).
 run-headless: kill-qemu boot-gui disk.img
-	qemu-system-x86_64 -drive format=raw,file=$(BOOT_IMAGE_RELEASE) -drive file=disk.img,if=none,format=raw,id=hdr0 -device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -device virtio-net-pci,netdev=net0 -netdev user,id=net0
+	qemu-system-x86_64 $(QEMU_CPU) -drive format=raw,file=$(BOOT_IMAGE_RELEASE) -drive file=disk.img,if=none,format=raw,id=hdr0 -device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -device virtio-net-pci,netdev=net0 -netdev user,id=net0
 
 # Run with terminal I/O AND graphical display via VNC (connect with 'vncviewer :0')
 run-vnc: kill-qemu boot-gui disk.img
-	qemu-system-x86_64 -drive format=raw,file=$(BOOT_IMAGE_RELEASE) -drive file=disk.img,if=none,format=raw,id=hdr0 -device virtio-blk-pci,drive=hdr0 -m 512M -monitor none -serial stdio -vnc :0 -device virtio-net-pci,netdev=net0 -netdev user,id=net0
+	qemu-system-x86_64 $(QEMU_CPU) -drive format=raw,file=$(BOOT_IMAGE_RELEASE) -drive file=disk.img,if=none,format=raw,id=hdr0 -device virtio-blk-pci,drive=hdr0 -m 512M -monitor none -serial stdio -vnc :0 -device virtio-net-pci,netdev=net0 -netdev user,id=net0
 
 # Build the FAT32 disk image with orbital.elf.lz4 and development files.
 # Uses mtools with offset syntax; no sudo needed.
@@ -72,17 +77,20 @@ clean:
 # Kernel self-tests: boot headlessly, capture serial, assert the summary.
 # `cargo test` cannot link a no_std kernel, so run the in-kernel harness.
 test: release
-	cargo bootimage --release --target $(TARGET)
-	cp -f disk.img /tmp/ziqa-test-disk.img
-	timeout -k 2 240 qemu-system-x86_64 \
+	forge bootimage --release --target $(TARGET)
+	img=/tmp/ziqa-test-disk.$$$$.img; log=/tmp/ziqa-test.$$$$.log; usb=/tmp/ziqa-test-usb.$$$$.img; \
+	cp -f disk.img $$img; truncate -s 8M $$usb; \
+	timeout -k 2 600 qemu-system-x86_64 $(QEMU_CPU) \
 		-drive format=raw,file=$(BOOT_IMAGE_RELEASE) \
-		-drive file=/tmp/ziqa-test-disk.img,if=none,format=raw,id=hdr0 \
+		-drive file=$$img,if=none,format=raw,id=hdr0 \
 		-device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -no-reboot \
-		> /tmp/ziqa-test.log 2>&1 || true
-	@grep -aq "\[TEST\] Results:" /tmp/ziqa-test.log || (echo "NO TEST SUMMARY (see /tmp/ziqa-test.log)"; exit 1)
-	@if grep -aEq '\[TEST\][[:space:]]+FAIL([[:space:]]|:)' /tmp/ziqa-test.log; then grep -aE '\[TEST\][[:space:]]+FAIL([[:space:]]|:)' /tmp/ziqa-test.log; exit 1; fi
-	@grep -a "\[TEST\] Results:" /tmp/ziqa-test.log
-	@echo "kernel self-tests passed"
+		-device qemu-xhci -device usb-storage,drive=u0 -drive if=none,id=u0,file=$$usb,format=raw \
+		> $$log 2>&1 || true; \
+	grep -aq "\\[TEST\\] Results:" $$log || (echo "NO TEST SUMMARY (see $$log)"; exit 1); \
+	if grep -aEq '\\[TEST\\][[:space:]]+FAIL([[:space:]]|:)' $$log; then grep -aE '\\[TEST\\][[:space:]]+FAIL([[:space:]]|:)' $$log; exit 1; fi; \
+	grep -aq "PASS  usb: mass-storage sector write/read round trip" $$log || (echo "USB device test did not run (see $$log)"; exit 1); \
+	grep -a "\\[TEST\\] Results:" $$log; \
+	echo "kernel self-tests passed (log $$log)"
 
 # Headless userland acceptance test: boots QEMU, runs a static-musl binary
 # from a FAT image and asserts its marker on the serial console.
@@ -92,6 +100,10 @@ ul-test:
 # Real musl + libwayland-client Wayland smoke test (virtio-gpu + compositor).
 wayland-smoke:
 	./scripts/wayland-smoke.sh
+
+# 3D gears on the in-kernel Wayland compositor. Two screendumps must differ.
+gears-motion:
+	./scripts/gears-motion.sh
 
 # Linux-ABI probe suite (mmap aliasing, file identity, signal isolation, auxv,
 # shared-library chain).
@@ -107,16 +119,17 @@ soak:
 
 # Boot with fault-injection feature; assert no panic (machine stays up).
 test-fault: release
-	cargo bootimage --release --target $(TARGET) --features fault-injection
-	cp -f disk.img /tmp/ziqa-fault-disk.img
-	timeout -k 2 120 qemu-system-x86_64 \
+	forge bootimage --release --target $(TARGET) --features fault-injection
+	img=/tmp/ziqa-fault-disk.$$$$.img; log=/tmp/ziqa-fault.$$$$.log; \
+	cp -f disk.img $$img; \
+	timeout -k 2 600 qemu-system-x86_64 $(QEMU_CPU) \
 		-drive format=raw,file=$(BOOT_IMAGE_RELEASE) \
-		-drive file=/tmp/ziqa-fault-disk.img,if=none,format=raw,id=hdr0 \
+		-drive file=$$img,if=none,format=raw,id=hdr0 \
 		-device virtio-blk-pci,drive=hdr0 -m 512M -serial stdio -display none -no-reboot \
-		> /tmp/ziqa-fault.log 2>&1 || true
-	@grep -q "\[TEST\] Results:" /tmp/ziqa-fault.log || (echo "NO TEST SUMMARY (see /tmp/ziqa-fault.log)"; exit 1)
-	@! grep -q "\[PANIC\]" /tmp/ziqa-fault.log || (echo "PANIC under fault-injection"; exit 1)
-	@echo "fault-injection boot survived"
+		> $$log 2>&1 || true; \
+	grep -q "\\[TEST\\] Results:" $$log || (echo "NO TEST SUMMARY (see $$log)"; exit 1); \
+	if grep -q "\\[PANIC\\]" $$log; then echo "PANIC under fault-injection (see $$log)"; exit 1; fi; \
+	echo "fault-injection boot survived"
 
 # Multi-arch QEMU virt (direct -kernel; no bootloader crate).
 run-aarch64:
@@ -132,19 +145,19 @@ run-riscv64:
 
 # Profile build (with sccache if available)
 profile:
-	rustc --version && cargo build --release --target x86_64-unknown-none
+	rustc --version && forge build --release --target $(TARGET)
 
 # Incremental rebuild (fast after changes)
 inc:
-	cargo build --bin ziqa-kernel --incremental --target x86_64-unknown-none
+	forge build --bin ziqa-kernel --incremental --target $(TARGET)
 
 # Boot image
 boot-gui:
-	cargo build --release --target x86_64-unknown-none --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
-	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage --release --target x86_64-unknown-none --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
+	forge build --release --target $(TARGET) --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
+	CARGO_MANIFEST_DIR="$(CURDIR)" forge bootimage --release --target $(TARGET) --bin ziqa-kernel --no-default-features --features "skip-self-tests orbital embed-orbital"
 
 boot: build
-	CARGO_MANIFEST_DIR="$(CURDIR)" cargo bootimage --target x86_64-unknown-none
+	CARGO_MANIFEST_DIR="$(CURDIR)" forge bootimage --target $(TARGET)
 
 # Install sccache for faster rebuilds
 install-sccache:
@@ -152,7 +165,7 @@ install-sccache:
 
 # Fast parallel build
 fast:
-	cargo build --bin ziqa-kernel -j $$(nproc) --target x86_64-unknown-none
+	forge build --bin ziqa-kernel -j $$(nproc) --target $(TARGET)
 
 # Update dependencies
 update:
@@ -161,3 +174,13 @@ update:
 # Check Zig code compiles independently
 zig-check:
 	zig build-obj src/zig/blitter.zig -O ReleaseFast -target x86_64-freestanding-none -fPIC -fno-stack-protector -femit-bin=/dev/null 2>&1 || zig build-obj src/zig/blitter.zig -O ReleaseFast -target x86_64-freestanding-none -fPIC -fno-stack-protector
+
+# Ferrite sync: verify vendored snapshot integrity, report port drift
+ferrite-verify:
+	python3 tools/ferrite_sync.py verify
+
+ferrite-report:
+	python3 tools/ferrite_sync.py report
+
+ferrite-fetch:
+	python3 tools/ferrite_sync.py fetch
