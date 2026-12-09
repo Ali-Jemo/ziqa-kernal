@@ -15,6 +15,8 @@ target/
 *.ppm
 *.img
 !assets/test_elf.bin
+!assets/ulpass.elf
+!userspace/keyboard_driver.elf
 
 # IDE and editor files
 .idea/
