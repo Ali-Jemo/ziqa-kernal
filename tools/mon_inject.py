@@ -16,11 +16,13 @@ i = 0
 while i < len(elems):
     e = elems[i]
     if e == "key":
-        cmds.append(f"sendkey {elems[i + 1]} 400"); i += 2
+        cmds.append(f"sendkey {elems[i + 1]} 1000"); i += 2
     elif e == "move":
         cmds.append(f"mouse_move {elems[i + 1]} {elems[i + 2]}"); i += 3
     elif e == "click":
-        cmds.append("mouse_button 1"); cmds.append("mouse_button 0"); i += 1
+        # Held 400 ms, like the key: a down+up pair inside one HID poll
+        # coalesces into no report change and the button event is lost.
+        cmds.append("mouse_button 1"); cmds.append("_hold"); cmds.append("mouse_button 0"); i += 1
     else:
         i += 1
 if not cmds:
@@ -49,6 +51,9 @@ except OSError:
 rounds = 0
 while True:
     for c in cmds:
+        if c == "_hold":
+            time.sleep(1.0)
+            continue
         try:
             s.sendall((c + "\n").encode())
         except OSError:
@@ -62,4 +67,4 @@ while True:
     rounds += 1
     if rounds % 10 == 0:
         print(f"mon_inject: {rounds} rounds", flush=True)
-    time.sleep(1)
+    time.sleep(0.5)
