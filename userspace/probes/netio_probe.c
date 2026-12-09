@@ -17,7 +17,7 @@
 #define UDP_PORT 17778
 // Under the 8 KiB smoltcp buffers on each side: a write-then-read
 // exchange larger than that deadlocks both ends in the window.
-#define N (512)
+#define N (1024)
 
 static unsigned char req[N];
 static unsigned char rsp[256];  // header + the echoed bytes, drained in chunks

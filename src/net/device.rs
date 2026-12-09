@@ -14,7 +14,7 @@ impl ZiqaDevice {
 }
 
 pub struct ZiqaRxToken {
-    buffer: [u8; 1500],
+    buffer: Vec<u8>,
     len: usize,
 }
 

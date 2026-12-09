@@ -236,7 +236,7 @@ impl Nic for E1000e {
         }
     }
 
-    fn send(&self, frame: &[u8]) -> bool {
+    fn send_frame(&self, frame: &[u8]) -> bool {
         if frame.len() > BUF {
             return false;
         }

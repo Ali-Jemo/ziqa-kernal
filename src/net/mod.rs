@@ -142,7 +142,8 @@ impl NetDevice {
             self.rx_packets += 1;
             self.rx_bytes += data.len().min(MTU) as u64;
         } else {
-            // Physical: transmit via the registered NIC (igc) or virtio-net
+            // Physical: transmit via the registered NIC (igc/e1000e) or
+            // virtio-net. `nic::send` takes an already-built frame.
             nic::send(data);
         }
         Ok(())
