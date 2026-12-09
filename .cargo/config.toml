@@ -1,5 +1,5 @@
 [target.x86_64-unknown-none]
-rustflags = ["-C", "linker=rust-lld", "-C", "link-arg=-Tlinker.ld", "-C", "relocation-model=static"]
+rustflags = ["-C", "linker=rust-lld", "-C", "link-arg=-Tlinker.ld", "-C", "relocation-model=static", "-C", "target-feature=+bmi1,+bmi2"]
 
 [target.'cfg(target_os = "none")']
 runner = "bootimage runner"

@@ -79,7 +79,7 @@ pub fn build(b: *std.Build) void {
         const disk_img = "disk.img";
 
         const qemu_cmd = b.addSystemCommand(&.{
-            "qemu-system-x86_64",
+            "qemu-system-x86_64", "-cpu", "qemu64,+popcnt,+abm,+bmi1,+bmi2,+movbe",
             "-drive", b.fmt("format=raw,file={s}", .{boot_img_path}),
             "-drive", b.fmt("file={s},if=none,format=raw,id=hdr0", .{disk_img}),
             "-device", "virtio-blk-pci,drive=hdr0",
@@ -94,7 +94,7 @@ pub fn build(b: *std.Build) void {
         run_qemu.dependOn(&qemu_cmd.step);
 
         const qemu_gui_cmd = b.addSystemCommand(&.{
-            "qemu-system-x86_64",
+            "qemu-system-x86_64", "-cpu", "qemu64,+popcnt,+abm,+bmi1,+bmi2,+movbe",
             "-drive", b.fmt("format=raw,file={s}", .{boot_img_path}),
             "-drive", b.fmt("file={s},if=none,format=raw,id=hdr0", .{disk_img}),
             "-m", "512M",
