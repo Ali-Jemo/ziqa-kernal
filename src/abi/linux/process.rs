@@ -47,6 +47,18 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_GETRESUID => super::sys_getresuid(ctx),
         nr::SYS_GETRESGID => super::sys_getresgid(ctx),
         nr::SYS_SETRESUID | nr::SYS_SETRESGID => Ok(0),
+        // Single-user kernel: every credential/capability query reports uid/gid 0
+        // with full capabilities; mutating calls are accepted no-ops.
+        nr::SYS_GETUID | nr::SYS_GETGID | nr::SYS_GETEUID | nr::SYS_GETEGID
+        | nr::SYS_GETPGRP => Ok(0),
+        nr::SYS_SETUID | nr::SYS_SETGID | nr::SYS_SETREUID | nr::SYS_SETREGID
+        | nr::SYS_SETFSUID | nr::SYS_SETFSGID | nr::SYS_CAPSET => Ok(0),
+        nr::SYS_GETGROUPS => super::sys_getgroups(ctx),
+        nr::SYS_SETGROUPS => Ok(0),
+        nr::SYS_CAPGET => super::sys_capget(ctx),
+        nr::SYS_FORK | nr::SYS_VFORK => super::sys_fork(ctx),
+        nr::SYS_EXECVEAT => super::sys_execveat(ctx),
+        nr::SYS_PIDFD_SEND_SIGNAL => super::sys_pidfd_send_signal(ctx),
         _ => return None,
     })
 }

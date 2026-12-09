@@ -34,6 +34,10 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_FSYNC => Some(ret(sys_fsync(ctx))),
         nr::SYS_FTRUNCATE => Some(ret(sys_ftruncate(ctx))),
         nr::SYS_FALLOCATE => Some(ret(sys_fallocate(ctx))),
+        nr::SYS_FCHDIR => Some(ret(sys_fchdir(ctx))),
+        nr::SYS_MKNODAT => Some(ret(sys_mknodat(ctx))),
+        nr::SYS_FCHOWNAT => Some(ret(sys_fchownat(ctx))),
+        nr::SYS_FCHMODAT | nr::SYS_FCHMODAT2 => Some(ret(sys_fchmodat(ctx))),
         _ => None,
     }
 }
@@ -406,4 +410,68 @@ fn sys_fallocate(ctx: &mut SyscallContext) -> Result<u64, u64> {
         }
     }
     Ok(0)
+}
+
+/// sys_fchdir(fd) → 0 / -errno. Changes the working directory to the
+/// directory the fd refers to (its stored path).
+fn sys_fchdir(ctx: &mut SyscallContext) -> Result<u64, u64> {
+    let fd = ctx.args[0] as i64;
+    if fd < 0 || ctx.process.fds.get(fd as usize).is_none() {
+        return Err(errno::EBADF);
+    }
+    let path = ctx.process.fds.path_of(fd as usize).ok_or(errno::ENOTDIR)?;
+    let path = core::str::from_utf8(path).map_err(|_| errno::ENOTDIR)?;
+    if !crate::fs::vfs::VFS.read().is_dir(path) {
+        return Err(errno::ENOTDIR);
+    }
+    let n = path.len().min(ctx.process.cwd.len());
+    ctx.process.cwd[..n].copy_from_slice(&path.as_bytes()[..n]);
+    ctx.process.cwd_len = n;
+    Ok(0)
+}
+
+/// sys_mknodat(dirfd, path, mode, dev) → 0 / -errno. Same node-creation
+/// semantics as sys_mknod, resolved against dirfd.
+fn sys_mknodat(ctx: &mut SyscallContext) -> Result<u64, u64> {
+    let path = read_path(ctx.args[1])?;
+    let path = resolve_at(ctx, ctx.args[0] as i64, &path)?;
+    let mode = ctx.args[2] as u32;
+    if !may_write(ctx) {
+        return Err(errno::EACCES);
+    }
+    match mode & 0o170000 {
+        0o010000 | 0 => match crate::fs::vfs::VFS.write().create(&path) {
+            Ok(_) => Ok(0),
+            Err(e) => Err(crate::abi::syscall::abi_error_to_errno(&e)),
+        },
+        0o020000 => match crate::fs::vfs::VFS.write().create(&path) {
+            Ok(_) => Ok(0),
+            Err(e) => Err(crate::abi::syscall::abi_error_to_errno(&e)),
+        },
+        _ => Err(EOPNOTSUPP),
+    }
+}
+
+/// sys_fchownat(dirfd, path, owner, group, flags) → 0 / -errno. The VFS
+/// stores no owner/group (same limitation as sys_fchown).
+fn sys_fchownat(ctx: &mut SyscallContext) -> Result<u64, u64> {
+    let path = read_path(ctx.args[1])?;
+    let _ = resolve_at(ctx, ctx.args[0] as i64, &path)?;
+    Err(EOPNOTSUPP)
+}
+
+/// sys_fchmodat(dirfd, path, mode, flags) → 0 / -errno. dirfd variant of
+/// sys_chmod; fchmodat2 shares the implementation (flags are advisory here).
+fn sys_fchmodat(ctx: &mut SyscallContext) -> Result<u64, u64> {
+    // HEAD chmod is a no-op on mode (single-user VFS stores no permission
+    // bits yet); fchmodat/fchmodat2 match it: resolve the path, then report
+    // success iff the node exists.
+    let _mode = ctx.args[2];
+    let path = read_path(ctx.args[1])?;
+    let path = resolve_at(ctx, ctx.args[0] as i64, &path)?;
+    if crate::fs::vfs::VFS.read().exists(&path) {
+        Ok(0)
+    } else {
+        Err(errno::ENOENT)
+    }
 }

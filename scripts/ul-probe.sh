@@ -152,11 +152,12 @@ build_shlib() {
   pack_libs "$(needed_of "$OUT/glprobe") $(basename "$(interp_of "$OUT/glprobe")") $(needed_of "$OUT/libmiddle.so")" || return 1
 }
 
-# --------------------------------------------------------------- probe table
 probe_names() { echo "mmap alias tail hash read id reuse signal reap auxv shlib userptr fd_stress mmap_stress signal_stress libc_smoke"; }
 # netio needs a kernel built with the `net` feature (UL_KERNEL_FEATURES=... net)
-# and PROBE=netio; it is not in the default list.
+# and a host peer (tools/netio_peer.py); it builds with the rest but only runs
+# when named via PROBE=netio.
 probe_names() { echo "mmap alias tail hash read id reuse signal reap auxv shlib userptr fd_stress mmap_stress signal_stress libc_smoke xcopy robust shmem musl_threads lock inotify stack_grow snd snd-capture snd-race evdev"; }
+probe_build_names() { echo "$(probe_names) netio"; }
 
 probe_source() {
   case "$1" in
@@ -247,19 +248,21 @@ probe_qemu_extra() {
     # so snd-capture runs on the null backend instead.
     snd) echo "-audiodev wav,id=a0,path=$OUT/$1.wav -device virtio-sound-pci,audiodev=a0" ;;
     snd-capture|snd-race) echo "-audiodev none,id=a0 -device virtio-sound-pci,audiodev=a0" ;;
-    # PS/2 off: every key/mouse event then comes from the USB HID port.
-    evdev) echo "-machine pc,i8042=off -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,id=kbd0 -device usb-mouse,bus=xhci.0,id=mou0" ;;
+    # PS/2 off: every key/mouse event then comes from the USB HID port. A VNC
+    # console over a unix socket gives QMP input-send-event somewhere to land;
+    # without a console the events have no handler to reach the HID devices.
+    evdev) echo "-machine pc,i8042=off -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,id=kbd0 -device usb-mouse,bus=xhci.0,id=mou0 -vnc unix:$OUT/vnc-$1.sock -qmp unix:$OUT/qmp-$1.sock,server=on,wait=off" ;;
     *) echo "" ;;
   esac
 }
 
 # Host-side helper for the probe run: a peer server (netio) or an input
-# injector (evdev) writing to the QEMU monitor. Started backgrounded,
-# stopped after the guest run. $2 is the monitor socket, $3 the log.
+# injector (evdev) writing to the QMP socket. Started backgrounded, stopped
+# after the guest run. $2 is the monitor socket, $3 the log.
 probe_host_helper() {
   case "$1" in
     netio) echo "python3 $ROOT/tools/netio_peer.py 17777 17778" ;;
-    evdev) echo "python3 $ROOT/tools/mon_inject.py $2 key a move 7 5 click" ;;
+    evdev) echo "python3 $ROOT/tools/qmp_inject.py $OUT/qmp-$1.sock key a move 7 5 click" ;;
   esac
 }
 
@@ -433,7 +436,7 @@ run_probe() {
   disk="$(make_disk "$probe")" || { echo "FAIL $probe  (disk assembly)"; return; }
 
   cp "$BOOTIMG" "$OUT/boot-$probe.bin"
-  rm -f "$log" "$monlog" "$sock" "$qerr"
+  rm -f "$log" "$monlog" "$sock" "$qerr" "$OUT/vnc-$probe.sock" "$OUT/qmp-$probe.sock"
   # Keep stderr: when QEMU refuses to start (image write lock from a leftover
   # instance, missing KVM, bad -device) the ONLY explanation is on stderr, and
   # discarding it turns a one-line diagnosis into a bare "no serial output".
@@ -568,7 +571,7 @@ build_kernel
 build_shlib || exit 1
 
 echo "[ul-probe] static probes"
-for p in $(probe_names); do
+for p in $(probe_build_names); do
   case "$p" in
     shlib) cp -f "$OUT/glprobe" "$OUT/bin-shlib" ;;
     auxv)  # dynamic: the interpreter's view of the auxv differs from a static

@@ -12,6 +12,7 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_MADVISE => super::sys_madvise(ctx),
         nr::SYS_MSYNC => super::sys_msync(ctx),
         nr::SYS_MEMFD_CREATE => super::sys_memfd_create(ctx),
+        nr::SYS_MINCORE => super::sys_mincore(ctx),
         _ => return None,
     })
 }

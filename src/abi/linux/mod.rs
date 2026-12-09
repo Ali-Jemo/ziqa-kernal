@@ -226,6 +226,42 @@ pub(crate) mod nr {
     pub const SYS_GETRESGID: u64 = 120;
     pub const SYS_SETRESUID: u64 = 117;
     pub const SYS_SETRESGID: u64 = 119;
+    // Ferrite-parity syscalls (single-user kernel: credentials are uid/gid 0).
+    pub const SYS_PWRITE64: u64 = 18;
+    pub const SYS_FORK: u64 = 57;
+    pub const SYS_VFORK: u64 = 58;
+    pub const SYS_TRUNCATE: u64 = 76;
+    pub const SYS_FCHDIR: u64 = 81;
+    pub const SYS_CHOWN: u64 = 92;
+    pub const SYS_LCHOWN: u64 = 94;
+    pub const SYS_TIMES: u64 = 100;
+    pub const SYS_SETUID: u64 = 105;
+    pub const SYS_SETGID: u64 = 106;
+    pub const SYS_GETPGRP: u64 = 111;
+    pub const SYS_SETREGID: u64 = 114;
+    pub const SYS_SETFSUID: u64 = 122;
+    pub const SYS_SETFSGID: u64 = 123;
+    pub const SYS_SETREUID: u64 = 113;
+    pub const SYS_GETGROUPS: u64 = 115;
+    pub const SYS_SETGROUPS: u64 = 116;
+    pub const SYS_CAPGET: u64 = 125;
+    pub const SYS_CAPSET: u64 = 126;
+    pub const SYS_MKNODAT: u64 = 259;
+    pub const SYS_FCHOWNAT: u64 = 260;
+    pub const SYS_FCHMODAT: u64 = 268;
+    pub const SYS_SYNC_FILE_RANGE: u64 = 277;
+    pub const SYS_PREADV: u64 = 294;
+    pub const SYS_PWRITEV: u64 = 295;
+    pub const SYS_EXECVEAT: u64 = 322;
+    pub const SYS_PREADV2: u64 = 327;
+    pub const SYS_PWRITEV2: u64 = 328;
+    pub const SYS_CLOCK_NANOSLEEP: u64 = 230;
+    pub const SYS_MINCORE: u64 = 27;
+    pub const SYS_PIDFD_SEND_SIGNAL: u64 = 424;
+    pub const SYS_EPOLL_PWAIT2: u64 = 441;
+    pub const SYS_FCHMODAT2: u64 = 452;
+    pub const SYS_UMOUNT2: u64 = 166;
+    pub const SYS_GETDENTS: u64 = 78;
 }
 
 /// The Linux ABI plugin instance
@@ -2776,6 +2812,68 @@ fn sys_nanosleep(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         ctx.process.state = crate::process::ProcessState::Running;
     }
     ctx.process.timed_out = false;
+    Ok(0)
+}
+
+/// sys_clock_nanosleep(clockid, flags, req, rem) → 0 / -errno
+/// Like nanosleep(2) but takes a clock id and a flags word. TIMER_ABSTIME
+/// (1) makes `req` an absolute time in that clock's domain; without it the
+/// request is a relative duration. `rem` receives the unslept remainder on
+/// EINTR (we never interrupt, so it stays zeroed).
+fn sys_clock_nanosleep(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const TIMER_ABSTIME: u32 = 1;
+    let clockid = ctx.args[0];
+    let flags = ctx.args[1] as u32;
+    let req = ctx.args[2];
+    let rem = ctx.args[3];
+    if req == 0 {
+        return Ok((-14_i64) as u64); // -EFAULT
+    }
+    // Read the requested timespec {sec, nsec}.
+    let mut ts = [0u8; 16];
+    UserSliceRo::ro(req, 16)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_to_slice(&mut ts)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+    let req_ms = (sec as u64) * 1000 + (nsec as u64) / 1_000_000;
+
+    // Resolve the duration to sleep in milliseconds.
+    let ms = if flags & TIMER_ABSTIME != 0 {
+        // Absolute: figure out "now" in the same clock domain and subtract.
+        let realtime = clockid == 0
+            || (ctx.process.abi == crate::process::AbiKind::RedoxElf && clockid == 1);
+        let now_ms = if realtime { realtime_ms() } else { crate::timer::uptime_ms() };
+        let target_ms = (sec as u64) * 1000 + (nsec as u64) / 1_000_000;
+        if target_ms <= now_ms {
+            return Ok(0); // already past: return immediately
+        }
+        target_ms - now_ms
+    } else {
+        req_ms
+    };
+
+    // Same blocking-sleep path as sys_nanosleep.
+    let pid = ctx.process.pid;
+    crate::timer::sleep_ms(pid, ms.max(1));
+    crate::process::scheduler::SCHEDULER.schedule();
+    if ctx.process.state == crate::process::ProcessState::Blocked {
+        ctx.process.state = crate::process::ProcessState::Running;
+    }
+    ctx.process.timed_out = false;
+
+    // We never return EINTR, so `rem` (if given) stays zeroed.
+    if rem != 0 {
+        let zero = [0u8; 16];
+        UserSliceWo::wo(rem, 16)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_from_slice(&zero)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
     Ok(0)
 }
 
@@ -5608,9 +5706,42 @@ fn sys_pidfd_open(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let fd = ctx
         .process
         .fds
-        .alloc_file(b"pidfd:", 0)
+        .alloc_file(path.as_bytes(), 0)
         .ok_or(AbiError::Other("EMFILE"))?;
     Ok(fd as u64)
+}
+
+/// sys_pidfd_send_signal(pidfd, sig, info, flags) → 0 / -errno.
+/// Delivers `sig` to the process whose pid was captured by pidfd_open.
+fn sys_pidfd_send_signal(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let fd = ctx.args[0] as usize;
+    let sig = ctx.args[1] as u8;
+    if sig == 0 || sig > crate::process::signal::sig::MAX {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+    let path = match ctx.process.fds.path_of(fd) {
+        Some(p) => p.to_vec(),
+        None => return Ok((-9_i64) as u64), // -EBADF
+    };
+    let path = core::str::from_utf8(&path).unwrap_or("");
+    let pid: u64 = match path.strip_prefix("pidfd:").and_then(|s| s.parse().ok()) {
+        Some(p) => p,
+        None => return Ok((-9_i64) as u64), // -EBADF (not a pidfd)
+    };
+    // PIDFD_SEND_SIGNAL_INFO (flags & 1) carries a siginfo_t we validate and
+    // discard, matching sys_sigqueueinfo.
+    if ctx.args[3] & 1 != 0 && ctx.args[2] != 0 {
+        let mut buf = [0u8; 4];
+        crate::abi::usercopy::UserSliceRo::ro(ctx.args[2], 4)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_to_slice(&mut buf)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
+    if crate::process::scheduler::SCHEDULER.send_signal(crate::process::Pid(pid), sig) {
+        Ok(0)
+    } else {
+        Ok((-3_i64) as u64) // -ESRCH
+    }
 }
 
 // ── Batch 4: process-family gaps needed by real Linux userspace ─────────────
@@ -5996,6 +6127,77 @@ fn sys_getresgid(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     Ok(0)
 }
 
+/// sys_fork() → child pid (parent) / 0 (child). fork(2) is clone(SIGCHLD)
+/// with no shared state; vfork(2) is approximated the same way (the child
+/// still gets its own address space — a known simplification, since nearly
+/// every vfork caller execs immediately anyway).
+fn sys_fork(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    let parent_pid = ctx.process.pid;
+    match crate::process::scheduler::SCHEDULER.fork(parent_pid) {
+        Some(child_pid) => Ok(child_pid.0),
+        None => Ok((-11_i64) as u64), // -EAGAIN
+    }
+}
+
+/// sys_getgroups(size, list) → number of groups. Single-user kernel: the
+/// process belongs to group 0 only.
+fn sys_getgroups(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::UserSliceWo;
+    let size = ctx.args[0] as usize;
+    let list = ctx.args[1];
+    if size == 0 {
+        return Ok(1);
+    }
+    if size < 1 {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+    if list != 0 {
+        UserSliceWo::wo(list, 4)
+            .map_err(|_| AbiError::Other("EFAULT"))?
+            .copy_from_slice(&0u32.to_ne_bytes())
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+    }
+    Ok(1)
+}
+
+/// sys_capget(hdr, data) → 0. Single-user kernel: every process holds the
+/// full capability set, reported as all-ones across the two u32 words Linux
+/// uses per capability (effective/permitted/inheritable).
+fn sys_capget(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    use crate::abi::usercopy::{UserSliceRo, UserSliceWo};
+    // struct __user_cap_header_struct { u32 version; int pid; }
+    let hdr = ctx.args[0];
+    let data = ctx.args[1];
+    if hdr == 0 || data == 0 {
+        return Ok((-14_i64) as u64); // -EFAULT
+    }
+    // version must be _LINUX_CAPABILITY_VERSION_3 (0x20080522) or _2 (0x19980330)
+    let mut h = [0u8; 8];
+    UserSliceRo::ro(hdr, 8)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_to_slice(&mut h)
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    let version = u32::from_ne_bytes([h[0], h[1], h[2], h[3]]);
+    // _LINUX_CAPABILITY_VERSION_{1,2,3}
+    if version != 0x2008_0522 && version != 0x2007_1026 && version != 0x1998_0330 {
+        return Ok((-22_i64) as u64); // -EINVAL
+    }
+    // Each of the 3 sets (effective/permitted/inheritable) is _LINUX_CAPABILITY_U32S_*
+    // u32 words: v1 uses 1, v2/v3 use 2.
+    let words_per_set = if version == 0x1998_0330 { 1 } else { 2 };
+    let bytes = 3 * words_per_set * 4;
+    // Single-user kernel: report every capability set. The layout is a flat
+    // run of `bytes` u32s (effective/permitted/inheritable × words_per_set);
+    // all-ones marks every capability present regardless of exact ordering.
+    let cap = [0xffu8; 24];
+    UserSliceWo::wo(data, bytes)
+        .map_err(|_| AbiError::Other("EFAULT"))?
+        .copy_from_slice(&cap[..bytes])
+        .map_err(|_| AbiError::Other("EFAULT"))?;
+    Ok(0)
+}
+
+
 /// sys_memfd_create(name, flags) → fd
 fn sys_memfd_create(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let flags = ctx.args[1] as u32;
@@ -6072,15 +6274,29 @@ fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         path_raw
     };
 
+    exec_common(ctx, path_str, &path_buf, ctx.args[1], ctx.args[2])
+}
+
+/// Shared exec tail: read argv/envp vectors, load the image at `path_str`,
+/// and replace the process. `argv0_default` supplies argv[0] when the caller
+/// passed an empty vector (execve uses the raw path bytes; execveat the
+/// resolved path).
+fn exec_common(
+    ctx: &mut SyscallContext,
+    path_str: &str,
+    argv0_default: &[u8],
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> Result<u64, AbiError> {
     // Parse argv/envp pointer vectors from userspace.
-    let argv_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[1]).map_err(|_| {
+    let argv_vec = crate::abi::usercopy::read_user_str_vector(argv_ptr).map_err(|_| {
         println!(
             "[execve] EFAULT argv pid={} path={}",
             ctx.process.pid.0, path_str
         );
         AbiError::Other("EFAULT")
     })?;
-    let envp_vec = crate::abi::usercopy::read_user_str_vector(ctx.args[2]).map_err(|_| {
+    let envp_vec = crate::abi::usercopy::read_user_str_vector(envp_ptr).map_err(|_| {
         println!(
             "[execve] EFAULT envp pid={} path={}",
             ctx.process.pid.0, path_str
@@ -6111,7 +6327,7 @@ fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // argv[0] defaults to the path when the caller passed an empty vector.
     let mut argv_refs: alloc::vec::Vec<&[u8]> = argv_vec.iter().map(|a| a.as_slice()).collect();
     if argv_refs.is_empty() {
-        argv_refs.push(path_buf.as_slice());
+        argv_refs.push(argv0_default);
     }
     let envp_refs: alloc::vec::Vec<&[u8]> = envp_vec.iter().map(|a| a.as_slice()).collect();
 
@@ -6139,6 +6355,80 @@ fn sys_execve(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             Ok((-5_i64) as u64) // -EIO
         }
     }
+}
+
+/// sys_execveat(dirfd, pathname, argv, envp, flags) → -errno
+/// execve(2) resolved against a directory fd. AT_EMPTY_PATH uses the dirfd's
+/// own path; other flags are advisory (no symlink resolution to police).
+fn sys_execveat(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
+    const AT_FDCWD: i64 = -100;
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    let dirfd = ctx.args[0] as i64;
+    let flags = ctx.args[4] as u32;
+
+    // Resolve the path: absolute ignores dirfd; empty+AT_EMPTY_PATH uses the
+    // fd's own path; otherwise resolve against the dirfd's directory.
+    let resolved: alloc::string::String;
+    let path_raw_owned: alloc::string::String;
+    let path_str: &str;
+    if flags & AT_EMPTY_PATH != 0 && ctx.args[1] == 0 {
+        if dirfd == AT_FDCWD || dirfd < 0 {
+            return Ok((-9_i64) as u64); // -EBADF
+        }
+        let p = ctx.process.fds.path_of(dirfd as usize).ok_or(AbiError::Other("EBADF"))?;
+        resolved = alloc::string::String::from_utf8_lossy(p).into_owned();
+        path_str = resolved.as_str();
+    } else {
+        let pb = crate::abi::usercopy::read_user_string(ctx.args[1], 4096)
+            .map_err(|_| AbiError::Other("EFAULT"))?;
+        let raw = core::str::from_utf8(&pb).unwrap_or("");
+        if raw.is_empty() {
+            return Ok((-2_i64) as u64); // -ENOENT
+        }
+        path_raw_owned = if raw.starts_with('/') || dirfd == AT_FDCWD {
+            alloc::string::String::from(raw)
+        } else {
+            if dirfd < 0 || ctx.process.fds.get(dirfd as usize).is_none() {
+                return Ok((-9_i64) as u64); // -EBADF
+            }
+            let base = ctx.process.fds.path_of(dirfd as usize).ok_or(AbiError::Other("ENOTDIR"))?;
+            let base_str = core::str::from_utf8(base).unwrap_or("/");
+            if !crate::fs::vfs::VFS.read().is_dir(base_str) {
+                return Ok((-20_i64) as u64); // -ENOTDIR
+            }
+            crate::fs::resolve_path(base, base.len(), raw)
+        };
+        path_str = path_raw_owned.as_str();
+    }
+
+    // Same FHS→FAT map as execve.
+    let path_mapped;
+    let final_path: &str = if let Some(rest) = path_str
+        .strip_prefix("/usr/")
+        .or_else(|| path_str.strip_prefix("/etc/"))
+        .or_else(|| path_str.strip_prefix("/var/"))
+    {
+        let prefix = &path_str[1..5];
+        path_mapped = alloc::format!("/fat/{}{}", prefix, rest);
+        path_mapped.as_str()
+    } else {
+        path_str
+    };
+
+    // Capability checks mirror sys_execve.
+    if !ctx
+        .process
+        .capabilities
+        .has_permission(ResourceKind::ProcessCreate, false, false)
+        || !ctx
+            .process
+            .capabilities
+            .has_permission(ResourceKind::File, false, false)
+    {
+        return Ok((-1_i64) as u64); // -EPERM
+    }
+
+    exec_common(ctx, final_path, final_path.as_bytes(), ctx.args[2], ctx.args[3])
 }
 
 /// sys_sendmsg(sockfd, msg, flags) → bytes sent

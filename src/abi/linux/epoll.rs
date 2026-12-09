@@ -136,7 +136,7 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_EPOLL_CREATE1 => Some(create1(ctx)),
         nr::SYS_EPOLL_CTL => Some(ctl(ctx)),
         nr::SYS_EPOLL_WAIT => Some(wait(ctx)),
-        nr::SYS_EPOLL_PWAIT => Some(pwait(ctx)),
+        nr::SYS_EPOLL_PWAIT | nr::SYS_EPOLL_PWAIT2 => Some(pwait(ctx)),
         _ => None,
     }
 }
@@ -372,7 +372,13 @@ fn pwait(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     let maxevents = arg_i32(ctx.args[2]);
     let timeout_ms = arg_i32(ctx.args[3]);
     let sigmask_ptr = ctx.args[4];
-    let sigsetsize = ctx.args[5];
+    // epoll_pwait has 5 args (sigsetsize is fixed at 8); epoll_pwait2 adds a
+    // 6th sigsetsize argument.
+    let sigsetsize = if ctx.number == nr::SYS_EPOLL_PWAIT2 {
+        arg_i32(ctx.args[5])
+    } else {
+        8
+    };
 
     if maxevents <= 0 {
         return err(errno::EINVAL);

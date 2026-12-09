@@ -9,6 +9,7 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_TIME => super::sys_time(ctx),
         nr::SYS_CLOCK_GETTIME => super::sys_clock_gettime(ctx),
         nr::SYS_CLOCK_GETRES => super::sys_clock_getres(ctx),
+        nr::SYS_CLOCK_NANOSLEEP => super::sys_clock_nanosleep(ctx),
         nr::SYS_ALARM => super::sys_alarm(ctx),
         nr::SYS_GETITIMER => super::sys_getitimer(ctx),
         nr::SYS_SETITIMER => super::sys_setitimer(ctx),
