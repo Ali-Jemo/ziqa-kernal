@@ -84,10 +84,23 @@ struct SleepEntry {
     wake_tick: u64,
 }
 
+/// A pending per-process interval timer (ITIMER_REAL only).
+#[derive(Clone, Copy)]
+struct ItimerEntry {
+    pid: Pid,
+    /// Tick at which SIGALRM fires; 0 = disarmed.
+    next: u64,
+    /// Reload interval in ticks; 0 = one-shot.
+    interval: u64,
+}
+
+const MAX_ITIMERS: usize = 64;
+
 pub struct Timer {
     ticks: u64,
     sleepers: [Option<SleepEntry>; MAX_SLEEPERS],
     sleeper_count: usize,
+    itimers: [Option<ItimerEntry>; MAX_ITIMERS],
 }
 
 impl Timer {
@@ -97,6 +110,7 @@ impl Timer {
             ticks: 0,
             sleepers: [NONE; MAX_SLEEPERS],
             sleeper_count: 0,
+            itimers: [None; MAX_ITIMERS],
         }
     }
 
@@ -107,12 +121,16 @@ impl Timer {
             *slot = None;
         }
         self.sleeper_count = 0;
+        for slot in self.itimers.iter_mut() {
+            *slot = None;
+        }
     }
 
     /// Called from the timer ISR (every tick)
     pub fn tick(&mut self) {
         self.ticks += 1;
         self.wake_sleepers();
+        self.fire_itimers();
     }
 
     pub fn ticks(&self) -> u64 {
@@ -198,6 +216,78 @@ impl Timer {
             }
         }
     }
+
+    /// Fire due ITIMER_REAL entries: send SIGALRM, reload or retire.
+    fn fire_itimers(&mut self) {
+        let now = self.ticks;
+        for slot in self.itimers.iter_mut() {
+            let Some(entry) = slot.as_mut() else { continue };
+            if entry.next == 0 || now < entry.next {
+                continue;
+            }
+            let pid = entry.pid;
+            if entry.interval == 0 {
+                *slot = None;
+            } else {
+                entry.next = now.saturating_add(entry.interval);
+            }
+            crate::process::scheduler::SCHEDULER
+                .send_signal(pid, crate::process::signal::sig::SIGALRM);
+        }
+    }
+
+    /// Arm/disarm ITIMER_REAL for `pid`. Returns the previous (value, interval)
+    /// in milliseconds. Value 0 disarms.
+    pub fn set_itimer_real(&mut self, pid: Pid, value_ms: u64, interval_ms: u64) -> (u64, u64) {
+        let ms_to_ticks = |ms: u64| (ms + MS_PER_TICK - 1) / MS_PER_TICK;
+        let mut prev = (0u64, 0u64);
+        let mut free_slot = false;
+        for slot in self.itimers.iter_mut() {
+            match slot {
+                Some(entry) if entry.pid == pid => {
+                    prev = (
+                        entry.next.saturating_sub(self.ticks) * MS_PER_TICK,
+                        entry.interval * MS_PER_TICK,
+                    );
+                    if value_ms == 0 {
+                        *slot = None;
+                    } else {
+                        entry.next = self.ticks + ms_to_ticks(value_ms).max(1);
+                        entry.interval = ms_to_ticks(interval_ms);
+                    }
+                    return prev;
+                }
+                None => free_slot = true,
+                _ => {}
+            }
+        }
+        if value_ms != 0 && free_slot {
+            for slot in self.itimers.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(ItimerEntry {
+                        pid,
+                        next: self.ticks + ms_to_ticks(value_ms).max(1),
+                        interval: ms_to_ticks(interval_ms),
+                    });
+                    break;
+                }
+            }
+        }
+        prev
+    }
+
+    /// Remaining time for `pid`'s ITIMER_REAL as (value_ms, interval_ms).
+    pub fn get_itimer_real(&self, pid: Pid) -> (u64, u64) {
+        for entry in self.itimers.iter().flatten() {
+            if entry.pid == pid {
+                return (
+                    entry.next.saturating_sub(self.ticks) * MS_PER_TICK,
+                    entry.interval * MS_PER_TICK,
+                );
+            }
+        }
+        (0, 0)
+    }
 }
 
 pub static TIMER: Mutex<Timer> = Mutex::new(Timer::new());
@@ -216,6 +306,18 @@ pub fn uptime_ticks() -> u64 {
 pub fn uptime_ms() -> u64 {
     x86_64::instructions::interrupts::without_interrupts(|| TIMER.lock().uptime_ms())
 }
+/// Arm/disarm ITIMER_REAL for a process. Returns previous (value_ms, interval_ms).
+pub fn set_itimer_real(pid: Pid, value_ms: u64, interval_ms: u64) -> (u64, u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        TIMER.lock().set_itimer_real(pid, value_ms, interval_ms)
+    })
+}
+
+/// Remaining ITIMER_REAL for a process as (value_ms, interval_ms).
+pub fn get_itimer_real(pid: Pid) -> (u64, u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| TIMER.lock().get_itimer_real(pid))
+}
+
 
 /// Block a process for `ms` milliseconds
 pub fn sleep_ms(pid: Pid, ms: u64) {

@@ -115,7 +115,7 @@ pub extern "C" fn pf_shim(regs: *const u64, errcode_ptr: *const u64) {
         };
         let frame: InterruptStackFrame = core::mem::transmute(fval);
         let errc = PageFaultErrorCode::from_bits_truncate(err);
-        pf_body(&frame, errc);
+        pf_body(&frame, errc, errcode_ptr.add(1) as *mut u64);
     }
 }
 
@@ -548,14 +548,37 @@ extern "x86-interrupt" fn page_fault_handler(
     frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
-    pf_body(&frame, error_code);
+    pf_body(&frame, error_code, core::ptr::null_mut());
 }
 
 /// Shared page-fault body. Called by the IDT `extern "x86-interrupt"` wrapper
 /// above AND by `pf_shim` (the register-dumping entry that runs first on #PF).
-fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
+fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode, rip_slot: *mut u64) {
     use x86_64::registers::control::Cr2;
     let fault_addr = Cr2::read();
+
+    // Stack growth needs a mutable Process; the read-only fast path below
+    // never mutates. Only a user-mode write fault can grow the stack.
+    let is_user = is_user_frame(frame);
+    let is_write_fault = (error_code.bits() & 2) != 0;
+    let is_present = (error_code.bits() & 1) != 0;
+    if is_user && is_write_fault && !is_present {
+        let grown = crate::process::scheduler::with_current_task_mut(|proc| {
+            proc.grow_stack_to(fault_addr).map(|flags| (flags, proc.page_table_frame))
+        })
+        .flatten();
+        if let Some((flags, pt)) = grown {
+            let page_flags = crate::memory::paging::region_flags_to_page_flags(&flags);
+            if crate::memory::paging::demand_page_for_root(
+                pt,
+                fault_addr.align_down(4096u64),
+                page_flags,
+                None,
+            ) {
+                return;
+            }
+        }
+    }
 
     let handle_fault_for = |proc: &crate::process::Process| -> bool {
         // Bit 1 in page-fault error code = write access
@@ -812,6 +835,13 @@ fn pf_body(frame: &InterruptStackFrame, error_code: PageFaultErrorCode) {
         terminate_current_user_process(-11);
     }
 
+    if !rip_slot.is_null() {
+        if let Some(fixup) = crate::memory::uaccess_fixup_for(frame.instruction_pointer.as_u64())
+        {
+            unsafe { *rip_slot = fixup };
+            return;
+        }
+    }
     let cr3 = x86_64::registers::control::Cr3::read()
         .0
         .start_address()
@@ -1030,6 +1060,7 @@ extern "x86-interrupt" fn syscall_handler(_frame: InterruptStackFrame) {
             crate::process::ProcessState::Exited(_) | crate::process::ProcessState::Canceled
         ) {
             proc.clear_child_tid_on_exit();
+            proc.release_robust_list_on_exit();
             Some(proc.pid)
         } else {
             None
@@ -1091,6 +1122,10 @@ extern "x86-interrupt" fn generic_interrupt_handler(frame: InterruptStackFrame) 
     };
 
     if let Some(v) = vector {
+        if crate::drivers::irqs::dispatch(v, &frame) {
+            send_eoi(v);
+            return;
+        }
         crate::println!(
             "UNHANDLED INTERRUPT: vector {} at rip={:?}",
             v,

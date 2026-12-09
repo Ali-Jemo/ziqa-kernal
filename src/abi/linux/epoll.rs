@@ -613,6 +613,31 @@ fn readiness_at(fd: usize, target: FdTarget, proc: &Process) -> u32 {
             }
             return mask;
         }
+        // inotify: readable only while events are queued (the always-ready
+        // scheme default would make an event loop spin on an empty queue).
+        if let Some(id) = proc.fds.scheme_id_of(fd, b"inotify:") {
+            return if crate::scheme::inotify::has_events(id) {
+                EPOLLIN
+            } else {
+                0
+            };
+        }
+        // snd: must not fall through to the always-ready scheme default, or
+        // epoll_wait spins while the ring is empty.
+        if let Some(id) = proc.fds.scheme_id_of(fd, b"snd:") {
+            let m = crate::scheme::snd::poll_mask(id).unwrap_or(0);
+            let mut mask = 0;
+            if m & 0x1 != 0 {
+                mask |= EPOLLIN;
+            }
+            if m & 0x4 != 0 {
+                mask |= EPOLLOUT;
+            }
+            if m & 0x8 != 0 {
+                mask |= EPOLLERR | EPOLLIN;
+            }
+            return mask;
+        }
     }
     #[cfg(feature = "net")]
     {

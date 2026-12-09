@@ -6,7 +6,7 @@
 //! initialization and ABI plugin registration. Runtime demos remain in
 //! `main.rs`; subsystem implementations remain under their owning modules.
 
-use crate::{BOOT_INFO, abi, arch, drivers, memory, process};
+use crate::{abi, arch, drivers, memory, process, BOOT_INFO};
 use alloc::boxed::Box;
 
 /// Initialize hardware, memory, scheduler, and core registries needed before

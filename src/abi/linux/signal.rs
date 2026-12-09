@@ -118,5 +118,7 @@ fn sys_rt_sigreturn(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     // the frame's restored RAX keeps it intact; returning 0 would clobber the
     // interrupted context's RAX (the syscall number for syscall-interrupted
     // deliveries) with zero.
+    // Returning to the interrupted context leaves the alt stack.
+    ctx.process.signals.on_altstack = false;
     Ok(frame.cpu_state.rax)
 }

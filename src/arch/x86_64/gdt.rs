@@ -93,6 +93,7 @@ fn cpu_index() -> usize {
 pub fn user_code_selector() -> SegmentSelector {
     unsafe { (*(&raw const CPU_ARCH[0])).ucode }
 }
+
 pub fn user_data_selector() -> SegmentSelector {
     unsafe { (*(&raw const CPU_ARCH[0])).udata }
 }

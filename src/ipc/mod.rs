@@ -131,6 +131,15 @@ impl Channel {
         Ok(msg)
     }
 
+    /// Inspect the oldest queued message without consuming it (`tee`).
+    pub fn peek(&self) -> Result<Message, IpcError> {
+        let inner = self.inner.lock();
+        if inner.head == inner.tail {
+            return Err(IpcError::Empty);
+        }
+        inner.ring[inner.tail].clone().ok_or(IpcError::Empty)
+    }
+
     /// Non-destructive emptiness check for poll(2).
     pub fn is_empty(&self) -> bool {
         let inner = self.inner.lock();
@@ -223,6 +232,12 @@ pub fn send(channel_id: u32, sender: Pid, data: &[u8]) -> Result<(), IpcError> {
 pub fn recv(channel_id: u32) -> Result<Message, IpcError> {
     let chan = IPC.read().get(channel_id).ok_or(IpcError::InvalidChannel)?;
     chan.recv()
+}
+
+/// Peek at the oldest queued pipe message without consuming it.
+pub fn peek(channel_id: u32) -> Result<Message, IpcError> {
+    let chan = IPC.read().get(channel_id).ok_or(IpcError::InvalidChannel)?;
+    chan.peek()
 }
 
 /// Blocking pipe read helper: returns `Ok(msg)`, `Ok(None)` for EOF, or

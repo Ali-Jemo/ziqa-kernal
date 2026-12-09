@@ -517,7 +517,8 @@ impl SocketManager {
                 .remote_endpoint()
                 .ok_or("socket: no remote endpoint")?;
             let addr = match remote.addr {
-                IpAddress::Ipv4(ip) => ip.0,
+                IpAddress::Ipv4(ip) => ip.octets(),
+                IpAddress::Ipv6(_) => return Err("socket: IPv6 unsupported"),
             };
             (addr, remote.port)
         };
@@ -938,7 +939,8 @@ impl SocketManager {
             .map_err(|_| "socket: UDP recv failed")?;
 
         let sender_addr = match meta.endpoint.addr {
-            IpAddress::Ipv4(ip) => ip.0,
+            IpAddress::Ipv4(ip) => ip.octets(),
+            IpAddress::Ipv6(_) => return Err("socket: IPv6 unsupported"),
         };
         let sender_port = meta.endpoint.port;
 

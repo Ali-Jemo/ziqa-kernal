@@ -3,7 +3,7 @@ use crate::println;
 use crate::process::{AbiKind, Pid, Process};
 use x86_64::VirtAddr;
 
-pub fn run_all() {
+pub fn run_all() -> (u32, u32) {
     println!("[TEST] Running fixed kernel tests...");
     let mut passed = 0u32;
     let mut failed = 0u32;
@@ -1119,4 +1119,5 @@ pub fn run_all() {
         passed,
         passed + failed
     );
+    (passed, failed)
 }

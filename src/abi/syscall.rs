@@ -38,6 +38,9 @@ pub fn abi_error_to_errno(e: &crate::abi::AbiError) -> u64 {
                 errno::ENOMEM
             } else if s.contains("EACCES") {
                 errno::EACCES
+            } else if s.contains("EBADFD") {
+                // Before EBADF: "EBADFD" contains "EBADF".
+                errno::EBADFD
             } else if s.contains("EBADF") {
                 errno::EBADF
             } else if s.contains("EFAULT") {
@@ -76,8 +79,19 @@ pub fn abi_error_to_errno(e: &crate::abi::AbiError) -> u64 {
                 errno::EROFS
             } else if s.contains("EMLINK") {
                 errno::EMLINK
+            } else if s.contains("ESTRPIPE") {
+                // Before EPIPE: "ESTRPIPE" contains "EPIPE".
+                errno::ESTRPIPE
             } else if s.contains("EPIPE") {
                 errno::EPIPE
+            } else if s.contains("EOVERFLOW") {
+                errno::EOVERFLOW
+            } else if s.contains("ENOPROTOOPT") {
+                errno::ENOPROTOOPT
+            } else if s.contains("ENOBUFS") {
+                errno::ENOBUFS
+            } else if s.contains("ETIMEDOUT") {
+                errno::ETIMEDOUT
             } else if s.contains("ENOSYS") {
                 errno::ENOSYS
             } else if s.contains("EAGAIN") {
@@ -264,6 +278,12 @@ pub mod errno {
     pub const EROFS: u64 = 30;
     pub const EMLINK: u64 = 31;
     pub const EPIPE: u64 = 32;
+    pub const EOVERFLOW: u64 = 75;
+    pub const EBADFD: u64 = 77;
+    pub const ESTRPIPE: u64 = 86;
+    pub const ENOPROTOOPT: u64 = 92;
+    pub const ENOBUFS: u64 = 105;
+    pub const ETIMEDOUT: u64 = 110;
     pub const ENOSYS: u64 = 38;
     pub const ENOTEMPTY: u64 = 39;
     pub const EOPNOTSUPP: u64 = 95;
@@ -367,8 +387,9 @@ pub fn dispatch_syscall(
         }
 
         nr::GETPPID => {
-            // We don't track parent PIDs yet; return 1 (init)
-            return Ok(1);
+            // The real parent pid (Process.parent); 0 for the boot process,
+            // which Linux reports as init's childless case.
+            return Ok(ctx.process.parent);
         }
 
         nr::EXIT | nr::EXIT_GROUP => {
@@ -770,7 +791,7 @@ fn ziqa_cap_seek(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
     let offset = ctx.args[1] as i64;
     let whence = ctx.args[2] as i32;
 
-    let desc = match ctx.process.fds.get_mut(fd) {
+    let mut desc = match ctx.process.fds.get_mut(fd) {
         Some(d) => d,
         None => return Ok((-9_i64) as u64), // -EBADF
     };
@@ -1397,12 +1418,12 @@ fn ziqa_cap_read(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
     }
 
     let fd = cap.target as usize;
-    let desc = match ctx.process.fds.get(fd) {
-        Some(d) => d,
+    let target = match ctx.process.fds.get(fd) {
+        Some(d) => d.target,
         None => return Ok(-(errno::EBADF as i64) as u64),
     };
 
-    match desc.target {
+    match target {
         crate::process::FdTarget::Stdin => {
             let rcount = count.min(1024 * 1024);
             let mut buf = alloc::vec![0u8; rcount];
@@ -1442,7 +1463,7 @@ fn ziqa_cap_read(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError> 
                         user.copy_from_slice(&buf[..n])
                             .map_err(|_| crate::abi::AbiError::Other("EFAULT: cap_read"))?;
                     }
-                    if let Some(desc_mut) = ctx.process.fds.get_mut(fd) {
+                    if let Some(mut desc_mut) = ctx.process.fds.get_mut(fd) {
                         desc_mut.offset = offset + n;
                     }
                     klog_syscall("ziqa_cap_read", n as u64);
@@ -1471,12 +1492,12 @@ fn ziqa_cap_write(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError>
     }
 
     let fd = cap.target as usize;
-    let desc = match ctx.process.fds.get(fd) {
-        Some(d) => d,
+    let target = match ctx.process.fds.get(fd) {
+        Some(d) => d.target,
         None => return Ok(-(errno::EBADF as i64) as u64),
     };
 
-    match desc.target {
+    match target {
         crate::process::FdTarget::Stdout | crate::process::FdTarget::Stderr => {
             let wcount = count.min(1024 * 1024);
             let user = UserSliceRo::ro(buf_ptr as u64, wcount)
@@ -1510,7 +1531,7 @@ fn ziqa_cap_write(ctx: &mut SyscallContext) -> Result<u64, crate::abi::AbiError>
                 .write_handle(&handle, &buf, offset)
             {
                 Ok(n) => {
-                    if let Some(desc_mut) = ctx.process.fds.get_mut(fd) {
+                    if let Some(mut desc_mut) = ctx.process.fds.get_mut(fd) {
                         desc_mut.offset = offset + n;
                     }
                     klog_syscall("ziqa_cap_write", n as u64);

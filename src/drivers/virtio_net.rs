@@ -6,8 +6,8 @@
 //!
 //! virtio-net specifics:
 //! - Queue 0 = receive, queue 1 = transmit.
-//! - Legacy devices prepend a 12-byte `virtio_net_hdr` to every packet; we
-//!   zero it (no offloads negotiated).
+//! - Legacy devices prepend a 10-byte `virtio_net_hdr` when mergeable RX
+//!   buffers are not negotiated; we zero it (no offloads negotiated).
 //! - RX buffers are pre-posted at init; TX copies into a pre-allocated staging
 //!   buffer so `transmit` never allocates.
 //! - `io_base` remains the legacy I/O BAR base: `io_base+0x10` is the
@@ -46,7 +46,7 @@ const RX_BUF_LEN: usize = 2048; // room for hdr + a full Ethernet frame
 
 const VRING_DESC_F_WRITE: u16 = 2;
 
-const VIRTIO_NET_HDR_LEN: usize = 12;
+const VIRTIO_NET_HDR_LEN: usize = 10;
 const QUEUE_RX: u16 = 0;
 const QUEUE_TX: u16 = 1;
 const ETH_PAYLOAD_MAX: usize = 1500;
@@ -54,13 +54,13 @@ const ETH_PAYLOAD_MAX: usize = 1500;
 // ── Legacy packed virtqueue layout offsets ────────────────────────────────────
 // desc table : qsize * 16 bytes at offset 0
 // avail ring : 6 + 2*qsize bytes, 2-byte aligned, right after desc table
-// used ring  : 6 + 8*qsize bytes, 4-byte aligned
+// used ring  : 6 + 8*qsize bytes, aligned to a 4096-byte legacy PCI page
 fn avail_off(qsize: usize) -> usize {
     core::mem::size_of::<VirtqDesc>() * qsize
 }
 fn used_off(qsize: usize) -> usize {
     let a = avail_off(qsize) + 6 + 2 * qsize;
-    (a + 3) & !3
+    (a + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 fn queue_bytes(qsize: usize) -> usize {
     (used_off(qsize) + 6 + 8 * qsize + 4095) & !4095
@@ -170,7 +170,7 @@ pub struct VirtioNet {
     rxq: Queue,
     txq: Queue,
     rx_bufs: Vec<RxBuf>,
-    // TX staging: hdr(12)+payload contiguous per slot.
+    // TX staging: legacy header and payload contiguous per slot.
     tx_stage: Vec<(*mut u8, u64, usize)>, // (virt, phys, payload capacity)
     tx_stage_next: usize,
     tx_inflight: usize, // staging slots with an uncompleted TX chain

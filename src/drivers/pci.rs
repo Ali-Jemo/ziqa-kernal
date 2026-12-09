@@ -1,14 +1,14 @@
 extern crate alloc;
 use alloc::vec::Vec;
+use pci_types::{CommandRegister, ConfigRegionAccess, PciAddress, PciHeader};
 use spin::Mutex;
 use x86_64::instructions::port::Port;
-use pci_types::{PciAddress, PciHeader, ConfigRegionAccess, CommandRegister};
 
 pub fn pci_config_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     let addr = 0x8000_0000u32
-        | ((bus  as u32) << 16)
-        | ((dev  as u32) << 11)
-        | ((func as u32) <<  8)
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
         | (offset as u32 & 0xFC);
     unsafe {
         let mut a: Port<u32> = Port::new(0xCF8);
@@ -20,9 +20,9 @@ pub fn pci_config_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
 
 pub fn pci_config_write(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     let addr = 0x8000_0000u32
-        | ((bus  as u32) << 16)
-        | ((dev  as u32) << 11)
-        | ((func as u32) <<  8)
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
         | (offset as u32 & 0xFC);
     unsafe {
         let mut a: Port<u32> = Port::new(0xCF8);
@@ -37,11 +37,22 @@ pub struct PciAccess;
 
 impl ConfigRegionAccess for PciAccess {
     unsafe fn read(&self, address: PciAddress, offset: u16) -> u32 {
-        pci_config_read(address.bus(), address.device(), address.function(), offset as u8)
+        pci_config_read(
+            address.bus(),
+            address.device(),
+            address.function(),
+            offset as u8,
+        )
     }
 
     unsafe fn write(&self, address: PciAddress, offset: u16, value: u32) {
-        pci_config_write(address.bus(), address.device(), address.function(), offset as u8, value)
+        pci_config_write(
+            address.bus(),
+            address.device(),
+            address.function(),
+            offset as u8,
+            value,
+        )
     }
 }
 
@@ -66,11 +77,27 @@ pub struct PciDevice {
 pub static PCI_DEVICES: Mutex<Vec<PciDevice>> = Mutex::new(Vec::new());
 
 pub fn find_device(vendor: u16, device: u16) -> Option<PciDevice> {
-    PCI_DEVICES.lock().iter().find(|d| d.vendor_id == vendor && d.device_id == device).cloned()
+    PCI_DEVICES
+        .lock()
+        .iter()
+        .find(|d| d.vendor_id == vendor && d.device_id == device)
+        .cloned()
 }
 
 pub fn find_by_class(class: u8, subclass: u8) -> Vec<PciDevice> {
-    PCI_DEVICES.lock().iter().filter(|d| d.class == class && d.subclass == subclass).cloned().collect()
+    PCI_DEVICES
+        .lock()
+        .iter()
+        .filter(|d| d.class == class && d.subclass == subclass)
+        .cloned()
+        .collect()
+}
+
+impl PciDevice {
+    /// "bus:dev.func" style name for logs.
+    pub fn name(&self) -> alloc::string::String {
+        alloc::format!("{:02x}:{:02x}.{}", self.bus, self.dev, self.func)
+    }
 }
 
 pub fn enable_bus_mastering(addr: PciAddress) {

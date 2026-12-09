@@ -66,15 +66,37 @@ mod scheme_lock_tests {
     }
 }
 
+/// Wall-clock seconds since the Unix epoch (CMOS RTC).
+fn now_secs() -> u64 {
+    crate::drivers::rtc::now_epoch_secs()
+}
+
 /// A node in the VFS tree
 pub enum VfsNode {
     Directory {
         inode: u64,
+        /// Permission bits (mode & 0o7777) from chmod; 0o755 default.
+        mode: u32,
+        /// Last modification time, Unix seconds.
+        mtime: u64,
         children: BTreeMap<String, Arc<RwLock<VfsNode>>>,
     },
     File {
         inode: u64,
+        /// Permission bits (mode & 0o7777) from chmod; 0o644 default.
+        mode: u32,
+        /// Last modification time, Unix seconds.
+        mtime: u64,
         handle: Arc<Mutex<dyn File + Send>>,
+    },
+    /// Symbolic link: `target` is stored verbatim. Resolution follows it
+    /// unless the caller asked for the link itself (lstat/readlink).
+    Symlink {
+        inode: u64,
+        mode: u32,
+        /// Last modification time, Unix seconds.
+        mtime: u64,
+        target: String,
     },
 }
 
@@ -82,18 +104,50 @@ impl VfsNode {
     pub fn new_dir() -> Self {
         VfsNode::Directory {
             inode: NEXT_VFS_INODE.fetch_add(1, Ordering::Relaxed),
+            mode: 0o755,
+            mtime: now_secs(),
             children: BTreeMap::new(),
         }
     }
 
     pub fn inode(&self) -> u64 {
         match self {
-            VfsNode::Directory { inode, .. } | VfsNode::File { inode, .. } => *inode,
+            VfsNode::Directory { inode, .. }
+            | VfsNode::File { inode, .. }
+            | VfsNode::Symlink { inode, .. } => *inode,
+        }
+    }
+
+    pub fn mtime(&self) -> u64 {
+        match self {
+            VfsNode::Directory { mtime, .. }
+            | VfsNode::File { mtime, .. }
+            | VfsNode::Symlink { mtime, .. } => *mtime,
+        }
+    }
+
+    pub fn set_mtime(&mut self, t: u64) {
+        match self {
+            VfsNode::Directory { mtime, .. }
+            | VfsNode::File { mtime, .. }
+            | VfsNode::Symlink { mtime, .. } => *mtime = t,
+        }
+    }
+
+    pub fn mode(&self) -> u32 {
+        match self {
+            VfsNode::Directory { mode, .. }
+            | VfsNode::File { mode, .. }
+            | VfsNode::Symlink { mode, .. } => *mode,
         }
     }
 
     pub fn is_dir(&self) -> bool {
         matches!(self, VfsNode::Directory { .. })
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        matches!(self, VfsNode::Symlink { .. })
     }
 }
 
@@ -133,42 +187,88 @@ impl Vfs {
 
     /// Resolve a path to a specific node in the tree.
     pub fn resolve_node(&self, path: &str) -> Result<Arc<RwLock<VfsNode>>, AbiError> {
-        let path = path.trim_start_matches('/');
+        self.resolve_node_follow(path, true)
+    }
+
+    /// Resolve without following a final symlink (lstat/readlink/unlink).
+    pub fn resolve_node_no_follow(&self, path: &str) -> Result<Arc<RwLock<VfsNode>>, AbiError> {
+        self.resolve_node_follow(path, false)
+    }
+
+    fn resolve_node_follow(
+        &self,
+        path: &str,
+        follow_final: bool,
+    ) -> Result<Arc<RwLock<VfsNode>>, AbiError> {
+        let mut path_owned = alloc::string::String::from(path.trim_start_matches('/'));
         let root = self.get_root();
-        if path.is_empty() {
+        if path_owned.is_empty() {
             return Ok(root);
         }
-
-        let mut current = root;
-        for part in path.split('/') {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-
-            let next = {
-                let guard = current.read();
-                match &*guard {
-                    // FAT LFNs preserve creator case while short names are
-                    // lowercased on mount; exact BTreeMap lookup then misses
-                    // "/fat/UL-TEST.CMD" vs "ul-test.cmd". Match ignore-case.
-                    VfsNode::Directory { children, .. } => {
-                        children.get(part).cloned().or_else(|| {
-                            children
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(part))
-                                .map(|(_, v)| v.clone())
-                        })
-                    }
-                    VfsNode::File { .. } => return Err(AbiError::Other("ENOTDIR")),
+        // Bounded symlink expansion; ELOOP past the limit like Linux (40).
+        for _ in 0..40 {
+            let mut current = root.clone();
+            let parts: Vec<&str> = path_owned.split('/').filter(|p| !p.is_empty()).collect();
+            let mut followed: Option<alloc::string::String> = None;
+            for (idx, part) in parts.iter().enumerate() {
+                if *part == "." {
+                    continue;
                 }
-            };
-
-            match next {
-                Some(n) => current = n,
-                None => return Err(AbiError::Other("ENOENT")),
+                let next = {
+                    let guard = current.read();
+                    match &*guard {
+                        // FAT LFNs preserve creator case while short names are
+                        // lowercased on mount; exact BTreeMap lookup then misses
+                        // "/fat/UL-TEST.CMD" vs "ul-test.cmd". Match ignore-case.
+                        VfsNode::Directory { children, .. } => {
+                            children.get(*part).cloned().or_else(|| {
+                                children
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(part))
+                                    .map(|(_, v)| v.clone())
+                            })
+                        }
+                        VfsNode::Symlink { .. } => return Err(AbiError::Other("ENOTDIR")),
+                        VfsNode::File { .. } => return Err(AbiError::Other("ENOTDIR")),
+                    }
+                };
+                let Some(n) = next else {
+                    return Err(AbiError::Other("ENOENT"));
+                };
+                let is_last = idx + 1 == parts.len();
+                let target = n.read();
+                if let VfsNode::Symlink { target: t, .. } = &*target {
+                    if !is_last || follow_final {
+                        let rest: alloc::string::String = parts[idx + 1..].join("/");
+                        let mut expanded = alloc::string::String::new();
+                        if t.starts_with('/') {
+                            expanded.push_str(t.trim_start_matches('/'));
+                        } else {
+                            // Relative: keep the already-resolved prefix.
+                            let prefix: Vec<&str> = parts[..idx].iter().copied().collect();
+                            expanded.push_str(&prefix.join("/"));
+                            if !expanded.is_empty() {
+                                expanded.push('/');
+                            }
+                            expanded.push_str(t);
+                        }
+                        if !rest.is_empty() {
+                            expanded.push('/');
+                            expanded.push_str(&rest);
+                        }
+                        followed = Some(expanded);
+                        break;
+                    }
+                }
+                drop(target);
+                current = n;
+            }
+            match followed {
+                Some(p) => path_owned = p,
+                None => return Ok(current),
             }
         }
-        Ok(current)
+        Err(AbiError::Other("ELOOP"))
     }
 
     /// Helper to find parent node and leaf name.
@@ -202,6 +302,8 @@ impl Vfs {
                         if is_last {
                             let node = Arc::new(RwLock::new(VfsNode::File {
                                 inode: NEXT_VFS_INODE.fetch_add(1, Ordering::Relaxed),
+                                mode: 0o644,
+                                mtime: now_secs(),
                                 handle: file.clone(),
                             }));
                             children.insert(part.to_string(), node.clone());
@@ -216,7 +318,7 @@ impl Vfs {
                             children.get(*part).cloned()
                         }
                     }
-                    VfsNode::File { .. } => return,
+                    VfsNode::File { .. } | VfsNode::Symlink { .. } => return,
                 }
             };
 
@@ -250,7 +352,7 @@ impl Vfs {
         let guard = node.read();
         match &*guard {
             VfsNode::File { handle, .. } => handle.lock().read(buf, offset),
-            VfsNode::Directory { .. } => Err(AbiError::Other("EISDIR")),
+            VfsNode::Directory { .. } | VfsNode::Symlink { .. } => Err(AbiError::Other("EISDIR")),
         }
     }
 
@@ -293,16 +395,29 @@ impl Vfs {
     /// Write to a file without capability checks (kernel-internal use)
     pub fn write_raw(&self, path: &str, buf: &[u8], offset: usize) -> Result<usize, AbiError> {
         let node = self.resolve_node(path)?;
-        let guard = node.read();
-        match &*guard {
-            VfsNode::File { handle, .. } => handle.lock().write(buf, offset),
-            VfsNode::Directory { .. } => Err(AbiError::Other("EISDIR")),
+        let res = {
+            let guard = node.read();
+            match &*guard {
+                VfsNode::File { handle, .. } => handle.lock().write(buf, offset),
+                VfsNode::Directory { .. } | VfsNode::Symlink { .. } => {
+                    Err(AbiError::Other("EISDIR"))
+                }
+            }
+        };
+        if res.is_ok() {
+            node.write().set_mtime(now_secs());
+            crate::scheme::inotify::notify(path, 0x2); // IN_MODIFY
         }
+        res
     }
 
-    /// Check if a path exists in the VFS
+    /// Check if a path exists: VFS tree, or a path the proc scheme serves
+    /// (/proc is a scheme-backed namespace, not a VFS subtree).
     pub fn exists(&self, path: &str) -> bool {
-        self.resolve_node(path).is_ok()
+        if self.resolve_node(path).is_ok() {
+            return true;
+        }
+        crate::scheme::proc_path_exists(path)
     }
 
     /// List all registered file paths (Recursive traversal)
@@ -326,7 +441,7 @@ impl Vfs {
                     self.list_recursive(child, &path, out);
                 }
             }
-            VfsNode::File { .. } => {}
+            VfsNode::File { .. } | VfsNode::Symlink { .. } => {}
         }
     }
 
@@ -366,6 +481,7 @@ impl Vfs {
 
         use crate::fs::ramfs::RamFile;
         self.mount(path, Arc::new(Mutex::new(RamFile::new())));
+        crate::scheme::inotify::notify(path, 0x100); // IN_CREATE
         Ok(())
     }
 
@@ -376,6 +492,7 @@ impl Vfs {
         match &*guard {
             VfsNode::Directory { .. } => Some(crate::fs::FileType::Directory),
             VfsNode::File { handle, .. } => Some(handle.lock().file_type()),
+            VfsNode::Symlink { .. } => Some(crate::fs::FileType::Symlink),
         }
     }
 
@@ -385,15 +502,40 @@ impl Vfs {
         let guard = node.read();
         match &*guard {
             VfsNode::File { handle, .. } => Some(handle.lock().size()),
+            VfsNode::Symlink { target, .. } => Some(target.len()),
             VfsNode::Directory { .. } => None,
         }
+    }
+
+    /// Inode number and file type for stat(2), following symlinks.
+    pub fn inode_and_kind(&self, path: &str) -> Option<(u64, u32)> {
+        let node = self.resolve_node(path).ok()?;
+        let guard = node.read();
+        let kind = match &*guard {
+            VfsNode::Directory { .. } => 0o040000,
+            VfsNode::Symlink { .. } => 0o120000,
+            VfsNode::File { .. } => 0o100000,
+        };
+        Some((guard.inode(), kind))
+    }
+
+    /// Inode number and file type without following the final symlink (lstat).
+    pub fn inode_and_kind_no_follow(&self, path: &str) -> Option<(u64, u32)> {
+        let node = self.resolve_node_no_follow(path).ok()?;
+        let guard = node.read();
+        let kind = match &*guard {
+            VfsNode::Directory { .. } => 0o040000,
+            VfsNode::Symlink { .. } => 0o120000,
+            VfsNode::File { .. } => 0o100000,
+        };
+        Some((guard.inode(), kind))
     }
 
     /// Check if a path is a directory
     pub fn is_dir(&self, path: &str) -> bool {
         match self.resolve_node(path) {
             Ok(node) => node.read().is_dir(),
-            Err(_) => false,
+            Err(_) => crate::scheme::proc_is_dir(path),
         }
     }
 
@@ -417,7 +559,7 @@ impl Vfs {
                     .map(|name| alloc::format!("{}/{}", prefix, name))
                     .collect()
             }
-            VfsNode::File { .. } => Vec::new(),
+            VfsNode::File { .. } | VfsNode::Symlink { .. } => Vec::new(),
         }
     }
 
@@ -448,12 +590,42 @@ impl Vfs {
         match &mut *guard {
             VfsNode::Directory { children, .. } => {
                 if children.remove(&leaf).is_some() {
+                    crate::scheme::inotify::notify(path, 0x200); // IN_DELETE
                     Ok(())
                 } else {
                     Err(AbiError::Other("File not found"))
                 }
             }
-            VfsNode::File { .. } => Err(AbiError::Other("Parent is not a directory")),
+            VfsNode::File { .. } | VfsNode::Symlink { .. } => Err(AbiError::Other("Parent is not a directory")),
+        }
+    }
+
+    /// Create a hard link: `new_path` names the same node as `old_path`.
+    pub fn link(&mut self, old: &str, new: &str) -> Result<(), AbiError> {
+        if self.exists(new) {
+            return Err(AbiError::Other("EEXIST"));
+        }
+        if old.starts_with("/fat/") || new.starts_with("/fat/")
+            || old.starts_with("/disk/") || new.starts_with("/disk/")
+        {
+            // On-disk filesystems have no shared-inode link path here; a VFS
+            // alias would vanish on reboot and diverge from the disk.
+            return Err(AbiError::Other("EXDEV"));
+        }
+        let node = self.resolve_node(old)?;
+        if node.read().is_dir() {
+            return Err(AbiError::Other("EPERM"));
+        }
+        let (parent, leaf) = self.resolve_parent(new)?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(AbiError::Other("EINVAL"));
+        }
+        let mut guard = parent.write();
+        if let VfsNode::Directory { children, .. } = &mut *guard {
+            children.insert(leaf, node);
+            Ok(())
+        } else {
+            Err(AbiError::Other("ENOTDIR"))
         }
     }
 
@@ -511,12 +683,14 @@ impl Vfs {
                         .remove(&old_leaf)
                         .ok_or(AbiError::Other("ENOENT"))?;
                 }
-                VfsNode::File { .. } => return Err(AbiError::Other("ENOTDIR")),
+                VfsNode::File { .. } | VfsNode::Symlink { .. } => return Err(AbiError::Other("ENOTDIR")),
             }
         }
         let mut guard = new_parent.write();
         if let VfsNode::Directory { children, .. } = &mut *guard {
             children.insert(new_leaf, node);
+            crate::scheme::inotify::notify(old, 0x40); // IN_MOVED_FROM
+            crate::scheme::inotify::notify(new, 0x80); // IN_MOVED_TO
             Ok(())
         } else {
             Err(AbiError::Other("ENOTDIR"))
@@ -529,7 +703,9 @@ impl Vfs {
         let guard = node.read();
         match &*guard {
             VfsNode::File { handle, .. } => handle.lock().truncate(new_size),
-            VfsNode::Directory { .. } => Err(AbiError::Other("Is a directory")),
+            VfsNode::Directory { .. } | VfsNode::Symlink { .. } => {
+                Err(AbiError::Other("Is a directory"))
+            }
         }
     }
 
@@ -545,7 +721,7 @@ impl Vfs {
             match &*guard {
                 VfsNode::Directory { children, .. } if children.is_empty() => {}
                 VfsNode::Directory { .. } => return Err(AbiError::Other("ENOTEMPTY")),
-                VfsNode::File { .. } => return Err(AbiError::Other("ENOTDIR")),
+                VfsNode::File { .. } | VfsNode::Symlink { .. } => return Err(AbiError::Other("ENOTDIR")),
             }
         }
         if p.starts_with("/disk/") {
@@ -564,7 +740,7 @@ impl Vfs {
                 children.remove(&leaf).ok_or(AbiError::Other("ENOENT"))?;
                 Ok(())
             }
-            VfsNode::File { .. } => Err(AbiError::Other("ENOTDIR")),
+            VfsNode::File { .. } | VfsNode::Symlink { .. } => Err(AbiError::Other("ENOTDIR")),
         }
     }
 
@@ -596,6 +772,7 @@ impl Vfs {
         }
 
         self.mount_dir(p);
+        crate::scheme::inotify::notify(p, 0x4000_0100); // IN_CREATE|IN_ISDIR
         Ok(())
     }
 
@@ -616,12 +793,89 @@ impl Vfs {
                         }
                         children.get(part).cloned()
                     }
-                    VfsNode::File { .. } => return,
+                    VfsNode::File { .. } | VfsNode::Symlink { .. } => return,
                 }
             };
             if let Some(n) = next {
                 current = n;
             }
+        }
+    }
+
+    /// Open a path (either file or scheme) and return a unified VfsHandle.
+
+    /// Permission bits of the node at `path` (0o644/0o755 if never chmod'ed).
+    pub fn mode(&self, path: &str) -> Option<u32> {
+        self.resolve_node(path).ok().map(|n| n.read().mode())
+    }
+
+    /// Change permission bits; -ENOENT style error when the path is absent.
+    pub fn set_mode(&self, path: &str, mode: u32) -> Result<(), AbiError> {
+        let node = self.resolve_node(path)?;
+        let mut guard = node.write();
+        match &mut *guard {
+            VfsNode::Directory { mode: m, .. }
+            | VfsNode::File { mode: m, .. }
+            | VfsNode::Symlink { mode: m, .. } => {
+                *m = mode & 0o7777;
+                Ok(())
+            }
+        }
+    }
+
+    /// Last modification time of `path`, Unix seconds.
+    pub fn mtime(&self, path: &str) -> Option<u64> {
+        let node = self.resolve_node(path).ok()?;
+        Some(node.read().mtime())
+    }
+
+    /// Set the modification time of `path` (utimensat/utimes).
+    pub fn set_mtime(&self, path: &str, t: u64) -> Result<(), AbiError> {
+        let node = self.resolve_node(path)?;
+        node.write().set_mtime(t);
+        Ok(())
+    }
+
+    /// Flush every open file (sync/2). The File trait has no flush hook yet,
+    /// so this is a no-op until a block-backed filesystem needs one.
+    pub fn sync(&self) {
+        // ponytail: nothing to flush while every mount is in-memory.
+    }
+
+    /// Create a symlink at `path` pointing at `target`.
+    pub fn symlink(&mut self, target: &str, path: &str) -> Result<(), AbiError> {
+        if self.exists(path) {
+            return Err(AbiError::Other("EEXIST"));
+        }
+        let (parent, leaf) = self.resolve_parent(path)?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(AbiError::Other("EINVAL"));
+        }
+        if !parent.read().is_dir() {
+            return Err(AbiError::Other("ENOTDIR"));
+        }
+        let node = Arc::new(RwLock::new(VfsNode::Symlink {
+            inode: NEXT_VFS_INODE.fetch_add(1, Ordering::Relaxed),
+            mode: 0o777,
+            mtime: now_secs(),
+            target: alloc::string::String::from(target),
+        }));
+        let mut guard = parent.write();
+        if let VfsNode::Directory { children, .. } = &mut *guard {
+            children.insert(leaf, node);
+            Ok(())
+        } else {
+            Err(AbiError::Other("ENOTDIR"))
+        }
+    }
+
+    /// Target of the symlink at `path` (no follow).
+    pub fn read_link(&self, path: &str) -> Result<alloc::string::String, AbiError> {
+        let node = self.resolve_node_no_follow(path)?;
+        let guard = node.read();
+        match &*guard {
+            VfsNode::Symlink { target, .. } => Ok(target.clone()),
+            _ => Err(AbiError::Other("EINVAL")),
         }
     }
 
@@ -643,7 +897,7 @@ impl Vfs {
         let guard = node.read();
         match &*guard {
             VfsNode::File { handle, .. } => Ok(VfsHandle::File(handle.clone())),
-            VfsNode::Directory { .. } => Err(AbiError::Other("EISDIR")),
+            VfsNode::Directory { .. } | VfsNode::Symlink { .. } => Err(AbiError::Other("EISDIR")),
         }
     }
 
@@ -740,5 +994,23 @@ pub fn drop_scheme_read(name: &str, handle_id: usize, buf: &mut [u8]) -> Result<
     match scheme {
         Some(s) => s.read(handle_id, buf),
         None => Err(AbiError::Other("Scheme not found")),
+    }
+}
+
+#[cfg(test)]
+mod link_test {
+    use super::*;
+    use crate::fs::ramfs::RamFile;
+
+    #[test]
+    fn hard_link_shares_node_and_rejects_duplicates() {
+        let mut vfs = Vfs::new();
+        vfs.init();
+        vfs.mount("/tmp/a", Arc::new(Mutex::new(RamFile::new())));
+        vfs.link("/tmp/a", "/tmp/b").unwrap();
+        assert!(vfs.exists("/tmp/b"));
+        assert_eq!(vfs.inode_and_kind("/tmp/b").unwrap(), vfs.inode_and_kind("/tmp/a").unwrap());
+        assert!(vfs.link("/tmp/a", "/tmp/b").is_err()); // EEXIST
+        assert!(vfs.link("/tmp/a", "/nope/dir/c").is_err()); // ENOENT parent
     }
 }

@@ -277,11 +277,15 @@ global_asm!(
         or  ecx, 0x200              # ensure IF is set
         mov [rsp + 16], rcx         # store sanitized rflags
 
-        # 7. Restore user RIP and RFLAGS from fake frame
-        mov rcx, [rsp]      # rip (overwrites scratch rcx)
-        mov r11, [rsp + 16] # rflags (now sanitized)
+        # 7. SYSRET #GPs in kernel mode if RCX is not canonical-low, and by
+        # then RSP is already the user stack (CVE-2012-0217). Reject that
+        # RIP while the fake frame is still on the kernel stack and iretq.
+        mov rcx, [rsp]
+        mov r11, rcx
+        shr r11, 47
+        jnz .Lsyscall_iret
 
-        # 7. Restore user RSP (switches back to user stack)
+        mov r11, [rsp + 16] # sanitized rflags
         mov rsp, [rsp + 24] # user RSP
 
         # Paranoid: clear XMM registers before returning to user space
@@ -302,9 +306,11 @@ global_asm!(
         pxor xmm14, xmm14
         pxor xmm15, xmm15
 
-        # Return to Ring 3 via sysretq. gs: still points at the kernel PerCpu
-        # area (no swapgs in this kernel), so the next entry finds it intact.
+        # gs: still points at the kernel PerCpu area (no swapgs), so the
+        # next entry finds it intact.
         sysretq
+    .Lsyscall_iret:
+        iretq
     "#
 );
 
@@ -402,10 +408,12 @@ pub fn init_syscalls() {
         lstar.write(syscall_entry as *const () as u64);
     }
 
-    // 4. Configure SFMASK MSR (0xC0000084) to mask flags (IF = 0x200, TF = 0x100, etc.)
+    // 4. SFMASK (0xC0000084). Linux syscall_init: TF|IF|DF|IOPL|NT|AC.
+    // AC (bit 18) must be cleared on entry; otherwise a Ring-3 popfq leaves
+    // SMAP off for the whole handler.
     let mut sfmask = Msr::new(0xC0000084);
     unsafe {
-        sfmask.write(0x25700); // Mask IF, TF, DF, IOPL, AC
+        sfmask.write(0x47700);
     }
 }
 
@@ -547,6 +555,7 @@ pub unsafe extern "C" fn rust_syscall_handler(frame: &mut crate::process::CpuSta
         if is_exited {
             crate::process::scheduler::with_current_task_mut(|proc| {
                 proc.clear_child_tid_on_exit();
+                proc.release_robust_list_on_exit();
             });
             crate::process::scheduler::SCHEDULER.notify_exit(pid);
             // Schedule another process instead of returning to user mode.

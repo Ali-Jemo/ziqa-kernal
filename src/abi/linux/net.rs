@@ -165,47 +165,26 @@ fn sys_connect(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         return Ok((-14_i64) as u64); // -EFAULT
     }
 
-    // AF_UNIX pathname connect: queue on the listener and block until the
-    // server accepts. Returning before pairing would let the client send while
-    // no peer exists, which drops stream data (Wayland's first roundtrip).
+    // AF_UNIX pathname connect: queue on the listener and return. Pairing
+    // happens when the server accepts; bytes written in between are buffered
+    // on tx_buf and drained into the accepted socket (socket.rs accept_unix),
+    // so the first Wayland request is not lost. Blocking here deadlocks a
+    // single-threaded client that connects and then accepts on the same
+    // thread (zdp_demo, and any test doing connect-then-accept).
     if let Some(path) = read_unix_path(addr_ptr, addrlen)? {
-        {
-            let mut socks = SOCKETS.lock();
-            let listener = match socks.find_unix_listener(&path) {
-                Some(l) => l,
-                None => return Ok((-111_i64) as u64), // -ECONNREFUSED
-            };
-            if let Some(le) = socks.get_mut(listener.0, listener.1) {
-                le.pending.push((pid, fd));
-            }
-            // Mark connecting; accept_unix will promote to Connected+paired.
-            if let Some(e) = socks.get_mut(pid, fd) {
-                e.state = SocketState::Created;
-            }
+        let mut socks = SOCKETS.lock();
+        let listener = match socks.find_unix_listener(&path) {
+            Some(l) => l,
+            None => return Ok((-111_i64) as u64), // -ECONNREFUSED
+        };
+        if let Some(le) = socks.get_mut(listener.0, listener.1) {
+            le.pending.push((pid, fd));
         }
-        // Spin/yield until accepted or the socket is closed/timed out.
-        // Weston can spend a long guest-time stretch loading desktop-shell
-        // (dlopen) before returning to epoll; 20s was too short under TCG.
-        // epoll readiness is sampled (no per-fd wakeup), so we must wait.
-        for _ in 0..120_000 {
-            let paired = {
-                let socks = SOCKETS.lock();
-                match socks.get(pid, fd) {
-                    Some(e) if e.state == SocketState::Closed => return Ok((-111_i64) as u64),
-                    Some(e) => e.paired.is_some(),
-                    None => return Ok((-9_i64) as u64),
-                }
-            };
-            if paired {
-                return Ok(0);
-            }
-            crate::timer::sleep_ms(ctx.process.pid, 1);
-            crate::process::scheduler::SCHEDULER.schedule();
-            ctx.process.state = crate::process::ProcessState::Running;
-            ctx.process.timed_out = false;
+        // Mark connecting; accept_unix will promote to Connected+paired.
+        if let Some(e) = socks.get_mut(pid, fd) {
+            e.state = SocketState::Created;
         }
-        // Give up rather than hanging forever if no server accepts.
-        return Ok((-110_i64) as u64); // -ETIMEDOUT
+        return Ok(0);
     }
 
     let raw = read_sockaddr(addr_ptr, addrlen)?;

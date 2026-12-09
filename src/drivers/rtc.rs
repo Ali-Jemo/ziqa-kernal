@@ -2,8 +2,10 @@
 //! Reads are on-demand; QEMU and real hardware both expose the RTC here.
 //! Time is UTC; no timezone database exists in-kernel.
 
+#[cfg(target_os = "none")]
 use x86_64::instructions::port::Port;
 
+#[cfg(target_os = "none")]
 fn cmos_read(reg: u8) -> u8 {
     let mut addr: Port<u8> = Port::new(0x70);
     let mut data: Port<u8> = Port::new(0x71);
@@ -13,12 +15,27 @@ fn cmos_read(reg: u8) -> u8 {
     }
 }
 
+#[cfg(target_os = "none")]
 fn bcd_to_bin(v: u8) -> u8 {
     (v >> 4) * 10 + (v & 0x0F)
 }
 
 /// Seconds since Unix epoch, UTC. Returns 0 on implausible reads.
 pub fn now_epoch_secs() -> u64 {
+    #[cfg(not(target_os = "none"))]
+    {
+        // Host `cargo test` links this crate as a normal Linux process.
+        // `in`/`out` to the CMOS ports are privileged and SIGSEGV there.
+        return 0;
+    }
+    #[cfg(target_os = "none")]
+    {
+        now_epoch_secs_hw()
+    }
+}
+
+#[cfg(target_os = "none")]
+fn now_epoch_secs_hw() -> u64 {
     // Wait out the update-in-progress window (status A bit 7).
     for _ in 0..100_000 {
         if cmos_read(0x0A) & 0x80 == 0 {

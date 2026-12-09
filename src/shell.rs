@@ -1804,6 +1804,20 @@ impl Shell {
         };
         let ok =
             crate::process::scheduler::SCHEDULER.send_signal(crate::process::Pid(pid_val), signum);
+        // A stopped job must observe SIGCONT to leave the stopped state;
+        // the shell tracks that so `jobs`/`fg`/`bg` do not lie.
+        if ok {
+            for job in self.jobs.iter_mut() {
+                if job.pid == crate::process::Pid(pid_val) {
+                    match signum {
+                        crate::process::signal::sig::SIGSTOP
+                        | crate::process::signal::sig::SIGTSTP => job.state = JobState::Stopped,
+                        crate::process::signal::sig::SIGCONT => job.state = JobState::Running,
+                        _ => {}
+                    }
+                }
+            }
+        }
         if ok {
             println!("Sent {}({}) to PID {}", sig_name, signum, pid_val);
         } else {
@@ -3570,14 +3584,22 @@ impl Shell {
 
         let job_state = self.jobs[job_num].state;
         if job_state == JobState::Stopped || job_state == JobState::Running {
-            self.fg_job = Some(job_num);
+            let pid = self.jobs[job_num].pid;
             if job_state == JobState::Stopped {
-                let pid = self.jobs[job_num].pid;
                 crate::process::scheduler::SCHEDULER
                     .send_signal(pid, crate::process::signal::sig::SIGCONT);
             }
             self.jobs[job_num].state = JobState::Running;
-            self.fg_job = None;
+            // Bring the job to the foreground and wait for it, like a shell:
+            // without the wait `fg` returned instantly and the job kept
+            // running in the background under a "foreground" label.
+            crate::println!("foreground: {}", self.jobs[job_num].command);
+            crate::process::scheduler::SCHEDULER.waitpid_blocking(
+                crate::process::Pid(0),
+                pid.0 as i64,
+                0,
+            );
+            self.poll_jobs();
         } else {
             println!("fg: job {} is not in a valid state", job_num + 1);
         }

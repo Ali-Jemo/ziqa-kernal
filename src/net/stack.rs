@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 /// TCP/IP stack powered by smoltcp
 use alloc::vec;
 use alloc::vec::Vec;
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
@@ -28,16 +28,17 @@ pub struct TcpIpStack {
 
 impl TcpIpStack {
     pub fn new() -> Self {
-        let mut device = ZiqaDevice;
+        let mut device = ZiqaDevice::default();
 
         let hw_addr = HardwareAddress::Ethernet(EthernetAddress(super::nic::mac().unwrap_or(MAC)));
         let config = Config::new(hw_addr);
         // Set random/default ports and keep packet buffers simple
         let mut iface = Box::new(Interface::new(config, &mut device, Self::now()));
 
-        // Set IP address
+        // Keep the DHCP-managed address first and add 127.0.0.1 for loopback.
         iface.update_ip_addrs(|addrs| {
             addrs.push(IpCidr::new(IpAddress::Ipv4(IP_ADDR), 24)).ok();
+            addrs.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8)).ok();
         });
 
         // Set default gateway
@@ -75,7 +76,7 @@ impl TcpIpStack {
             .iface
             .poll(timestamp, &mut self.device, &mut *self.sockets);
         self.poll_dhcp();
-        changed
+        matches!(changed, PollResult::SocketStateChanged)
     }
 
     fn poll_dhcp(&mut self) {
@@ -138,10 +139,7 @@ impl TcpIpStack {
     }
 
     pub fn ip_addr(&self) -> Ipv4Address {
-        match self.iface.ipv4_addr().map(|cidr| cidr.into_address()) {
-            Some(IpAddress::Ipv4(addr)) => addr,
-            _ => IP_ADDR,
-        }
+        self.iface.ipv4_addr().unwrap_or(IP_ADDR)
     }
 
     pub fn gateway(&self) -> Ipv4Address {

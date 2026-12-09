@@ -351,7 +351,7 @@ impl Scheduler {
         // libc probes do not grow past a 256 KiB window.
         const SPAWN_STACK_SIZE: u64 = 8 * 1024 * 1024;
         let stack_start = stack.as_u64().saturating_sub(SPAWN_STACK_SIZE);
-        proc.add_region(Vma::from(crate::memory::MemoryRegion {
+        let mut stack_vma = Vma::from(crate::memory::MemoryRegion {
             start: VirtAddr::new(stack_start),
             size: SPAWN_STACK_SIZE as usize,
             flags: crate::memory::paging::MemoryRegionFlags::read_write(),
@@ -360,7 +360,10 @@ impl Scheduler {
             file_offset: 0,
             file_size: 0,
             bco_hook: None,
-        }));
+        });
+        // The main stack grows down on fault (up to RLIMIT_STACK), like Linux.
+        stack_vma.grows_down = true;
+        proc.add_region(stack_vma);
 
         // Temporarily take binary_data to avoid borrow conflict with &mut proc
         let binary = core::mem::take(&mut proc.binary_data);
@@ -574,47 +577,129 @@ impl Scheduler {
         }
     }
 
-    pub fn ptrace_read_mem(&self, pid: Pid, _addr: u64, _buf: &mut [u8]) -> bool {
+    /// Copy `buf.len()` bytes out of process `pid`'s address space at `addr`.
+    ///
+    /// Walks the target's own page table (no CR3 switch), so it is safe while
+    /// other CPUs run: the target lock is only held to read its L4 frame and
+    /// VMA list. Pages are demand-faulted first when the VMA allows it.
+    pub fn ptrace_read_mem(&self, pid: Pid, addr: u64, buf: &mut [u8]) -> bool {
         let proc_arc = match self.get_process(pid) {
             Some(p) => p,
             None => return false,
         };
-        let proc = proc_arc.lock();
-        let _target_frame = match proc.page_table_frame {
-            Some(f) => f,
-            None => return false, // Cannot access shared kernel table via ptrace
-        };
-
-        // TODO: Implement multi-arch safe ptrace memory access
-        // x86_64 implementation was:
-        /*
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let old_cr3 = Cr3::read();
-            unsafe { Cr3::write(target_frame, Cr3Flags::empty()); }
-
-            let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, buf.len()) };
-            buf.copy_from_slice(slice);
-
-            unsafe { Cr3::write(old_cr3.0, old_cr3.1); }
-        });
-        */
-        false
+        let mut proc = proc_arc.lock();
+        self.access_process_mem(&mut proc, addr, buf, false).is_ok()
     }
 
-    pub fn ptrace_write_mem(&self, pid: Pid, _addr: u64, _buf: &[u8]) -> bool {
+    /// Copy `buf` into process `pid`'s address space at `addr` (see above).
+    pub fn ptrace_write_mem(&self, pid: Pid, addr: u64, buf: &[u8]) -> bool {
         let proc_arc = match self.get_process(pid) {
             Some(p) => p,
             None => return false,
         };
-        let mut _proc = proc_arc.lock();
-        let _target_frame = match _proc.page_table_frame {
-            Some(f) => f,
-            None => return false, // Cannot access shared kernel table via ptrace
-        };
-
-        // TODO: Implement multi-arch safe ptrace memory access
-        false
+        let mut proc = proc_arc.lock();
+        self.access_process_mem(&mut proc, addr, &mut buf.to_vec(), true).is_ok()
     }
+
+    /// `access_process_mem` addressed by pid: the process_vm_readv/writev and
+    /// ptrace entry point. Resolves the target under the process table lock.
+    pub fn access_process_mem_by_pid(
+        &self,
+        pid: Pid,
+        addr: u64,
+        buf: &mut [u8],
+        write: bool,
+    ) -> Result<usize, crate::abi::AbiError> {
+        let proc_arc = self
+            .get_process(pid)
+            .ok_or(crate::abi::AbiError::Other("ESRCH"))?;
+        let mut proc = proc_arc.lock();
+        self.access_process_mem(&mut proc, addr, buf, write)
+    }
+
+    /// Shared engine for ptrace PEEK/POKE and process_vm_readv/writev.
+    ///
+    /// Validates the whole range against the target's VMAs (read: any mapped
+    /// VMA, write: a writable one), then copies page by page through the
+    /// target's page table. Returns the number of bytes copied.
+    pub(crate) fn access_process_mem(
+        &self,
+        proc: &mut crate::process::Process,
+        addr: u64,
+        buf: &mut [u8],
+        write: bool,
+    ) -> Result<usize, crate::abi::AbiError> {
+        use crate::abi::AbiError;
+        use crate::memory::paging;
+
+        let len = buf.len();
+        let end = addr.checked_add(len as u64).ok_or(AbiError::OutOfBounds)?;
+        if end > crate::memory::USER_ADDR_MAX {
+            return Err(AbiError::OutOfBounds);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        // Whole range must live in one target VMA, like verify_user_region.
+        let vma = proc
+            .vmas
+            .iter()
+            .find(|v| addr >= v.start.as_u64() && end <= v.end.as_u64())
+            .ok_or(AbiError::OutOfBounds)?;
+        if write && !vma.flags.writable {
+            return Err(AbiError::PermissionDenied);
+        }
+        let vma_flags = paging::region_flags_to_page_flags(&vma.flags);
+        let root = proc.page_table_frame;
+
+        let mut done = 0usize;
+        while done < len {
+            let cur = addr + done as u64;
+            let page = cur & !0xFFF;
+            let chunk = ((0x1000 - (cur & 0xFFF)) as usize).min(len - done);
+
+            // Walk the target's own table only: without a per-process root the
+            // mapping would be checked/created in the caller's space.
+            let base = root.unwrap_or_else(|| x86_64::registers::control::Cr3::read().0);
+            if paging::get_leaf_entry_mut_in(base, x86_64::VirtAddr::new(page)).is_none() {
+                // Not yet faulted in: demand-page it using the VMA's flags.
+                if !paging::demand_page_for_root(
+                    Some(base),
+                    x86_64::VirtAddr::new(page),
+                    vma_flags,
+                    None,
+                ) {
+                    break;
+                }
+                // Flush now, while the target's tables are ours to read:
+                // demand_page_for_root only invalidates this CPU's TLB.
+                x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(page));
+            }
+
+            let paddr = match paging::get_phys_frame(base, x86_64::VirtAddr::new(cur)) {
+                Some(f) => f.start_address() + (cur & 0xFFF),
+                None => break,
+            };
+            let dst = (paging::phys_offset() + paddr.as_u64()).as_mut_ptr::<u8>();
+            // SAFETY: `dst` is a kernel-visible alias of a page the target VMA
+            // owns; STAC lets the copy touch user pages under SMAP.
+            unsafe {
+                crate::arch::x86_64::cpu_features::with_user_access(|| {
+                    if write {
+                        core::ptr::copy_nonoverlapping(buf[done..].as_ptr(), dst, chunk);
+                    } else {
+                        core::ptr::copy_nonoverlapping(dst, buf[done..].as_mut_ptr(), chunk);
+                    }
+                })
+            };
+            done += chunk;
+        }
+        // New mappings in another address space: drop stale TLB entries on
+        // every CPU, not just this one.
+        paging::smp_tlb_flush_all();
+        Ok(done)
+    }
+
 
     /// Deliver SIGCHLD to parent and wake `join_waiters` for an exiting process.
     /// Safe to call after syscall dispatch has marked `proc.state = Exited`
@@ -640,6 +725,8 @@ impl Scheduler {
             // Clear CLONE_CHILD_CLEARTID/set_tid_address futex word in the dying
             // task's address space (best-effort, current CR3 context).
             proc.clear_child_tid_on_exit();
+            proc.release_robust_list_on_exit();
+            crate::fs::locks::release_all(pid);
             // Drop memfd fd/mapping references now; the address space is torn
             // down later by waitpid/reap, but libwayland buffers must not pin
             // frames until the parent happens to wait.
@@ -654,6 +741,24 @@ impl Scheduler {
         }
         if parent_pid != 0 {
             self.send_signal(Pid(parent_pid), crate::process::signal::sig::SIGCHLD);
+        }
+        // PR_SET_PDEATHSIG: every child of the dying process gets its
+        // requested signal (Linux semantics: delivered on parent exit).
+        let pdeath_targets: alloc::vec::Vec<(Pid, u8)> = {
+            let table = self.process_table.read();
+            table
+                .tasks
+                .iter()
+                .filter_map(|(_pid, arc)| match arc.try_lock() {
+                    Some(p) if p.parent == pid.0 && p.pdeathsig != 0 => {
+                        Some((p.pid, p.pdeathsig))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for (child, sig) in pdeath_targets {
+            self.send_signal(child, sig);
         }
         sdbg!("[NE-DBG] signal sent");
         for waiter_pid in waiters {
@@ -960,6 +1065,12 @@ impl Scheduler {
     }
 
     pub fn fork(&self, parent_pid: Pid) -> Option<Pid> {
+        self.fork_with(parent_pid, 0)
+    }
+
+    /// `clear_child_tid` is the user address stored when clone is passed
+    /// CLONE_CHILD_CLEARTID (glibc fork). 0 keeps the old fork() behavior.
+    pub fn fork_with(&self, parent_pid: Pid, clear_child_tid: u64) -> Option<Pid> {
         crate::arch::without_interrupts(|| {
             let parent_arc = self.get_process(parent_pid)?;
             let child_l4_frame = crate::memory::paging::cow_fork_parent()?;
@@ -982,6 +1093,7 @@ impl Scheduler {
             child.pgid = parent.pgid;
             child.sid = parent.sid;
             child.umask = parent.umask;
+            child.rlimits = parent.rlimits.clone();
             child.vmas = parent.vmas.clone();
             // Each cloned VMA is an independent mapping reference; without
             // this the child's munmap/exit would drop the parent's reference.
@@ -1013,7 +1125,8 @@ impl Scheduler {
             child.cwd_len = parent.cwd_len;
             child.fpu_state = parent.fpu_state;
             child.robust_list_head = parent.robust_list_head;
-            child.clear_child_tid = 0;
+            child.rlimits = parent.rlimits.clone();
+            child.clear_child_tid = clear_child_tid;
             child.exe_path = parent.exe_path.clone();
             child.argv = parent.argv.clone();
             child.envp = parent.envp.clone();
@@ -1293,18 +1406,18 @@ impl Scheduler {
     ) -> Option<(Pid, i64)> {
         const WNOHANG: i32 = 1;
         loop {
-            crate::println!("[WB-DBG] waitpid_blocking iter parent={}", parent.0);
+            sdbg!("[WB-DBG] waitpid_blocking iter parent={}", parent.0);
             if let Some(r) = self.waitpid(parent, child_pid, options) {
                 return Some(r);
             }
-            crate::println!("[WB-DBG] waitpid none; has_child check");
+            sdbg!("[WB-DBG] waitpid none; has_child check");
             if options & WNOHANG != 0 || !self.has_child(parent, child_pid) {
                 return None;
             }
-            crate::println!("[WB-DBG] sleeping 50ms then schedule");
+            sdbg!("[WB-DBG] sleeping 50ms then schedule");
             crate::timer::sleep_ms(parent, 50);
             self.schedule();
-            crate::println!("[WB-DBG] schedule returned");
+            sdbg!("[WB-DBG] schedule returned");
             // Clear the timer's timed_out flag so later futex waits on this
             // process don't observe a stale timeout. try_lock, not lock: a
             // preempted context may own the process lock; spinning here with
@@ -1519,6 +1632,25 @@ impl Scheduler {
             if signum == sig::SIGCONT && proc.state == ProcessState::Blocked {
                 proc.state = ProcessState::Ready;
                 self.push_ready(target, proc.vruntime);
+            }
+        }
+        // A deferred default-stop signal (SIGTSTP/SIGTTIN/SIGTTOU from a
+        // terminal) must actually stop the process; without this it stayed
+        // Ready and a stopped shell job never noticed its own stop.
+        if matches!(
+            signum,
+            crate::process::signal::sig::SIGSTOP
+                | crate::process::signal::sig::SIGTSTP
+                | crate::process::signal::sig::SIGTTIN
+                | crate::process::signal::sig::SIGTTOU
+        ) {
+            let mut guard = proc_arc.try_lock();
+            let proc: &mut Process = match guard.as_mut() {
+                Some(g) => &mut **g,
+                None => unsafe { get_process_lockless(&proc_arc) },
+            };
+            if proc.state == ProcessState::Ready || proc.state == ProcessState::Running {
+                proc.state = ProcessState::Blocked;
             }
         }
         // notify_exit re-locks the process, so it must run after the guard is
@@ -2215,6 +2347,15 @@ pub fn spawn_elf_with_args(binary: Vec<u8>, argv: Vec<Vec<u8>>, envp: Vec<Vec<u8
 pub fn spawn_redox_elf_from_vec(binary: Vec<u8>) -> Option<Pid> {
     crate::arch::without_interrupts(|| SCHEDULER.spawn_redox_elf_from_vec(binary))
 }
+
+/// Spawn a Redox ELF with explicit argv/envp (snapshot restore of Redox processes).
+pub fn spawn_redox_elf_with_args(
+    binary: Vec<u8>,
+    argv: Vec<Vec<u8>>,
+    envp: Vec<Vec<u8>>,
+) -> Option<Pid> {
+    crate::arch::without_interrupts(|| SCHEDULER.spawn_redox_elf_with_args(binary, argv, envp))
+}
 /// Safely obtain a mutable reference to a process locklessly, even if the lock is held,
 /// by exploiting the known layout of spin::Mutex. This is safe because when a process
 /// is Blocked or sleeping, it is not running on any CPU, so no other thread is modifying it.
@@ -2526,9 +2667,10 @@ pub fn exec_process(
             }));
         }
 
-        // Set the entry point in CPU state
+        // Set the entry point in CPU state. rsp was already set by
+        // init_process_stack to the initial-stack layout (argc/argv/envp/auxv);
+        // do not overwrite it with stack_top, which is the VMA anchor.
         proc.cpu_state.rip = proc.entry_point.as_u64();
-        proc.cpu_state.rsp = proc.stack_top.as_u64();
         proc.cpu_state.cs = crate::arch::x86_64::gdt::user_code_selector().0 as u64;
         proc.cpu_state.ss = crate::arch::x86_64::gdt::user_data_selector().0 as u64;
         proc.cpu_state.rflags = 0x202;

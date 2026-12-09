@@ -131,8 +131,22 @@ enum Entry<'a> {
 /// reached from the caller's own open(), which holds no capability over a
 /// different pid.
 fn render(path: &str) -> Result<Vec<u8>, AbiError> {
+    // "." and ".." name the directory itself to ls/readdir consumers: resolve
+    // them first so /proc/4/. and /proc/4/.. behave like /proc/4 and /proc.
+    let normalized = normalize_proc_path(path);
+    let path = normalized.as_str();
     let body = strip_proc_prefix(path);
     let mut parts = body.split('/').filter(|s| !s.is_empty());
+    // Directory opens (ps does open("/proc", O_DIRECTORY)) list entries; a
+    // file open renders content. Trailing slashes are already filtered.
+    let bare = body.trim_end_matches('/');
+    let is_self_dir = bare == "self"
+        || (bare.bytes().all(|b| b.is_ascii_digit())
+            && caller_pid().is_some_and(|p| alloc::format!("{}", p) == bare));
+    if body.is_empty() || is_self_dir
+    {
+        return Ok(render_listing(body).into_bytes());
+    }
 
     let first = parts.next().ok_or(AbiError::Other("ENOENT"))?;
     let rest: Vec<&str> = parts.collect();
@@ -144,6 +158,18 @@ fn render(path: &str) -> Result<Vec<u8>, AbiError> {
     } else {
         resolve_owner(first)?;
         let file = rest.first().ok_or(AbiError::Other("ENOENT"))?;
+        // /proc/<pid>/fd is a directory (ls /proc/<pid>/fd does this).
+        if rest.len() == 1 && rest[0].trim_end_matches('/') == "fd" {
+            let mut list = String::from(".\n..\n");
+            with_current(|p| {
+                for fd in 0..p.fds.path_lens.len() {
+                    if p.fds.get(fd).is_some() {
+                        let _ = writeln!(list, "{}", fd);
+                    }
+                }
+            })?;
+            return Ok(list.into_bytes());
+        }
         (file, &rest[1..])
     };
 
@@ -191,6 +217,56 @@ fn render(path: &str) -> Result<Vec<u8>, AbiError> {
     Ok(bytes)
 }
 
+/// Resolve "." and ".." components in a proc path, preserving the prefix
+/// form (`proc:` or `/proc...`).
+fn normalize_proc_path(path: &str) -> String {
+    let (prefix, rest) = if let Some(rest) = path.strip_prefix("proc:") {
+        ("proc:", rest)
+    } else if let Some(rest) = path.strip_prefix("/proc") {
+        ("/proc", rest)
+    } else {
+        ("", path)
+    };
+    let mut comps: Vec<&str> = Vec::new();
+    for c in rest.split('/').filter(|s| !s.is_empty()) {
+        match c {
+            "." => {}
+            ".." => {
+                comps.pop();
+            }
+            other => comps.push(other),
+        }
+    }
+    let mut out = String::from(prefix);
+    for c in comps {
+        out.push('/');
+        out.push_str(c);
+    }
+    out
+}
+
+
+/// Directory listing for /proc or /proc/<self|pid> opens.
+fn render_listing(body: &str) -> String {
+    let bare = body.trim_end_matches('/');
+    let mut out = String::from(".\n..\n");
+    if bare.is_empty() {
+        for name in ["meminfo", "cpuinfo", "version", "mounts", "net"] {
+            out.push_str(name);
+            out.push('\n');
+        }
+        out.push_str("self\n");
+        if let Some(pid) = caller_pid() {
+            out.push_str(&alloc::format!("{}\n", pid));
+        }
+    } else {
+        for name in ["status", "stat", "cmdline", "maps", "fd"] {
+            out.push_str(name);
+            out.push('\n');
+        }
+    }
+    out
+}
 /// Accept `proc:`, `/proc/` and bare forms. Only a real `/proc/` boundary is
 /// stripped, so `/procfs/x` is not mistaken for a proc entry.
 fn strip_proc_prefix(path: &str) -> &str {

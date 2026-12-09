@@ -767,7 +767,7 @@ fn handle_fcntl(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
             .map(|desc| desc.flags as u64)
             .unwrap_or(0)),
         F_SETFL => {
-            if let Some(desc) = ctx.process.fds.get_mut(fd) {
+            if let Some(mut desc) = ctx.process.fds.get_mut(fd) {
                 desc.flags = arg as u32;
             }
             Ok(0)
@@ -848,6 +848,7 @@ fn map_redox_anonymous(ctx: &mut SyscallContext, map: RedoxMap) -> Result<u64, A
         file_size: 0,
         memfd: None,
         bco_hook: None,
+        grows_down: false,
     });
 
     Ok(base.as_u64())
@@ -1060,6 +1061,7 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
                         file_size: 0,
                         memfd: None,
                         bco_hook: None,
+                        grows_down: false,
                     });
                     println!(
                         "[SYS_FMAP] SUCCESS: attached window shm_id={} at user address {:#x}",
@@ -1215,6 +1217,7 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         file_size: 0,
         memfd: None,
         bco_hook: None,
+        grows_down: false,
     });
 
     println!(

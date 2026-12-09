@@ -15,6 +15,9 @@ pub struct Vma {
     pub memfd: Option<u32>,
     /// Optional eBPF program ID for behavioral monitoring
     pub bco_hook: Option<u32>,
+    /// Main-stack region: the fault handler may grow it downward on a fault
+    /// just below `start`, bounded by RLIMIT_STACK.
+    pub grows_down: bool,
 }
 
 impl Vma {
@@ -29,6 +32,7 @@ impl Vma {
             file_size: 0,
             memfd: None,
             bco_hook: None,
+            grows_down: false,
         }
     }
 
@@ -49,6 +53,7 @@ impl From<MemoryRegion> for Vma {
             file_size: region.file_size,
             memfd: None,
             bco_hook: region.bco_hook,
+            grows_down: false,
         }
     }
 }

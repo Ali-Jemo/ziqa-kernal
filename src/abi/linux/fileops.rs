@@ -31,7 +31,7 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_READLINKAT => Some(ret(sys_readlinkat(ctx))),
         nr::SYS_FCHMOD => Some(ret(sys_fchmod(ctx))),
         nr::SYS_FCHOWN => Some(ret(sys_fchown(ctx))),
-        nr::SYS_FSYNC => Some(ret(sys_fsync(ctx))),
+        nr::SYS_FSYNC | nr::SYS_FDATASYNC => Some(ret(sys_fsync(ctx))),
         nr::SYS_FTRUNCATE => Some(ret(sys_ftruncate(ctx))),
         nr::SYS_FALLOCATE => Some(ret(sys_fallocate(ctx))),
         nr::SYS_FCHDIR => Some(ret(sys_fchdir(ctx))),
@@ -183,30 +183,38 @@ fn sys_renameat(ctx: &mut SyscallContext, with_flags: bool) -> Result<u64, u64> 
 
 fn sys_linkat(ctx: &mut SyscallContext) -> Result<u64, u64> {
     let old_path = read_path(ctx.args[1])?;
-    let _old_path = resolve_at(ctx, ctx.args[0] as i64, &old_path)?;
+    let old_path = resolve_at(ctx, ctx.args[0] as i64, &old_path)?;
     let new_path = read_path(ctx.args[3])?;
-    let _new_path = resolve_at(ctx, ctx.args[2] as i64, &new_path)?;
+    let new_path = resolve_at(ctx, ctx.args[2] as i64, &new_path)?;
     if !may_write(ctx) {
         return Err(errno::EACCES);
     }
-    // The VFS has no inode sharing or link kind: a "successful" link would
-    // be a phantom entry that readlink/stat can never resolve. Report
-    // EOPNOTSUPP instead of fabricating success.
-    Err(errno::EOPNOTSUPP)
+    crate::fs::vfs::VFS
+        .write()
+        .link(old_path.as_str(), new_path.as_str())
+        .map_err(|_| errno::EOPNOTSUPP)?;
+    Ok(0)
 }
 
 fn sys_symlinkat(ctx: &mut SyscallContext) -> Result<u64, u64> {
-    let target = read_path(ctx.args[0])?;
+    let target_bytes = read_path(ctx.args[0])?;
     let link_path = read_path(ctx.args[2])?;
-    let _link_path = resolve_at(ctx, ctx.args[1] as i64, &link_path)?;
+    let link_path = resolve_at(ctx, ctx.args[1] as i64, &link_path)?;
     if !may_write(ctx) {
         return Err(errno::EACCES);
     }
-    // VfsNode has no symlink kind, so nothing can be stored. Report
-    // EOPNOTSUPP rather than fabricating a link that readlink can never
-    // resolve.
-    let _ = target;
-    Err(errno::EOPNOTSUPP)
+    if target_bytes.is_empty() {
+        return Err(errno::ENOENT);
+    }
+    let target = target_bytes.as_str();
+    if target.is_empty() {
+        return Err(errno::ENOENT);
+    }
+    crate::fs::vfs::VFS
+        .write()
+        .symlink(target, link_path.as_str())
+        .map_err(|_| errno::EIO)?;
+    Ok(0)
 }
 
 fn sys_readlinkat(ctx: &mut SyscallContext) -> Result<u64, u64> {
@@ -221,6 +229,11 @@ fn sys_readlinkat(ctx: &mut SyscallContext) -> Result<u64, u64> {
         }
         let fd = dirfd as usize;
         let p = ctx.process.fds.path_of(fd).ok_or(errno::EINVAL)?;
+        // Scheme fds carry their scheme path in the fd table (proc:, pty:, ...);
+        // answer with it so realpath()/ls can resolve them.
+        if p.is_empty() {
+            return Err(errno::EINVAL);
+        }
         let target: alloc::vec::Vec<u8> = p.to_vec();
         let n = target.len().min(ctx.args[3] as usize);
         if n > 0 {
@@ -272,6 +285,8 @@ fn sys_readlinkat(ctx: &mut SyscallContext) -> Result<u64, u64> {
         _ => {
             if let Some(t) = super::sysfs_virtual_link(path.as_str()) {
                 t.into_bytes()
+            } else if let Ok(t) = crate::fs::vfs::VFS.read().read_link(&path) {
+                t.into_bytes()
             } else if crate::fs::vfs::VFS.read().exists(&path) {
                 return Err(errno::EINVAL);
             } else {
@@ -297,12 +312,13 @@ fn sys_fchmod(ctx: &mut SyscallContext) -> Result<u64, u64> {
     }
     let path = ctx.process.fds.path_of(fd as usize).ok_or(EOPNOTSUPP)?;
     let path = core::str::from_utf8(path).map_err(|_| EOPNOTSUPP)?;
-    // ponytail: no mode bits are stored anywhere; sys_chmod answers 0 for an
-    // existing path, so answer the same instead of inventing a new failure.
-    if crate::fs::vfs::VFS.read().exists(path) {
-        Ok(0)
-    } else {
-        Err(errno::ENOENT)
+    let mode = match ctx.process.fds.get(fd as usize) {
+        Some(desc) => desc.flags & 0o7777,
+        None => return Err(errno::EBADF),
+    };
+    match crate::fs::vfs::VFS.read().set_mode(path, mode) {
+        Ok(()) => Ok(0),
+        Err(_) => Err(errno::ENOENT),
     }
 }
 

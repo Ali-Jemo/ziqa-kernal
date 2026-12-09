@@ -12,6 +12,7 @@ pub mod drm;
 pub mod evdev;
 pub mod fb_console;
 pub mod framebuffer;
+pub mod irqs;
 #[cfg(feature = "net")]
 pub mod igc;
 pub mod keyboard;

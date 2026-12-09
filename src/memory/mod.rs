@@ -13,6 +13,61 @@ pub mod swap;
 pub use frame_allocator::BootInfoFrameAllocator;
 pub use paging::{MemoryRegion, MemoryRegionFlags};
 pub use x86_64::VirtAddr;
+core::arch::global_asm!(
+    r#"
+    .global uaccess_copy
+    uaccess_copy:
+        cld
+        mov rcx, rdx
+    .global uaccess_insn
+    uaccess_insn:
+        rep movsb
+        xor eax, eax
+        ret
+    .global uaccess_fixup
+    uaccess_fixup:
+        mov eax, 1
+        ret
+    "#
+);
+
+unsafe extern "C" {
+    fn uaccess_copy(dst: *mut u8, src: *const u8, n: usize) -> u32;
+    fn uaccess_insn();
+    fn uaccess_fixup();
+}
+
+/// If `rip` is the user-copy instruction, the address the #PF handler should
+/// resume at so the copy returns an error instead of halting the kernel.
+pub fn uaccess_fixup_for(rip: u64) -> Option<u64> {
+    let start = uaccess_copy as *const () as u64;
+    let end = uaccess_fixup as *const () as u64;
+    // The whole uaccess_copy..uaccess_fixup span counts: a fault on
+    // `rep movsb` reports the instruction's start, which need not equal the
+    // `uaccess_insn` label after prefix decoding.
+    if rip >= start && rip < end {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+/// Copy that returns 1 on a fault instead of panicking. Used by the boot test.
+pub fn uaccess_probe_unmapped() -> bool {
+    let mut buf = [0u8; 8];
+    // 0x1000 is often identity-mapped, and 0x7F00_0000_0000 is the ELF
+    // interpreter base (occupied whenever an ET_DYN loader was mapped).
+    // Probe addresses no boot path maps so the result measures the fixup
+    // mechanism, not which processes happen to be loaded.
+    for addr in [0x0000_1000_0000_0000u64, 0x0000_4000_0000_0000] {
+        let rc = unsafe { uaccess_copy(buf.as_mut_ptr(), addr as *const u8, buf.len()) };
+        if rc != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 use x86_64::structures::paging::FrameAllocator;
 
 /// IRQ-safe spin mutex for the frame-allocation locks.
@@ -189,10 +244,27 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), ()> {
     if !verify_user_region(src, len) {
         return Err(());
     }
+
+    // Pages can be inside a VMA but not faulted in yet (fresh stack/heap).
+    // Faulting on the read would be a kernel #PF on a user address, so
+    // demand-page them first, mirroring copy_to_user. A page that cannot be
+    // mapped is left to the raw copy below, which still reports Err.
+    let mut page = src & !(PAGE_SIZE as u64 - 1);
+    let end = src + len as u64;
+    while page < end {
+        let vaddr = x86_64::VirtAddr::new(page);
+        if paging::get_leaf_entry_mut(vaddr).is_none() {
+            let _ = ensure_writable_user_page(vaddr);
+        }
+        page += PAGE_SIZE as u64;
+    }
     unsafe {
-        crate::arch::x86_64::cpu_features::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(src as *const u8, dst.as_mut_ptr(), len);
+        let rc = crate::arch::x86_64::cpu_features::with_user_access(|| {
+            uaccess_copy(dst.as_mut_ptr(), src as *const u8, len)
         });
+        if rc != 0 {
+            return Err(());
+        }
     }
     Ok(())
 }
@@ -235,10 +307,13 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), ()> {
         }
         page += PAGE_SIZE as u64;
     }
-    unsafe {
+    let rc = unsafe {
         crate::arch::x86_64::cpu_features::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, len);
-        });
+            uaccess_copy(dst as *mut u8, src.as_ptr(), len)
+        })
+    };
+    if rc != 0 {
+        return Err(());
     }
     Ok(())
 }

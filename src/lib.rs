@@ -11,6 +11,7 @@ pub mod drivers;
 pub mod event;
 pub mod fs;
 pub mod scheme;
+pub mod sound;
 
 pub mod bench_fork;
 pub mod bench_tlb;
@@ -26,6 +27,7 @@ pub mod sync;
 pub mod timer;
 pub mod tracepoints;
 pub mod worker_pool;
+pub mod rlimit;
 
 #[cfg(feature = "games")]
 pub mod doom;
@@ -49,6 +51,7 @@ pub mod zig_kernel_ops;
 
 // tests always available but some test bodies may be cfg-gated
 pub mod tests;
+pub mod tests_fix;
 pub mod tests_fixed;
 pub mod tests_mem;
 #[cfg(feature = "net")]

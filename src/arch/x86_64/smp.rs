@@ -25,9 +25,11 @@ unsafe extern "C" {
 
 core::arch::global_asm!(
     r#"
-.pushsection .trampoline, "ax"
-.code16
-trampoline_start:
+ .pushsection .trampoline, "ax"
+ .code16
+ .global trampoline_start
+ .global trampoline_end
+ trampoline_start:
     cli
     xor ax, ax
     mov ds, ax
@@ -386,6 +388,17 @@ pub extern "C" fn ap_entry() -> ! {
         use x86_64::registers::control::{Cr4, Cr4Flags};
         let mut cr4 = Cr4::read();
         cr4 |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE;
+        // CR4 is per-CPU. BSP already chose the bits in cpu_features::init().
+        let feats = crate::arch::x86_64::cpu_features::enabled();
+        if feats.contains(crate::arch::x86_64::cpu_features::CpuFeatures::SMEP) {
+            cr4 |= Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION;
+        }
+        if feats.contains(crate::arch::x86_64::cpu_features::CpuFeatures::SMAP) {
+            cr4 |= Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION;
+        }
+        if feats.contains(crate::arch::x86_64::cpu_features::CpuFeatures::UMIP) {
+            cr4 |= Cr4Flags::USER_MODE_INSTRUCTION_PREVENTION;
+        }
         Cr4::write(cr4);
         // XCR0 must be set per-CPU: xgetbv/xsave in userspace #GPs without
         // it. Same policy as BSP — x87+SSE, AVX only if CPUID advertises.
@@ -405,8 +418,8 @@ pub extern "C" fn ap_entry() -> ! {
     );
 
     apic::enable();
-    let _ = apic::calibrate_timer(10);
-    apic::start_periodic_timer(apic::read_lapic(apic::LAPIC_TIMER_CURCNT));
+    let timer_count = apic::calibrate_timer(10);
+    apic::start_periodic_timer(timer_count);
 
     APS_READY.fetch_add(1, Ordering::Release);
     interrupts::enable();

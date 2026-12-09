@@ -38,17 +38,33 @@ unsafe impl Hal for VirtioHal {
         NonNull::new(vaddr).unwrap()
     }
 
-    unsafe fn share(
-        buffer: NonNull<[u8]>,
-        _direction: BufferDirection,
-    ) -> virtio_drivers::PhysAddr {
-        buffer.as_ptr() as *mut u8 as usize - crate::memory::paging::phys_offset().as_u64() as usize
+    unsafe fn share(buffer: NonNull<[u8]>, direction: BufferDirection) -> virtio_drivers::PhysAddr {
+        let len = buffer.len();
+        let pages = len.div_ceil(4096);
+        // ponytail: bounce every buffer; add a verified contiguous fast path if DMA throughput matters.
+        let (paddr, vaddr) = Self::dma_alloc(pages, direction);
+        if direction != BufferDirection::DeviceToDriver {
+            // SAFETY: Hal's caller supplies a valid buffer; the new DMA run is disjoint.
+            unsafe {
+                core::ptr::copy_nonoverlapping(buffer.as_ptr() as *const u8, vaddr.as_ptr(), len)
+            };
+        }
+        paddr
     }
 
     unsafe fn unshare(
-        _paddr: virtio_drivers::PhysAddr,
-        _buffer: NonNull<[u8]>,
-        _direction: BufferDirection,
+        paddr: virtio_drivers::PhysAddr,
+        buffer: NonNull<[u8]>,
+        direction: BufferDirection,
     ) {
+        let len = buffer.len();
+        let pages = len.div_ceil(4096);
+        let vaddr = (paddr as u64 + crate::memory::paging::phys_offset().as_u64()) as *mut u8;
+        if direction != BufferDirection::DriverToDevice {
+            // SAFETY: the matching share allocated this run and the caller owns the destination.
+            unsafe { core::ptr::copy_nonoverlapping(vaddr, buffer.as_ptr() as *mut u8, len) };
+        }
+        // SAFETY: the device is finished and this exact run came from share's dma_alloc.
+        unsafe { free_contiguous_frames(PhysAddr::new(paddr as u64), pages) };
     }
 }

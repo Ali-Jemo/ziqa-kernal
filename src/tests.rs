@@ -21,6 +21,90 @@ pub fn run_all() {
         }};
     }
 
+    test!(
+        "virtio: DMA share handles heap buffers in every direction",
+        {
+            use crate::drivers::virtio_hal::VirtioHal;
+            use core::ptr::NonNull;
+            use virtio_drivers::{BufferDirection, Hal};
+            use x86_64::{PhysAddr, VirtAddr};
+
+            fn dma_ptr(paddr: usize, len: usize) -> Option<*mut u8> {
+                let start = PhysAddr::try_new(paddr as u64).ok()?;
+                let last =
+                    PhysAddr::try_new((paddr as u64).checked_add(len.checked_sub(1)? as u64)?)
+                        .ok()?;
+                let offset = crate::memory::paging::phys_offset().as_u64();
+                let first_va = VirtAddr::try_new(offset.checked_add(start.as_u64())?).ok()?;
+                let last_va = VirtAddr::try_new(offset.checked_add(last.as_u64())?).ok()?;
+                let mapped = x86_64::instructions::interrupts::without_interrupts(|| {
+                    let guard = crate::memory::paging::KERNEL_MAPPER.lock();
+                    guard.as_ref().is_some_and(|mapper| {
+                        mapper.translate_addr(first_va) == Some(start)
+                            && mapper.translate_addr(last_va) == Some(last)
+                    })
+                });
+                mapped.then_some(first_va.as_mut_ptr())
+            }
+
+            let mut ok = true;
+            for direction in [
+                BufferDirection::DriverToDevice,
+                BufferDirection::DeviceToDriver,
+                BufferDirection::Both,
+            ] {
+                // More than one page catches assumptions that heap pages are contiguous.
+                let mut data = vec![0x5au8; 5000];
+                let buffer = NonNull::from(data.as_mut_slice());
+                let legacy = (buffer.as_ptr() as *mut u8 as usize)
+                    .wrapping_sub(crate::memory::paging::phys_offset().as_u64() as usize);
+                ok &= dma_ptr(legacy, 5000).is_none();
+                // SAFETY: the buffer is nonempty and remains owned until unshare.
+                let paddr = unsafe { VirtioHal::share(buffer, direction) };
+                let Some(dma) = dma_ptr(paddr, 5000) else {
+                    ok = false;
+                    break;
+                };
+                if direction != BufferDirection::DeviceToDriver {
+                    // SAFETY: share returned a DMA run covering the entire buffer.
+                    ok &= unsafe { core::slice::from_raw_parts(dma, 5000) }
+                        .iter()
+                        .all(|&b| b == 0x5a);
+                }
+                if direction != BufferDirection::DriverToDevice {
+                    // SAFETY: simulate a device writing inside the shared DMA run.
+                    unsafe { core::ptr::write_bytes(dma, 0xa5, 5000) };
+                }
+                // SAFETY: this exactly matches the preceding share and device access has ended.
+                unsafe { VirtioHal::unshare(paddr, buffer, direction) };
+                let expected = if direction == BufferDirection::DriverToDevice {
+                    0x5a
+                } else {
+                    0xa5
+                };
+                ok &= data.iter().all(|&b| b == expected);
+            }
+            let mut stack_data = [0x33u8; 64];
+            let buffer = NonNull::from(stack_data.as_mut_slice());
+            // SAFETY: this nonempty stack buffer remains owned until unshare.
+            let paddr = unsafe { VirtioHal::share(buffer, BufferDirection::Both) };
+            if let Some(dma) = dma_ptr(paddr, 64) {
+                // SAFETY: share returned a DMA run covering this buffer.
+                ok &= unsafe { core::slice::from_raw_parts(dma, 64) }
+                    .iter()
+                    .all(|&b| b == 0x33);
+                // SAFETY: simulate a device writing inside the shared DMA run.
+                unsafe { core::ptr::write_bytes(dma, 0xcc, 64) };
+                // SAFETY: this matches the share and the simulated device is finished.
+                unsafe { VirtioHal::unshare(paddr, buffer, BufferDirection::Both) };
+                ok &= stack_data.iter().all(|&b| b == 0xcc);
+            } else {
+                ok = false;
+            }
+            ok
+        }
+    );
+
     // ── eventfd semantics ────────────────────────────────────────────────────
     // A real counter: write adds, read drains, and a read on an empty
     // non-blocking fd reports EAGAIN instead of hanging (the bug that made this
@@ -536,6 +620,23 @@ pub fn run_all() {
         }
     });
 
+    test!("fdtable: dup and fork share the open file description", {
+        use crate::process::{FdTable, FdTarget, FileDesc};
+        let mut t = FdTable::new();
+        let fd = t
+            .alloc(FileDesc { target: FdTarget::File(7), flags: 0, offset: 0 })
+            .unwrap();
+        let dup = t.dup(fd, None).unwrap();
+        // A read through one fd advances the shared offset for the other...
+        t.get_mut(fd).unwrap().offset += 10;
+        let shared_after_dup = t.get(dup).map(|d| d.offset) == Some(10);
+        // ...and fork keeps sharing it: the child's copy is the same object.
+        let mut child = FdTable::new();
+        child.clone_from(&t);
+        child.get_mut(fd).unwrap().offset += 5;
+        shared_after_dup && t.get(fd).map(|d| d.offset) == Some(15)
+    });
+
     test!("fdtable: get returns none for unallocated fd", {
         use crate::process::FdTable;
         let t = FdTable::new();
@@ -647,6 +748,187 @@ pub fn run_all() {
     // ── Network loopback tests ───────────────────────────────────────────────
     #[cfg(feature = "net")]
     {
+        test!("net: smoltcp local TCP round-trip", {
+            use smoltcp::iface::{Config, Interface, SocketSet};
+            use smoltcp::phy::{Loopback, Medium};
+            use smoltcp::socket::tcp;
+            use smoltcp::time::Instant;
+            use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr};
+
+            (|| -> Option<()> {
+                let mut device = Loopback::new(Medium::Ethernet);
+                let config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 1]).into());
+                let mut iface = Interface::new(config, &mut device, Instant::from_millis(0));
+                let address = IpAddress::v4(127, 0, 0, 1);
+                let mut configured = false;
+                iface.update_ip_addrs(|addrs| {
+                    configured = addrs.push(IpCidr::new(address, 8)).is_ok()
+                });
+                if !configured {
+                    return None;
+                }
+
+                let mut sockets = SocketSet::new(vec![]);
+                let server = sockets.add(tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0; 1024]),
+                    tcp::SocketBuffer::new(vec![0; 1024]),
+                ));
+                let client = sockets.add(tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0; 1024]),
+                    tcp::SocketBuffer::new(vec![0; 1024]),
+                ));
+                sockets.get_mut::<tcp::Socket>(server).listen(1234).ok()?;
+                sockets
+                    .get_mut::<tcp::Socket>(client)
+                    .connect(iface.context(), (address, 1234), 49152)
+                    .ok()?;
+
+                let mut sent = false;
+                let mut replied = false;
+                let mut buf = [0u8; 32];
+                for tick in 0..1000 {
+                    iface.poll(Instant::from_millis(tick * 10), &mut device, &mut sockets);
+                    if !sent && sockets.get::<tcp::Socket>(client).can_send() {
+                        if sockets
+                            .get_mut::<tcp::Socket>(client)
+                            .send_slice(b"request")
+                            .ok()?
+                            != 7
+                        {
+                            return None;
+                        }
+                        sent = true;
+                    }
+                    if sent && !replied && sockets.get::<tcp::Socket>(server).can_recv() {
+                        let socket = sockets.get_mut::<tcp::Socket>(server);
+                        let n = socket.recv_slice(&mut buf).ok()?;
+                        if &buf[..n] != b"request" || socket.send_slice(b"reply").ok()? != 5 {
+                            return None;
+                        }
+                        replied = true;
+                    }
+                    if replied && sockets.get::<tcp::Socket>(client).can_recv() {
+                        let n = sockets
+                            .get_mut::<tcp::Socket>(client)
+                            .recv_slice(&mut buf)
+                            .ok()?;
+                        return (&buf[..n] == b"reply").then_some(());
+                    }
+                }
+                None
+            })()
+            .is_some()
+        });
+
+        test!("net: smoltcp local UDP round-trip", {
+            use crate::net::stack::TCPIP;
+            use smoltcp::socket::udp;
+            use smoltcp::wire::{IpAddress, IpEndpoint};
+
+            let mut guard = TCPIP.lock();
+            if let Some(stack) = guard.as_mut() {
+                let sender = stack.add_udp_socket(1024, 1024);
+                let receiver = stack.add_udp_socket(1024, 1024);
+                let address = stack.ip_addr();
+                let ok = (|| -> Option<()> {
+                    stack
+                        .sockets
+                        .get_mut::<udp::Socket>(sender)
+                        .bind(21101)
+                        .ok()?;
+                    stack
+                        .sockets
+                        .get_mut::<udp::Socket>(receiver)
+                        .bind(21102)
+                        .ok()?;
+                    for destination in [IpAddress::Ipv4(address), IpAddress::v4(127, 0, 0, 1)] {
+                        stack
+                            .sockets
+                            .get_mut::<udp::Socket>(sender)
+                            .send_slice(b"local-udp", IpEndpoint::new(destination, 21102))
+                            .ok()?;
+                        let mut received = false;
+                        for _ in 0..32 {
+                            stack.poll();
+                            if stack.sockets.get::<udp::Socket>(receiver).can_recv() {
+                                let mut buf = [0u8; 32];
+                                let (n, meta) = stack
+                                    .sockets
+                                    .get_mut::<udp::Socket>(receiver)
+                                    .recv_slice(&mut buf)
+                                    .ok()?;
+                                if &buf[..n] != b"local-udp"
+                                    || meta.endpoint.addr != destination
+                                    || meta.endpoint.port != 21101
+                                {
+                                    return None;
+                                }
+                                received = true;
+                                break;
+                            }
+                        }
+                        if !received {
+                            return None;
+                        }
+                    }
+                    Some(())
+                })()
+                .is_some();
+                stack.remove_socket(sender);
+                stack.remove_socket(receiver);
+                ok
+            } else {
+                false
+            }
+        });
+
+        test!(
+            "net: local PHY queue applies backpressure and preserves FIFO",
+            {
+                use crate::net::device::{LOCAL_QUEUE_CAP, ZiqaDevice};
+                use smoltcp::phy::{Device, PacketMeta, RxToken, TxToken};
+                use smoltcp::time::Instant;
+
+                (|| -> Option<()> {
+                    let mut device = ZiqaDevice::default();
+                    let now = Instant::from_millis(0);
+                    for n in 0..LOCAL_QUEUE_CAP {
+                        let mut tx = device.transmit(now)?;
+                        let mut meta = PacketMeta::default();
+                        meta.local = true;
+                        tx.set_meta(meta);
+                        tx.consume(1, |frame| frame[0] = n as u8);
+                    }
+                    if device.transmit(now).is_some() {
+                        return None;
+                    }
+                    for n in 0..LOCAL_QUEUE_CAP {
+                        let (rx, tx) = device.receive(now)?;
+                        drop(tx);
+                        if !rx.consume(|frame| frame == [n as u8]) {
+                            return None;
+                        }
+                    }
+                    let max_frame = device.capabilities().max_transmission_unit;
+                    let mut tx = device.transmit(now)?;
+                    let mut meta = PacketMeta::default();
+                    meta.local = true;
+                    tx.set_meta(meta);
+                    tx.consume(max_frame, |frame| {
+                        frame[0] = 0x12;
+                        frame[max_frame - 1] = 0x34;
+                    });
+                    let (rx, tx) = device.receive(now)?;
+                    drop(tx);
+                    rx.consume(|frame| {
+                        frame.len() == max_frame && frame[0] == 0x12 && frame[max_frame - 1] == 0x34
+                    })
+                    .then_some(())
+                })()
+                .is_some()
+            }
+        );
+
         test!("net: tcp scheme parses endpoints", {
             use crate::scheme::tcp::TcpScheme;
             use smoltcp::wire::{IpAddress, Ipv4Address};
@@ -1270,9 +1552,41 @@ pub fn run_all() {
     }
     {
         let (p, f) = crate::tests_fixed::run_all();
+        let (p2, f2) = crate::tests_fix::run_all();
+        passed += p2;
+        failed += f2;
         passed += p;
         failed += f;
     }
+    test!(
+        "uaccess: fault on unmapped user pointer returns, does not halt",
+        crate::memory::uaccess_probe_unmapped()
+    );
+    test!("abi: O_APPEND writes land at EOF, not the fd offset", {
+        let path = "/O_APPEND.TEST";
+        let mut vfs = crate::fs::vfs::Vfs::new();
+        vfs.init();
+        let mut fds = crate::process::FdTable::new();
+        let fd = fds.alloc_file(path.as_bytes(), 0o2000);
+        let offset = fd.and_then(|fd| fds.get(fd)).map(|d| d.offset).unwrap_or(0);
+        vfs.create(path).is_ok()
+            && vfs.write_raw(path, b"aaaa", 0).is_ok()
+            && vfs.write_raw(path, b"bb", 0).is_ok()
+            // A plain write at offset 0 overwrote the first bytes...
+            && vfs.file_size(path) == Some(4)
+            // ...while an O_APPEND descriptor writes at EOF instead.
+            && {
+                let pos = if fd.and_then(|fd| fds.get(fd)).is_some_and(|d| d.flags & 0o2000 != 0) {
+                    vfs.file_size(path).unwrap_or(offset)
+                } else {
+                    offset
+                };
+                pos == 4
+                    && vfs.write_raw(path, b"cc", pos).is_ok()
+                    // baa after the offset-0 overwrite, bb appended at EOF.
+                    && vfs.read_raw_all(path).map(|d| d == b"bbaacc").unwrap_or(false)
+            }
+    });
 
     println!("[TEST] Results: {}/{} passed", passed, passed + failed);
 

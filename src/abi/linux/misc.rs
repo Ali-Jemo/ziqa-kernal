@@ -12,7 +12,7 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         // NULL (wait forever) look like a 0 ms timeout, so the call returned
         // "nothing ready" instantly and libwayland tripped
         // `wl_display_dispatch_queue: Assertion 'ret == -1 || ret > 0'`.
-        nr::SYS_PPOLL | nr::SYS_PSELECT6 => {
+        nr::SYS_PPOLL => {
             let timeout_ms = super::sys_ppoll_timeout_ms(ctx.args[2]);
             Some(super::sys_poll_with_timeout(ctx, timeout_ms))
         }
@@ -30,6 +30,8 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_SIGNALFD => Some(super::sys_signalfd(ctx)),
         nr::SYS_GETCPU => Some(super::sys_getcpu(ctx)),
         nr::SYS_SET_ROBUST_LIST => Some(super::sys_set_robust_list(ctx)),
+        nr::SYS_MEMBARRIER => Some(super::sys_membarrier(ctx)),
+        nr::SYS_CLOSE_RANGE => Some(super::sys_close_range(ctx)),
         nr::SYS_GET_ROBUST_LIST => Some(super::sys_get_robust_list(ctx)),
         nr::SYS_RSEQ => Some(super::sys_rseq(ctx)),
         nr::SYS_UMOUNT2 => Some(super::sys_umount2(ctx)),

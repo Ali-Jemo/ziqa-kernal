@@ -31,6 +31,9 @@ struct MemFd {
     frames: Vec<PhysFrame<Size4KiB>>,
     fd_refs: usize,
     map_refs: usize,
+    /// Physically contiguous run `(base, pages)`, freed as one buddy allocation.
+    /// `None` for ordinary memfds whose frames come from the single-page allocator.
+    contig: Option<(u64, usize)>,
 }
 
 struct MemFdTable {
@@ -81,10 +84,7 @@ fn free_frame(frame: PhysFrame<Size4KiB>) {
     unsafe { crate::memory::frame_allocator::deallocate_frame(frame) };
 }
 
-/// Allocate a new memfd. The returned object starts with one fd reference;
-/// the caller owns it and must install it in an fd table or `release_fd` it.
-pub fn create(flags: u32) -> Result<MemFdId, AbiError> {
-    let mut table = MEMFDS.lock();
+fn alloc_slot(table: &mut MemFdTable) -> Result<MemFdId, AbiError> {
     let mut id = table.next_id;
     for _ in 0..=u32::MAX {
         if id == 0 {
@@ -102,6 +102,14 @@ pub fn create(flags: u32) -> Result<MemFdId, AbiError> {
     if table.next_id == 0 {
         table.next_id = 1;
     }
+    Ok(id)
+}
+
+/// Allocate a new memfd. The returned object starts with one fd reference;
+/// the caller owns it and must install it in an fd table or `release_fd` it.
+pub fn create(flags: u32) -> Result<MemFdId, AbiError> {
+    let mut table = MEMFDS.lock();
+    let id = alloc_slot(&mut table)?;
     table.map.insert(
         id,
         MemFd {
@@ -110,9 +118,65 @@ pub fn create(flags: u32) -> Result<MemFdId, AbiError> {
             frames: Vec::new(),
             fd_refs: 1,
             map_refs: 0,
+            contig: None,
         },
     );
     Ok(id)
+}
+
+/// Allocate a memfd whose frames are one physically contiguous run.
+///
+/// The sound ring uses this so the device DMA address and the user mapping
+/// (faulted through `frame_at`) are the same pages. Returns `(id, phys)`.
+/// The object starts with one fd reference, same as `create`.
+pub fn create_contiguous(bytes: usize) -> Result<(MemFdId, u64), AbiError> {
+    let npages = bytes.div_ceil(4096).max(1);
+    let phys = crate::memory::frame_allocator::allocate_contiguous_frames(npages)
+        .ok_or(AbiError::OutOfMemory)?;
+    let pa = phys.as_u64();
+    // SAFETY: the run was just allocated and is direct-mapped.
+    unsafe {
+        core::ptr::write_bytes(
+            (crate::memory::paging::phys_offset().as_u64() + pa) as *mut u8,
+            0,
+            npages * 4096,
+        );
+    }
+    let mut frames = Vec::with_capacity(npages);
+    for i in 0..npages {
+        let addr = pa + (i as u64) * 4096;
+        if let Some(info) = get_page_info(addr) {
+            info.init_used(RefKind::Shared);
+        }
+        frames.push(PhysFrame::containing_address(x86_64::PhysAddr::new(addr)));
+    }
+    let mut table = MEMFDS.lock();
+    let id = match alloc_slot(&mut table) {
+        Ok(id) => id,
+        Err(e) => {
+            drop(table);
+            for f in &frames {
+                if let Some(info) = get_page_info(f.start_address().as_u64()) {
+                    info.mark_free();
+                }
+            }
+            // SAFETY: this is the allocation above; nothing else references it.
+            unsafe { crate::memory::frame_allocator::free_contiguous_frames(phys, npages) };
+            return Err(e);
+        }
+    };
+    table.map.insert(
+        id,
+        MemFd {
+            size: npages * 4096,
+            flags: 0,
+            frames,
+            fd_refs: 1,
+            map_refs: 0,
+            contig: Some((pa, npages)),
+        },
+    );
+    Ok((id, pa))
 }
 
 pub fn size(id: MemFdId) -> Option<usize> {
@@ -133,6 +197,11 @@ pub fn truncate(id: MemFdId, new_size: usize) -> Result<(), AbiError> {
     let m = table.map.get_mut(&id).ok_or(AbiError::Other("EBADF"))?;
     if new_size == m.size {
         return Ok(());
+    }
+    // A contiguous run is one buddy allocation. Changing its page count would
+    // free individual pages back into the single-page allocator.
+    if m.contig.is_some() && new_size.div_ceil(4096) != m.frames.len() {
+        return Err(AbiError::Other("EINVAL"));
     }
 
     let new_pages = new_size.div_ceil(4096);
@@ -181,7 +250,14 @@ pub fn write(id: MemFdId, offset: usize, buf: &[u8]) -> Result<usize, AbiError> 
     let mut table = MEMFDS.lock();
     let m = table.map.get_mut(&id).ok_or(AbiError::Other("EBADF"))?;
 
-    if end > m.size {
+    if m.contig.is_some() {
+        if end > m.frames.len() * 4096 {
+            return Err(AbiError::Other("EINVAL"));
+        }
+        if end > m.size {
+            m.size = end;
+        }
+    } else if end > m.size {
         let new_pages = end.div_ceil(4096);
         let old_len = m.frames.len();
         while m.frames.len() < new_pages {
@@ -323,8 +399,24 @@ fn release(id: MemFdId, from_fd: bool) {
     };
     if drop_now {
         if let Some(m) = table.map.remove(&id) {
-            for f in m.frames {
-                free_frame(f);
+            if let Some((pa, n)) = m.contig {
+                for f in &m.frames {
+                    if let Some(info) = get_page_info(f.start_address().as_u64()) {
+                        info.mark_free();
+                    }
+                }
+                // SAFETY: `pa`/`n` is the run `create_contiguous` allocated,
+                // and both reference counts just hit zero.
+                unsafe {
+                    crate::memory::frame_allocator::free_contiguous_frames(
+                        x86_64::PhysAddr::new(pa),
+                        n,
+                    );
+                }
+            } else {
+                for f in m.frames {
+                    free_frame(f);
+                }
             }
         }
     }

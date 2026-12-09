@@ -59,6 +59,8 @@ pub(crate) fn handle(ctx: &mut SyscallContext) -> Option<Result<u64, AbiError>> 
         nr::SYS_FORK | nr::SYS_VFORK => super::sys_fork(ctx),
         nr::SYS_EXECVEAT => super::sys_execveat(ctx),
         nr::SYS_PIDFD_SEND_SIGNAL => super::sys_pidfd_send_signal(ctx),
+        nr::SYS_PROCESS_VM_READV => super::sys_process_vm_rw(ctx, false),
+        nr::SYS_PROCESS_VM_WRITEV => super::sys_process_vm_rw(ctx, true),
         _ => return None,
     })
 }

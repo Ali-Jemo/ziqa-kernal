@@ -3,6 +3,7 @@ pub mod pagecache;
 ///
 /// This module provides the core traits and management logic for
 /// the kernel's filesystem.
+pub mod locks;
 pub mod ramfs;
 pub mod vfs;
 #[cfg(feature = "ziqafs")]
@@ -54,6 +55,7 @@ pub enum FileType {
     Regular,
     Directory,
     CharacterDevice,
+    Symlink,
 }
 
 /// Generic file trait that all filesystem implementations must satisfy.

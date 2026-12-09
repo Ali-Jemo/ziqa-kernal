@@ -29,6 +29,7 @@ pub mod pty;
 pub mod rand;
 pub mod serio;
 pub mod signal;
+pub mod snd;
 pub mod sys;
 #[cfg(feature = "net")]
 pub mod tcp;
@@ -55,6 +56,7 @@ use self::pty::PtyScheme;
 use self::rand::RandScheme;
 use self::serio::SerioScheme;
 use self::signal::SignalScheme;
+use self::snd::SndScheme;
 use self::sys::SysScheme;
 #[cfg(feature = "net")]
 use self::tcp::TcpScheme;
@@ -122,6 +124,55 @@ impl SchemeRegistry {
 
 pub static SCHEME_REGISTRY: Mutex<SchemeRegistry> = Mutex::new(SchemeRegistry::new());
 
+/// Normalize a /proc path or a `proc:` scheme path to its scheme path form.
+fn proc_scheme_path(path: &str) -> Option<alloc::string::String> {
+    let rest = if let Some(rest) = path.strip_prefix("proc:") {
+        rest
+    } else if path == "/proc" || path.starts_with("/proc/") {
+        &path["/proc".len()..]
+    } else {
+        return None;
+    };
+    let mut scheme_path = alloc::string::String::from("proc:");
+    scheme_path.push_str(rest.trim_start_matches('/'));
+    Some(scheme_path)
+}
+
+/// Does the proc scheme serve `path`? `path` may be `/proc/...` or
+/// `proc:...`. Opens and renders it the same way `open` would; used by VFS
+/// existence/stat checks for the scheme-backed /proc namespace.
+pub fn proc_path_exists(path: &str) -> bool {
+    let Some(scheme_path) = proc_scheme_path(path) else {
+        return false;
+    };
+    SCHEME_REGISTRY
+        .lock()
+        .get("proc")
+        .and_then(|s| s.open(&scheme_path, 0).ok())
+        .is_some()
+}
+
+/// True when `path` is a /proc directory the proc scheme lists (root or a
+/// pid directory).
+pub fn proc_is_dir(path: &str) -> bool {
+    let Some(scheme_path) = proc_scheme_path(path) else {
+        return false;
+    };
+    if !proc_path_exists(path) {
+        return false;
+    }
+    let rest = scheme_path.trim_end_matches('/').trim_start_matches("proc:");
+    let rest = rest.trim_start_matches('/');
+    let mut comps = rest.split('/').filter(|c| !c.is_empty());
+    match (comps.next(), comps.next(), comps.next()) {
+        (None, _, _) => true,
+        (Some(c), None, _) => c == "self" || c.bytes().all(|b| b.is_ascii_digit()),
+        // /proc/<pid>/fd is a listed subdirectory.
+        (Some(_), Some("fd"), None) => true,
+        _ => false,
+    }
+}
+
 pub fn init() {
     // Initialize namespace service registry first
     crate::scheme::namespace::init();
@@ -143,6 +194,7 @@ pub fn init() {
     registry.register("timerfd", Box::new(TimerFdScheme));
     registry.register("inotify", Box::new(InotifyScheme));
     registry.register("signal", Box::new(SignalScheme));
+    registry.register("snd", Box::new(SndScheme::new()));
     registry.register("serio", Box::new(SerioScheme::new()));
     registry.register("user", Box::new(UserScheme::new()));
     registry.register("", Box::new(UserScheme::new()));

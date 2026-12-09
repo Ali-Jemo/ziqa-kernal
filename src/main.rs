@@ -368,8 +368,14 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // sprite. `ul-test` boots real userspace compositors (Weston/Hyprland) that
     // need exclusive DRM/BGA ownership — keep the in-kernel painter off.
     // Only spawn the kernel compositor for the headless/no-orbital path.
+    // `kernel-compositor` is the explicit opt-in for harnesses that run
+    // ul-test without a userspace compositor (e.g. wayland-smoke needs a
+    // presentation target for the Wayland server's surfaces).
     #[cfg(not(feature = "you-shell-checkpoint"))]
-    if compositor_display && !cfg!(feature = "orbital") && !cfg!(feature = "ul-test") {
+    if compositor_display
+        && !cfg!(feature = "orbital")
+        && (!cfg!(feature = "ul-test") || cfg!(feature = "kernel-compositor"))
+    {
         ziqa_kernel::process::scheduler::spawn_kthread(
             ziqa_kernel::userspace::compositor::compositor_main,
             core::ptr::null(),

@@ -63,6 +63,8 @@ pub struct SignalState {
     pub restorers: [u64; sig::MAX as usize],
     /// Per-signal `sa_mask`, applied for the duration of the handler.
     pub handler_masks: [u32; sig::MAX as usize],
+    /// SA_ONSTACK per signal: run the handler on sigaltstack.
+    pub onstack: [bool; sig::MAX as usize],
     pub altstack_ss_sp: u64,
     pub altstack_ss_size: u64,
     pub altstack_ss_flags: i32,
@@ -82,6 +84,7 @@ impl SignalState {
             saved_mask: 0,
             restorers: [0; sig::MAX as usize],
             handler_masks: [0; sig::MAX as usize],
+            onstack: [false; sig::MAX as usize],
             altstack_ss_sp: 0,
             altstack_ss_size: 0,
             altstack_ss_flags: 2, // SS_DISABLE
@@ -251,22 +254,37 @@ impl SignalFrame {
 /// redirecting into a corridor with no valid frame.
 fn install_signal_frame(p: &mut super::Process, sig: u8, handler: u64) -> bool {
     let size = core::mem::size_of::<SignalFrame>() as u64;
-    let rsp = p.cpu_state.rsp;
+    // SA_ONSTACK: switch to sigaltstack when one is installed and we are not
+    // already running on it. The frame and handler then live on the alt stack,
+    // so a handler can still run after a stack overflow clobbered the main one.
+    let use_alt = p.signals.onstack[(sig - 1) as usize]
+        && !p.signals.on_altstack
+        && p.signals.altstack_ss_flags == 0
+        && p.signals.altstack_ss_sp != 0
+        && p.signals.altstack_ss_size >= size + 32;
+    let rsp = if use_alt {
+        p.signals.on_altstack = true;
+        p.signals.altstack_ss_sp + p.signals.altstack_ss_size
+    } else {
+        p.cpu_state.rsp
+    };
     // Only require the frame itself to fit above the mapped stack base; RSP
     // normally starts exactly at the top of the stack, so a fixed page of
     // headroom would reject the very first delivery.
-    let stack_base = p
-        .vmas
-        .iter()
-        .filter(|v| v.flags.writable && rsp >= v.start.as_u64() && rsp <= v.end.as_u64())
-        .map(|v| v.start.as_u64())
-        .max();
-    let floor = match stack_base {
-        Some(base) => base.max(4096),
-        None => 4096,
-    };
-    if rsp < floor + size + 32 {
-        return false;
+    if !use_alt {
+        let stack_base = p
+            .vmas
+            .iter()
+            .filter(|v| v.flags.writable && rsp >= v.start.as_u64() && rsp <= v.end.as_u64())
+            .map(|v| v.start.as_u64())
+            .max();
+        let floor = match stack_base {
+            Some(base) => base.max(4096),
+            None => 4096,
+        };
+        if rsp < floor + size + 32 {
+            return false;
+        }
     }
 
     let restorer = p.signals.restorers[(sig - 1) as usize];

@@ -101,6 +101,44 @@ pub fn run_all() -> (u32, u32) {
         ok
     });
 
+    // Snapshot round-trip: TLS bases and ABI metadata survive save/restore.
+    test!("snapshot: TLS bases and ABI round-trip", {
+        use crate::process::snapshot::Snapshotable;
+        let path = "/fat/snapshot-tls-regression";
+        crate::fs::vfs::VFS.write().mount(
+            path,
+            alloc::sync::Arc::new(spin::Mutex::new(crate::fs::ramfs::RamFile::new())),
+        );
+        let mut source = crate::process::Process::new(
+            Pid(1),
+            AbiKind::ZiqaNative,
+            VirtAddr::new(0),
+            VirtAddr::new(0),
+        );
+        let fd = source.fds.alloc_file_at(12, path.as_bytes(), 0x42).unwrap();
+        source.fds.get_mut(fd).unwrap().offset = 37;
+        source.fs_base = 0x7f00_0000_1234;
+        source.gs_base = 0x55;
+        source.abi = AbiKind::RedoxElf;
+        let data = source.snapshot();
+        let mut restored = crate::process::Process::new(
+            Pid(2),
+            AbiKind::LinuxElf,
+            VirtAddr::new(0),
+            VirtAddr::new(0),
+        );
+        let ok = !data.is_empty()
+            && restored.restore(&data)
+            && restored.fs_base == 0x7f00_0000_1234
+            && restored.gs_base == 0x55
+            && restored.abi == AbiKind::RedoxElf
+            && restored.fds.get(12).map(|d| d.offset) == Some(37);
+        if let Some(frame) = restored.page_table_frame {
+            crate::memory::paging::release_user_address_space(frame);
+        }
+        ok
+    });
+
     println!("[TEST] Fixed suite: {}/{} passed", passed, passed + failed);
     (passed, failed)
 }

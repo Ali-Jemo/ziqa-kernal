@@ -394,10 +394,12 @@ pub fn init_process_stack(proc: &mut crate::process::Process) {
             proc.kernel_stack_ptr = kstack_top - cpu_state_size - 8 - 48;
 
             // Mirror the initial context into the process state: execve
-            // resumes through CpuState, and stack_top must be the real rsp.
+            // resumes through CpuState. stack_top stays the VMA anchor at the
+            // top of the stack: the argv/envp strings were written ABOVE
+            // user_rsp, so lowering it here would put them outside every VMA
+            // and stat() on an argv pointer would fail with EFAULT.
             proc.cpu_state.rip = proc.entry_point.as_u64();
             proc.cpu_state.rsp = user_rsp;
-            proc.stack_top = crate::memory::VirtAddr::new(user_rsp);
         }
     }
 }

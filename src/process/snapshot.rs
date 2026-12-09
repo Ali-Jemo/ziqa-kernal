@@ -44,6 +44,29 @@ pub trait Snapshotable {
 pub struct SnapshotManager;
 
 impl SnapshotManager {
+    /// Read only the ABI field of a stored snapshot (header + cpu state + pid).
+    pub fn peek_abi(pid: u64) -> Option<AbiKind> {
+        let path = alloc::format!("/fat/snapshots/{}.snap", pid);
+        let compressed = VFS.read().read_raw_all(&path).ok()?;
+        let data = crate::memory::compression::COMPRESSION_ENGINE.decompress(&compressed, 0)?;
+        let mut off = 0usize;
+        if read_bytes(&data, &mut off, 4)? != SNAP_MAGIC {
+            return None;
+        }
+        if read_u32(&data, &mut off)? != SNAP_VERSION {
+            return None;
+        }
+        off += 20 * 8; // CpuState
+        let _pid = read_u64(&data, &mut off)?;
+        match read_u64(&data, &mut off)? {
+            0 => Some(AbiKind::LinuxElf),
+            1 => Some(AbiKind::Wasm),
+            2 => Some(AbiKind::ZiqaNative),
+            3 => Some(AbiKind::RedoxElf),
+            _ => None,
+        }
+    }
+
     /// Save a process snapshot to FAT32 storage
     pub fn save(proc: &Process) -> bool {
         let snapshot = proc.snapshot();
@@ -191,7 +214,19 @@ pub fn restore_all_at_boot(placeholder_binary: &[u8]) -> usize {
         crate::println!("[Snapshot] Restoring PID {} from snapshot...", snap_pid);
 
         // Spawn a placeholder process
-        let new_pid = match crate::process::scheduler::spawn_elf(placeholder_binary) {
+        // The placeholder must be a process of the snapshot's own ABI: a
+        // Redox ELF on the Linux spawn path would run with the wrong plugin.
+        // (The snapshot's ABI is re-applied by restore_inner afterwards.)
+        let snap_abi = SnapshotManager::peek_abi(*snap_pid);
+        let new_pid = match snap_abi {
+            Some(AbiKind::RedoxElf) => crate::process::scheduler::spawn_redox_elf_with_args(
+                placeholder_binary.to_vec(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            _ => crate::process::scheduler::spawn_elf(placeholder_binary),
+        };
+        let new_pid = match new_pid {
             Some(pid) => pid,
             None => {
                 crate::println!(
@@ -421,6 +456,8 @@ impl Snapshotable for Process {
         push_u64(&mut buf, self.mmap_bump);
         push_u64(&mut buf, self.entry_point.as_u64());
         push_u64(&mut buf, self.stack_top.as_u64());
+        push_u64(&mut buf, self.fs_base);
+        push_u64(&mut buf, self.gs_base);
 
         // CWD
         push_u32(&mut buf, self.cwd_len as u32);
@@ -563,11 +600,18 @@ impl Process {
             3 => AbiKind::RedoxElf,
             _ => return None,
         };
+        // The snapshot was taken in another address space: keeping the
+        // placeholder's VMAs and pages would leave stale mappings under the
+        // restored ones (and the placeholder ELF's base can collide).
+        self.vmas.clear();
         self.priority = read_u64(data, &mut off)? as u8;
         self.brk = read_u64(data, &mut off)?;
         self.mmap_bump = read_u64(data, &mut off)?;
         self.entry_point = x86_64::VirtAddr::new(read_u64(data, &mut off)?);
         self.stack_top = x86_64::VirtAddr::new(read_u64(data, &mut off)?);
+        // Written after stack_top by snapshot(); keep this order in sync.
+        self.fs_base = read_u64(data, &mut off)?;
+        self.gs_base = read_u64(data, &mut off)?;
 
         // CWD
         let cwd_len = read_u32(data, &mut off)? as usize;
@@ -582,10 +626,14 @@ impl Process {
         let vma_count = read_u32(data, &mut off)? as usize;
         self.vmas.clear();
 
-        // Ensure we have a page table frame
-        if self.page_table_frame.is_none() {
-            self.page_table_frame = crate::memory::paging::create_process_page_table();
+        // A restored address space must be private: the caller's placeholder
+        // page table (or the shared kernel table) would mix snapshot pages into
+        // live mappings and, on exit, free frames the original process still
+        // owns. Nothing in the old table is reused, so release it.
+        if let Some(old_frame) = self.page_table_frame.take() {
+            crate::memory::paging::release_user_address_space(old_frame);
         }
+        self.page_table_frame = crate::memory::paging::create_process_page_table();
         let root_frame = self.page_table_frame?;
 
         // Build a mapper from the process's root page table
@@ -714,16 +762,10 @@ impl Process {
                 flags,
                 offset,
             };
-            if fd_idx >= 3 {
-                // Allocate at the lowest free slot, then move it to the exact fd.
-                // The temporary is always <= fd_idx because fd_idx is still empty.
-                let temporary = fds.alloc(desc)?;
-                if temporary != fd_idx {
-                    fds.dup(temporary, Some(fd_idx))?;
-                    fds.close(temporary);
-                }
-            }
-            *fds.get_mut(fd_idx)? = desc;
+            // Snapshot restore builds fresh, unshared descriptions: install
+            // the object at its recorded fd directly (no dup, so no sharing).
+            let entry = alloc::sync::Arc::new(spin::Mutex::new(desc));
+            fds.install(fd_idx, entry);
             fds.paths[fd_idx][..path_len].copy_from_slice(path_bytes);
             fds.path_lens[fd_idx] = path_len;
         }
@@ -789,6 +831,23 @@ mod tests {
             FdTarget::File(_)
         ));
 
+
+        // TLS bases and Redox ABI metadata round-trip through the snapshot.
+        source.fs_base = 0x7f00_0000_1234;
+        source.gs_base = 0x55;
+        source.abi = AbiKind::RedoxElf;
+        let data = source.snapshot();
+        assert!(!data.is_empty());
+        let mut redox_restored = Process::new(
+            Pid(3),
+            AbiKind::LinuxElf,
+            VirtAddr::new(0),
+            VirtAddr::new(0),
+        );
+        assert!(redox_restored.restore(&data));
+        assert_eq!(redox_restored.fs_base, 0x7f00_0000_1234);
+        assert_eq!(redox_restored.gs_base, 0x55);
+        assert_eq!(redox_restored.abi, AbiKind::RedoxElf);
         source
             .fds
             .alloc(FileDesc {

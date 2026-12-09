@@ -183,12 +183,12 @@ pub fn send_init_ipi(apic_id: u32) {
 }
 
 pub fn send_sipi(apic_id: u32, vector: u8) {
-    // SIPI vector: AP starts at physical address (vector << 4). The trampoline
-    // lives at 0x7000, so the caller MUST pass 0x70. Vector range is 0x20-0xFF.
+    // ICR[7:0] is the vector. SIPI starts the AP at vector << 12 (page 0x7 → 0x7000).
+    // Delivery mode is bits 10:8. Level (bit 14) must be 1 except for INIT deassert.
     write_lapic(LAPIC_ICR_HIGH, apic_id << 24);
     write_lapic(
         LAPIC_ICR_LOW,
-        ((vector as u32) << 8) | ((IcrDeliveryMode::StartUp as u32) << 8),
+        (vector as u32) | ((IcrDeliveryMode::StartUp as u32) << 8) | (1 << 14),
     );
     wait_icr_idle();
 }
@@ -197,7 +197,7 @@ pub fn send_ipi_fixed(apic_id: u32, vector: u8) {
     write_lapic(LAPIC_ICR_HIGH, apic_id << 24);
     write_lapic(
         LAPIC_ICR_LOW,
-        ((vector as u32) << 8) | ((IcrDeliveryMode::Fixed as u32) << 8),
+        (vector as u32) | ((IcrDeliveryMode::Fixed as u32) << 8) | (1 << 14),
     );
     wait_icr_idle();
 }
@@ -205,9 +205,10 @@ pub fn send_ipi_fixed(apic_id: u32, vector: u8) {
 pub fn send_ipi_broadcast(vector: u8, shorthand: IcrDestShorthand) {
     write_lapic(
         LAPIC_ICR_LOW,
-        ((vector as u32) << 8)
+        (vector as u32)
             | ((IcrDeliveryMode::Fixed as u32) << 8)
-            | ((shorthand as u32) << 18),
+            | ((shorthand as u32) << 18)
+            | (1 << 14),
     );
     wait_icr_idle();
 }

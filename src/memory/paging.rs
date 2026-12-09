@@ -722,19 +722,26 @@ pub fn clone_user_table_tree(
         }
 
         if level == 1 {
-            // Leaf page: copy entry as-is (already read-only from parent fixup)
+            // Leaf page. Shared frames (memfd/SHM, RefKind::Shared) stay
+            // writable and are not COW: every mapper must see the same page.
             let flags = src[i].flags();
-            // Mark writable pages as COW (read-only)
             let cow_flags = if flags.contains(PageTableFlags::WRITABLE) {
                 if let Some(pi) = crate::memory::page_info::get_page_info(src[i].addr().as_u64()) {
-                    if pi.is_used() {
+                    if pi.is_shared() {
                         let _ = pi.add_ref();
+                        flags
                     } else {
-                        pi.init_used(crate::memory::page_info::RefKind::Cow);
-                        let _ = pi.add_ref();
+                        if pi.is_used() {
+                            let _ = pi.add_ref();
+                        } else {
+                            pi.init_used(crate::memory::page_info::RefKind::Cow);
+                            let _ = pi.add_ref();
+                        }
+                        flags & !PageTableFlags::WRITABLE
                     }
+                } else {
+                    flags & !PageTableFlags::WRITABLE
                 }
-                flags & !PageTableFlags::WRITABLE
             } else {
                 flags
             };
