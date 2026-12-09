@@ -14,6 +14,7 @@ target/
 *.elf
 *.ppm
 *.img
+!assets/test_elf.bin
 
 # IDE and editor files
 .idea/
