@@ -1,0 +1,46 @@
+---
+import Section from '../../layouts/Section.astro';
+import MemoryDiagram from '../../components/MemoryDiagram.astro';
+---
+
+<Section
+  title="Memory"
+  description="ZiqaKernel memory management: the virtual map, RMM frames, the kernel heap, paging, VMAs, compression, and swap."
+  section="architecture"
+  kicker="Memory management"
+>
+  <p class="dek">
+    The bootloader maps physical memory at <code>physical_memory_offset</code>. The kernel then creates its own heap and per-process page tables on top of the Redox Memory Manager in <code>third_party/rmm</code>.
+  </p>
+
+  <MemoryDiagram />
+
+  <h2>Frame allocator and heap</h2>
+  <p>
+    <code>memory::frame_allocator::rmm_init_from_bootinfo</code> consumes the bootloader map. The global <code>FRAME_ALLOCATOR</code> is the <code>BootInfoFrameAllocator</code> wrapper. <code>HEAP_START</code> is <code>0x4444_4444_0000</code> and <code>HEAP_SIZE</code> is 128 MiB. The heap uses <code>linked_list_allocator</code> with a spin lock. Locks that the fault path can nest under are wrapped in <code>IrqMutex</code>, which disables interrupts for the critical section so a timer tick cannot deadlock a holder.
+  </p>
+  <p>
+    The heap address sits inside the low canonical half. <code>USER_ADDR_MAX</code> is <code>0x0000_8000_0000_0000</code>. Current Linux <code>mmap</code>, including <code>MAP_FIXED</code>, rejects any range that overlaps the heap, and the ELF loader checks overlap as well. The memory-layout note says this guard does not by itself prove address-space isolation. Kernel <code>.text</code> is linked at <code>0x100000</code> (<code>linker.ld</code>), also below that limit.
+  </p>
+
+  <h2>Paging</h2>
+  <p>
+    x86_64 uses 4-level paging through the <code>x86_64</code> crate. A virtual address splits into PML4, PDPT, PD, PT, and a 12-bit offset inside a 4 KiB frame. Each process gets its own PML4 from <code>create_process_page_table</code>. <code>clone_user_table_tree</code> deep-copies all four levels, including kernel-half subtrees. Page faults demand-fill not-present pages that a VMA covers. <code>verify_user_region</code> checks VMA containment, not that a present translation already exists.
+  </p>
+  <p>
+    VMAs live in <code>src/process/vma.rs</code> and replace a single static region for <code>mmap</code> and <code>brk</code>. Copy-on-write fork clones the user’s page tables and handles the fault in the pager when a write hits a shared page.
+  </p>
+
+  <h2>Compression, eviction, swap</h2>
+  <p>
+    <code>src/memory/compression</code> builds an adaptive compressor and a <code>CompressedPageStore</code> on top of <code>lz4_flex</code>. <code>src/memory/eviction.rs</code> implements a CLOCK scan and marks swapped PTEs with an available bit (bit 10; compressed pages use bit 9). <code>src/memory/swap.rs</code> stores 4 KiB pages in a small RAM area (64 pages by default) or on a block device.
+  </p>
+  <p>
+    The project’s own status text is narrower than the file list: an LZ4 store is not proof of memory savings, and the swap/eviction path has limitations. A November 2026 changelog entry still described the swap tier as dead code and the compressed store as costing a frame per compressed page. Read those modules against the README before treating swap as a working feature.
+  </p>
+
+  <h2>Privilege stacks</h2>
+  <p>
+    User code runs at Ring 3 on the user stack. An interrupt, exception, or syscall switches to the kernel stack pointer in the TSS (<code>RSP0</code>). The CPU pushes SS, RSP, RFLAGS, CS, and RIP. Double faults use IST index 0, a dedicated stack configured with the GDT, so a stack overflow can still be reported. Per-CPU data remembers the kernel stack top that the <code>syscall</code> entry should use, and the scheduler updates it on every context switch.
+  </p>
+</Section>

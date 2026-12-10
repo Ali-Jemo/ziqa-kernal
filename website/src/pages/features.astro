@@ -1,0 +1,88 @@
+---
+import Section from '../layouts/Section.astro';
+---
+
+<Section
+  title="Features"
+  description="Subsystems and Cargo features that exist in the ZiqaKernel source tree, with experimental paths labeled as such."
+  kicker="Source map"
+>
+  <p class="dek">
+    The default Cargo feature set is <code>full</code>. It turns on the shell, VFS, ZiqaFS, FAT32, networking, eBPF, DRM, the games demos, WASM, and Zig hot paths. Orbital, the kernel compositor, Wayland, and YOU Shell are separate flags and are not part of <code>full</code>.
+  </p>
+
+  <h2>Design goals present in the code</h2>
+  <ul class="clean">
+    <li>One kernel binary hosts more than one userspace ABI through the <code>AbiPlugin</code> trait in <code>src/abi/mod.rs</code>.</li>
+    <li>Resources are schemes: open, read, write, ioctl, and close on a named provider, in the style of Redox.</li>
+    <li>Processes carry a capability space instead of a Unix ACL. Tokens name a resource kind and read, write, execute, and delegate bits.</li>
+    <li>Hot paths can be Zig. <code>build.rs</code> links <code>libblitter</code> and <code>libkernelops</code> when <code>zig-hotpaths</code> is on.</li>
+    <li>The in-kernel shell, VFS, and self-tests exist so the kernel can be exercised in QEMU without a full userspace distribution.</li>
+  </ul>
+
+  <h2>Core</h2>
+  <div class="grid two">
+    <article class="card">
+      <h3>Boot and architecture</h3>
+      <p>x86_64 brings up a GDT, IDT, PIC or APIC, per-CPU data through GS.base, and <code>syscall</code>/<code>sysret</code>. Source trees also exist for <code>x86</code>, <code>aarch64</code>, and <code>riscv64</code>. The README’s verified boot result is x86_64 QEMU.</p>
+    </article>
+    <article class="card">
+      <h3>Memory</h3>
+      <p>Four-level paging, an RMM frame allocator filled from the bootloader memory map, a 128 MiB linked-list heap, per-process page tables, VMAs, and copy-on-write fork support in the scheduler and pager.</p>
+    </article>
+    <article class="card">
+      <h3>Processes</h3>
+      <p>PIDs, trap frames, a file-descriptor table, signals, and a snapshot format. The scheduler orders a ready set by virtual runtime.</p>
+    </article>
+    <article class="card">
+      <h3>Self-tests</h3>
+      <p><code>make test</code> boots a release image under QEMU and expects a <code>[TEST] Results:</code> line. Suites live in <code>src/tests.rs</code> and the <code>tests_*.rs</code> modules. <code>cargo test</code> cannot link this <code>no_std</code> kernel.</p>
+    </article>
+  </div>
+
+  <h2>Files, devices, and IPC</h2>
+  <div class="grid two">
+    <article class="card">
+      <h3>VFS and filesystems</h3>
+      <p>A virtual filesystem with mount points, an in-memory ramfs, FAT32 (<code>fat32</code>), and the journaled ZiqaFS (<code>ziqafs</code>). Both filesystem features are in the default set and depend on <code>vfs</code>.</p>
+    </article>
+    <article class="card">
+      <h3>PCI drivers</h3>
+      <p>A device manager matches a <code>Driver</code> trait against a CF8/CFC PCI scan. Registered drivers include VirtIO block and network, VirtIO GPU, ATA, AHCI, NVMe, xHCI, and Intel HDA-style audio. Registration is not a claim of a finished USB or audio stack.</p>
+    </article>
+    <article class="card">
+      <h3>Networking</h3>
+      <p>The <code>net</code> feature depends on smoltcp with Ethernet, IPv4, TCP, UDP, ICMP, DHCPv4, and DNS. The shell can run <code>netstat</code>, <code>ping</code>, and <code>wget</code>. Ping’s own help text limits ICMP under SLIRP to the gateway.</p>
+    </article>
+    <article class="card">
+      <h3>IPC</h3>
+      <p>Fixed ring channels (256-byte messages, 16 slots, 32 channels), shared memory, memfd, signals, a compositor ring, and the ZDP display scheme. An io_uring-shaped queue lives in <code>src/io/uring.rs</code> and should be treated as experimental.</p>
+    </article>
+  </div>
+
+  <h2>Optional and experimental</h2>
+  <table>
+    <thead>
+      <tr><th>Feature</th><th>What the manifest and code say</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ebpf</code></td><td>In-kernel eBPF instruction type, verifier, VM, maps, and attach points. Included in <code>full</code>.</td></tr>
+      <tr><td><code>wasm</code></td><td>A WASM plugin and a small WASI surface. The interpreter runs in kernel space. Included in <code>full</code>.</td></tr>
+      <tr><td><code>drm</code></td><td>DRM driver module compiled only with this flag. Included in <code>full</code>. A working accelerated desktop is not established.</td></tr>
+      <tr><td><code>games</code></td><td>In-kernel Doom fire demo and Tetris. Included in <code>full</code>.</td></tr>
+      <tr><td><code>zig-hotpaths</code></td><td>Builds and links the Zig blitter and kernel ops. Included in <code>full</code>. A default build needs Zig.</td></tr>
+      <tr><td><code>fast-dev</code></td><td>Shell and VFS only, for a smaller check.</td></tr>
+      <tr><td><code>orbital</code> / <code>embed-orbital</code></td><td>Redox-derived Orbital compositor. <code>make run-gui</code> builds this path, not YOU Shell.</td></tr>
+      <tr><td><code>kernel-compositor</code></td><td>In-kernel compositor over shared-memory surfaces and legacy channel 3.</td></tr>
+      <tr><td><code>wayland</code></td><td>Depends on <code>net</code>. An in-tree Wayland server exists under <code>src/wayland</code> and is experimental.</td></tr>
+      <tr><td><code>you-shell-checkpoint</code></td><td>Pulls in <code>you-shell-core</code>. A separate display stack from Orbital.</td></tr>
+      <tr><td><code>soak</code> / <code>fault-injection</code></td><td>Long-run heartbeat and a fault helper used by <code>make soak</code> and <code>make test-fault</code>.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Explicitly out of scope today</h2>
+  <p>
+    The README states that USB, audio, graphics, networking, SMP, and non-x86 targets must not be treated as complete merely because a probe or a source file exists. Randomness uses RDRAND when the CPU provides it, and otherwise a TSC-seeded SplitMix64 generator that the project calls non-cryptographic. LZ4 page compression and the swap/eviction code have documented limitations; their presence is not evidence of measured memory savings or of working swap.
+  </p>
+  <p>Planned work is collected on the <a href="/roadmap">roadmap</a>.</p>
+</Section>

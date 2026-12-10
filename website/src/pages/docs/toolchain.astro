@@ -1,0 +1,51 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Toolchain"
+  description="Rust nightly, bootimage, QEMU, Zig, and host tools required to build ZiqaKernel."
+  section="docs"
+  kicker="Prerequisites"
+>
+  <p class="dek">
+    Versions follow <code>rust-toolchain.toml</code> and <code>Cargo.toml</code>. The toolchain file selects the nightly channel rather than a pinned date.
+  </p>
+
+  <h2>Rust</h2>
+  <table>
+    <thead>
+      <tr><th>Item</th><th>Value in the repo</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Channel</td><td><code>nightly</code></td></tr>
+      <tr><td>Components</td><td><code>rust-src</code>, <code>llvm-tools-preview</code></td></tr>
+      <tr><td>Targets</td><td><code>x86_64-unknown-none</code>, <code>x86_64-unknown-redox</code>, <code>aarch64-unknown-none</code></td></tr>
+      <tr><td>Edition</td><td>2024</td></tr>
+      <tr><td>rust-version field</td><td>1.86</td></tr>
+      <tr><td>Boot image</td><td><code>cargo-bootimage</code>, installed from crates.io, not from the toolchain file</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Nightly is required for kernel features such as <code>abi_x86_interrupt</code> and the <code>x86_64</code> crate’s nightly instruction support. <code>panic = "abort"</code> is set on both the dev and release profiles. There is no unwinding runtime.
+  </p>
+
+  <h2>Zig</h2>
+  <p>
+    <code>build.rs</code> runs <code>zig build -Dtarget=x86_64-freestanding-none -Dskip-cargo=true --release=fast</code> when <code>zig-hotpaths</code> is enabled, then links <code>libblitter</code> and <code>libkernelops</code> from <code>zig-out/lib</code>. The default <code>full</code> feature set includes that flag. <code>make zig-check</code> compiles <code>src/zig/blitter.zig</code> on its own. <code>fast-dev</code> omits Zig.
+  </p>
+
+  <h2>Emulator and host tools</h2>
+  <ul class="clean">
+    <li><code>qemu-system-x86_64</code> for the primary target. <code>qemu-system-aarch64</code> is what <code>make run-aarch64</code> invokes.</li>
+    <li>GNU make. The Makefile’s shell is <code>zsh</code>.</li>
+    <li>For <code>disk.img</code>: <code>parted</code>, <code>mkfs.vfat</code>, <code>mtools</code> (<code>mcopy</code>), and <code>truncate</code>.</li>
+    <li><code>make run-gui</code> additionally depends on <code>tools/run-gui.sh</code>. The changelog describes a <code>socat</code> attachment for the serial port.</li>
+    <li><code>sccache</code> is optional. <code>make install-sccache</code> installs it with Cargo.</li>
+  </ul>
+
+  <h2>Host operating system</h2>
+  <p>
+    The build is a cross compile from a hosted OS to <code>x86_64-unknown-none</code>. Linux is the environment the Makefile and QEMU scripts assume. Paths are case-sensitive. Nothing in the kernel build targets the host as the place where the kernel runs.
+  </p>
+</Section>

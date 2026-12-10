@@ -1,0 +1,45 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Interrupts"
+  description="ZiqaKernel interrupt setup on x86_64: IDT, PIC, local APIC, I/O APIC redirects, the timer, and application-processor startup."
+  section="architecture"
+  kicker="Interrupts and SMP"
+>
+  <p class="dek">
+    Early boot programs a legacy 8259 PIC so the machine has a defined interrupt controller before ACPI is parsed. If ACPI tables are present, the kernel switches to the local APIC and masks the PIC.
+  </p>
+
+  <h2>Descriptors</h2>
+  <p>
+    <code>arch::x86_64::gdt::init</code> installs the GDT and TSS. <code>interrupts::init_idt</code> loads the IDT. The kernel enables the <code>abi_x86_interrupt</code> nightly feature for interrupt handlers. Interrupt 0x80 is a Ring 3 gate used as a legacy syscall entry; its handler is an assembly stub rather than a bare <code>x86-interrupt</code> function, so user registers survive.
+  </p>
+  <p>
+    CPU feature init runs in the same phase. When leaf 7 of CPUID reports them, CR4 gains SMEP (supervisor execution prevention), SMAP (supervisor access prevention), and UMIP (user-mode instruction prevention). A self-test checks that the bits <code>init</code> enabled are still set. QEMU TCG often exposes SMEP and SMAP; UMIP is optional. Enabling those bits is part of the boot path, and the project still says the kernel is not a security boundary.
+  </p>
+
+  <h2>APIC path</h2>
+  <p>When <code>ACPI_INFO</code> is populated, <code>init</code>:</p>
+  <ul class="clean">
+    <li>Enables the local APIC on the bootstrap processor and initializes it from the MADT.</li>
+    <li>Records the BSP APIC id in per-CPU data.</li>
+    <li>Disables the legacy PIC.</li>
+    <li>Redirects IRQ 1 to the keyboard vector, IRQ 12 to the mouse vector, and IRQ 2 to the timer vector, all targeted at the BSP.</li>
+    <li>Calibrates the APIC timer, starts it periodic, calibrates the TSC, and calls <code>smp::boot_aps</code>.</li>
+  </ul>
+  <p>
+    Application-processor startup in this tree follows the usual INIT-SIPI-SIPI sequence, with per-CPU data addressed through the GS base. IPI helpers exist for reschedule and TLB shootdown. The testing guide warns that QEMU TCG application-processor bring-up can stall; soak defaults to a single CPU for that reason. SMP code in the tree is not, by itself, a claim of a stable multi-processor kernel.
+  </p>
+
+  <h2>Timer</h2>
+  <p>
+    The monotonic clock and scheduler preemption ride on the timer interrupt. Historical notes describe a move from a PIT-based calibration that could compute a zero tick count, over to a spin calibration. The current <code>init</code> calls <code>calibrate_timer(10)</code> and <code>calibrate_tsc(10)</code>. Shell frame pacing elsewhere in the tree also samples the TSC directly. Treat published “50 ms to shell” figures as historical measurements, not as a number this site guarantees.
+  </p>
+
+  <h2>Other architectures</h2>
+  <p>
+    The aarch64 tree has a GIC, a generic timer, and an exception vector table. The riscv64 tree has an HLIC, a PLIC, and an exception path. They compile under their own <code>target_arch</code> gates. No release note in the README records a successful boot on those targets.
+  </p>
+</Section>

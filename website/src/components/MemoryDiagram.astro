@@ -1,0 +1,38 @@
+---
+const caption =
+  'x86_64 virtual map from conductor/docs/MEMORY_LAYOUT.md and src/memory/heap.rs. Addresses are abbreviated.';
+---
+
+<figure class="diagram">
+  <figcaption>{caption}</figcaption>
+  <svg class="mem" viewBox="0 0 640 420" role="img" aria-labelledby="mem-title mem-desc">
+    <title id="mem-title">ZiqaKernel virtual address space</title>
+    <desc id="mem-desc">
+      High half starts at 0xFFFF800000000000 for the physical map and kernel mappings.
+      The low canonical half holds user mappings, shared-memory slots at 0x80000000,
+      and the 128 MiB kernel heap at 0x444444440000. Kernel text is linked at 0x100000.
+    </desc>
+    <g font-family="IBM Plex Mono, ui-monospace, monospace">
+      <rect x="40" y="16" width="560" height="78" rx="8" fill="var(--bg-muted)" stroke="var(--line)" />
+      <text x="56" y="46">0xFFFFFFFFFFFFFFFF</text>
+      <text x="56" y="72" fill="var(--muted)">Kernel mappings and physical window</text>
+      <text x="430" y="46" fill="var(--faint)">high half</text>
+
+      <rect x="40" y="106" width="560" height="52" rx="8" fill="var(--bg)" stroke="var(--line)" />
+      <text x="56" y="138" fill="var(--muted)">0xFFFF800000000000  physical_memory_offset</text>
+
+      <rect x="40" y="170" width="560" height="36" rx="8" fill="transparent" stroke="var(--line)" stroke-dasharray="4 4" />
+      <text x="56" y="194" fill="var(--faint)">unmapped gap · user canonical end 0x00007FFFFFFFFFFF</text>
+
+      <rect x="40" y="218" width="560" height="70" rx="8" fill="var(--bg-muted)" stroke="var(--accent)" />
+      <text x="56" y="248">0x444444440000</text>
+      <text x="56" y="272" fill="var(--muted)">Kernel heap, 128 MiB, inside the low half</text>
+
+      <rect x="40" y="300" width="560" height="48" rx="8" fill="var(--bg-elev)" stroke="var(--line)" />
+      <text x="56" y="330">0x80000000  shared memory, 16 MiB stride</text>
+
+      <rect x="40" y="360" width="560" height="44" rx="8" fill="var(--bg-elev)" stroke="var(--line)" />
+      <text x="56" y="388">User ELF and stacks · kernel .text linked at 0x100000</text>
+    </g>
+  </svg>
+</figure>

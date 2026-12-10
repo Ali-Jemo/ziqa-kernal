@@ -1,0 +1,50 @@
+---
+import type { Lang } from '../data/site';
+
+interface Props {
+  lang?: Lang;
+}
+
+const { lang = 'en' } = Astro.props;
+const caption =
+  lang === 'ar'
+    ? 'مسار الإقلاع كما ينفذه init() في src/init.rs بعد دخول kernel_main.'
+    : 'Boot path implemented by init() in src/init.rs after kernel_main.';
+
+const steps =
+  lang === 'ar'
+    ? [
+        ['محمّل الإقلاع', 'rust-bootloader المصحح في third_party/bootloader-0.9.34-fixed، مع إزاحة الذاكرة الفيزيائية 0xFFFF800000000000.'],
+        ['kernel_main', 'نقطة الدخول في src/main.rs عبر ماكرو entry_point من المحمّل.'],
+        ['المعالج والاستدعاءات', 'GDT وIDT وPIC، ثم تفعيل SYSCALL/SYSRET عبر سجلات STAR وLSTAR وSFMASK.'],
+        ['الذاكرة', 'مخصّص الإطارات RMM، ثم كومة بحجم 128 ميبيبايت، ثم مخطّط صفحات النواة.'],
+        ['المجدول', 'تهيئة المجدول قبل مسح أجهزة PCI.'],
+        ['التعريفات', 'تسجيل VirtIO وATA وGPU وxHCI وAHCI وNVMe والصوت، ثم مطابقتها بأجهزة PCI.'],
+        ['ACPI والمعالجات', 'إن وُجد ACPI: APIC محلي، مؤقت، ومعالجات إضافية. وإلا يبقى PIC القديم.'],
+        ['سجل ABI', 'تسجيل Linux وRedox وZiqaNative، وWASM عند تفعيل الميزة.'],
+      ]
+    : [
+        ['Bootloader', 'Patched rust-bootloader in third_party/bootloader-0.9.34-fixed. Physical memory is mapped at 0xFFFF800000000000.'],
+        ['kernel_main', 'Entry in src/main.rs, invoked through the bootloader entry_point macro.'],
+        ['CPU and syscalls', 'GDT, IDT, and the legacy PIC, then SYSCALL/SYSRET via the STAR, LSTAR, and SFMASK MSRs.'],
+        ['Memory', 'RMM frame allocator, a 128 MiB kernel heap, then the kernel page mapper.'],
+        ['Scheduler', 'The scheduler is initialized before the PCI scan.'],
+        ['Drivers', 'VirtIO, ATA, GPU, xHCI, AHCI, NVMe, and audio drivers are registered and matched to PCI devices.'],
+        ['ACPI and CPUs', 'With ACPI: local APIC, timer, and application processors. Without it, the legacy PIC stays in use.'],
+        ['ABI registry', 'Linux, Redox, and ZiqaNative are registered. WASM joins them when that feature is enabled.'],
+      ];
+---
+
+<figure class="diagram">
+  <figcaption>{caption}</figcaption>
+  <ol class="flow">
+    {
+      steps.map(([title, body]) => (
+        <li>
+          <strong>{title}</strong>
+          <span>{body}</span>
+        </li>
+      ))
+    }
+  </ol>
+</figure>

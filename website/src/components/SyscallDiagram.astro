@@ -1,0 +1,23 @@
+<figure class="diagram">
+  <figcaption>
+    Two x86_64 entries reach the same Rust handler. The Linux ABI behind that handler is partial.
+  </figcaption>
+  <ol class="flow">
+    <li>
+      <strong>User code</strong>
+      <span><code>syscall</code> (64-bit System V) or <code>int 0x80</code> (a Ring 3 IDT gate).</span>
+    </li>
+    <li>
+      <strong>CPU setup</strong>
+      <span><code>init_syscalls</code> enables EFER.SCE and programs STAR, LSTAR, and SFMASK. The IDT also installs interrupt 0x80.</span>
+    </li>
+    <li>
+      <strong>rust_syscall_handler</strong>
+      <span>Reads the number from RAX and arguments from RDI, RSI, RDX, R10, R8, and R9.</span>
+    </li>
+    <li>
+      <strong>ABI plugin</strong>
+      <span>The current process kind selects Linux, Redox, ZiqaNative, or WASM. The plugin’s <code>handle_syscall</code> returns a value in RAX.</span>
+    </li>
+  </ol>
+</figure>

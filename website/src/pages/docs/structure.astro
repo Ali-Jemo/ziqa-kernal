@@ -1,0 +1,57 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Project structure"
+  description="Directory map of the ZiqaKernel repository."
+  section="docs"
+  kicker="Tree"
+>
+  <p class="dek">
+    The kernel crate root is the repository root. <code>src/lib.rs</code> declares modules. <code>src/main.rs</code> is the binary.
+  </p>
+
+  <pre><code>ziqa-kernal/
+├── src/                  kernel
+│   ├── main.rs           kernel_main
+│   ├── init.rs           hardware and ABI registration
+│   ├── abi/              Linux, Redox, ZiqaNative, WASM
+│   ├── arch/             x86_64, x86, aarch64, riscv64
+│   ├── memory/           frames, heap, paging, compression, swap
+│   ├── process/          scheduler, signals, VMA, snapshots
+│   ├── drivers/          PCI and device drivers
+│   ├── fs/               VFS, ramfs, FAT32, ZiqaFS
+│   ├── scheme/           scheme providers
+│   ├── ipc/              channels, shm, ZDP
+│   ├── capability/       capability tokens
+│   ├── ebpf/             verifier, VM, maps
+│   ├── net/              smoltcp stack
+│   ├── shell.rs          in-kernel shell
+│   ├── zig/              blitter, kernel ops, Doom port
+│   └── wayland/          experimental in-kernel Wayland server
+├── gui/                  YOU Shell and Orbital
+├── userspace/            guest programs and probes
+├── libs/                 ziqa_sys and ziqa_crt0
+├── third_party/          RMM, bootloader, orbclient, orbfont
+├── docs/                 testing, memory, security workflow
+├── conductor/            syscall notes, changelog, historical roadmap
+├── scripts/              QEMU and probe harnesses
+├── Cargo.toml
+├── Makefile
+├── build.rs              Zig hot-path link step
+├── build.zig
+├── linker.ld
+└── rust-toolchain.toml</code></pre>
+
+  <h2>What belongs where</h2>
+  <ul class="clean">
+    <li>Boot policy and demo startup stay in <code>main.rs</code>. <code>init.rs</code> is only the early hardware and registry sequence. A comment in that file says the split exists so demos do not keep accumulating inside initialization.</li>
+    <li>Architecture crates are compiled one at a time. Editing <code>src/arch/x86_64</code> does not change the aarch64 modules, and the reverse is also true.</li>
+    <li><code>gui/orbital-master</code> is a vendored compositor with its own license. <code>gui/you-shell-core</code> is a separate UI library. Integration notes are <code>gui/orbital-master/ZIQA_INTEGRATION.md</code> and <code>gui/LIVE_PATH.md</code>.</li>
+    <li><code>userspace/probes</code> holds the Linux ABI probe suite invoked by <code>make ul-probe</code>. Failures are recorded alongside the probes.</li>
+    <li><code>conductor/</code> is design history. The kernel roadmap file in that directory labels itself historical and points readers back at the README.</li>
+  </ul>
+
+  <p>Module-by-module notes are on the <a href="/docs/modules">module reference</a>.</p>
+</Section>

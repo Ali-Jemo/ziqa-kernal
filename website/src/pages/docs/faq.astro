@@ -1,0 +1,60 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="FAQ"
+  description="Straight answers about ZiqaKernel’s status, versions, hardware, Linux compatibility, and graphics."
+  section="docs"
+  kicker="Questions"
+>
+  <h2>Is this a production operating system?</h2>
+  <p>
+    No. The README calls it early research and says it is not production-ready or security-hardened. Use it in QEMU for study and experiments.
+  </p>
+
+  <h2>Which version number is real?</h2>
+  <p>
+    <code>Cargo.toml</code> says <code>0.1.0</code>. The boot log and the VGA banner say <code>ZiqaKernel v1.0</code>. The shell prompt says <code>v0.1</code>. All three are in the tree. This site uses 0.1.0 when it needs a package version, and it quotes the boot string when it describes a serial log.
+  </p>
+
+  <h2>Does it run on real hardware?</h2>
+  <p>
+    The documented boot is headless QEMU on x86_64. Physical hardware is unverified. aarch64 and riscv64 sources exist; the testing guide says those Make targets do not establish a successful boot.
+  </p>
+
+  <h2>Can it run Linux programs?</h2>
+  <p>
+    It can load x86_64 Linux ELF binaries through the Linux plugin, including the static musl probes under <code>userspace/probes</code>. Syscall coverage is partial. A program that starts is not evidence that the calls it makes have Linux semantics.
+  </p>
+
+  <h2>Is the WASM runtime sandboxed?</h2>
+  <p>
+    The WASM interpreter runs in kernel space when the <code>wasm</code> feature is enabled. That is the opposite of a userspace sandbox.
+  </p>
+
+  <h2>Which desktop starts with <code>make run-gui</code>?</h2>
+  <p>
+    Orbital, from <code>gui/orbital-master</code>, with self-tests skipped. YOU Shell, the kernel compositor, and the Wayland experiment are other feature flags. Hyprland and Omarchy are compatibility targets named in the GUI notes, not Make targets with a verified session.
+  </p>
+
+  <h2>Is the entropy source cryptographic?</h2>
+  <p>
+    RDRAND is used when the CPU has it. Otherwise <code>src/scheme/rand.rs</code> falls back to SplitMix64 seeded from the TSC. The project says that fallback is not cryptographically secure.
+  </p>
+
+  <h2>Why does <code>make run</code> kill QEMU?</h2>
+  <p>
+    The <code>kill-qemu</code> recipe sends <code>SIGKILL</code> to <code>qemu-system-x86_64</code> so a previous run cannot hold a lock on the disk image. It does not filter by command line. Do not use it on a machine where other guests matter.
+  </p>
+
+  <h2>What is YOU OS?</h2>
+  <p>
+    The README uses YOU OS for the userspace and desktop exploration around the kernel: YOU Shell, Orbital, and related experiments. ZiqaKernel is the kernel. The names appear together because they share this repository.
+  </p>
+
+  <h2>Where is the license?</h2>
+  <p>
+    <a href="/license">MIT or Apache-2.0</a>. Copyright in those files is held by Ali Hussein Hadi Obais. The maintainer publishes the project as Ali Jemo (JEMO) on GitHub as Ali-Jemo and on X as @AliJem0.
+  </p>
+</Section>

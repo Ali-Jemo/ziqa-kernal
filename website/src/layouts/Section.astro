@@ -1,0 +1,57 @@
+---
+import Base from './Base.astro';
+import { homeHref, rail } from '../data/site';
+import type { Lang } from '../data/site';
+
+interface Props {
+  title: string;
+  description: string;
+  lang?: Lang;
+  section?: 'docs' | 'architecture' | 'none';
+  kicker?: string;
+}
+
+const { title, description, lang = 'en', section = 'none', kicker } = Astro.props;
+const links = section === 'none' ? [] : rail(section, lang);
+const path = Astro.url.pathname.length > 1 && Astro.url.pathname.endsWith('/')
+  ? Astro.url.pathname.slice(0, -1)
+  : Astro.url.pathname || '/';
+const home = homeHref(lang);
+const sectionHref = section === 'docs' ? (lang === 'ar' ? '/ar/docs' : '/docs') : section === 'architecture' ? (lang === 'ar' ? '/ar/architecture' : '/architecture') : '';
+const sectionLabel = section === 'docs' ? (lang === 'ar' ? 'التوثيق' : 'Docs') : section === 'architecture' ? (lang === 'ar' ? 'البنية' : 'Architecture') : '';
+---
+
+<Base title={title} description={description} lang={lang}>
+  <div class="page">
+    {
+      section !== 'none' ? (
+        <div class="with-rail">
+          <nav class="rail" aria-label={sectionLabel}>
+            {links.map((item) => (
+              <a href={item.href} aria-current={item.href === path ? 'page' : undefined}>
+                {item.label}
+              </a>
+            ))}
+          </nav>
+          <article class="prose">
+            <p class="crumbs">
+              <a href={home}>{lang === 'ar' ? 'زيقا' : 'Ziqa'}</a>
+              {' / '}
+              <a href={sectionHref}>{sectionLabel}</a>
+              {path !== sectionHref ? ` / ${title}` : ''}
+            </p>
+            {kicker && <p class="kicker">{kicker}</p>}
+            <h1>{title}</h1>
+            <slot />
+          </article>
+        </div>
+      ) : (
+        <article class="prose">
+          {kicker && <p class="kicker">{kicker}</p>}
+          <h1>{title}</h1>
+          <slot />
+        </article>
+      )
+    }
+  </div>
+</Base>

@@ -1,0 +1,92 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Module reference"
+  description="A module-by-module map of the ZiqaKernel crate, grounded in src/lib.rs and the submodules beside it."
+  section="docs"
+  kicker="Reference"
+>
+  <p class="dek">
+    Feature gates follow <code>Cargo.toml</code>. A module that is always declared can still contain functions that only run on x86_64.
+  </p>
+
+  <h2>Always in the crate</h2>
+  <table>
+    <thead>
+      <tr><th>Module</th><th>Responsibility</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>abi</code></td><td>Plugin trait, syscall entry glue, user copies, Linux, Redox, ZiqaNative, WASM.</td></tr>
+      <tr><td><code>arch</code></td><td>Target switch. x86_64 implements GDT, IDT, APIC, SMP, per-CPU data, syscall entry, and CPU features.</td></tr>
+      <tr><td><code>boot_screen</code></td><td>Early VGA banner, including the “ZiqaKernel v1.0” line.</td></tr>
+      <tr><td><code>capability</code></td><td>Tokens, permission bits, delegation, revocation tree.</td></tr>
+      <tr><td><code>common</code></td><td>Shared helpers used across subsystems.</td></tr>
+      <tr><td><code>drivers</code></td><td>PCI, ACPI, block, net, GPU, input, USB, audio, framebuffer, UART.</td></tr>
+      <tr><td><code>event</code></td><td>Kernel event types shared with input and the compositor.</td></tr>
+      <tr><td><code>fs</code></td><td>Path normalization, the <code>File</code> trait, VFS, ramfs, and feature-gated FAT32 and ZiqaFS.</td></tr>
+      <tr><td><code>scheme</code></td><td>Scheme trait and the registry populated by <code>scheme::init</code>.</td></tr>
+      <tr><td><code>init</code></td><td>Early init and <code>init_abi_registry</code>.</td></tr>
+      <tr><td><code>io</code></td><td><code>io_uring</code>-shaped queues.</td></tr>
+      <tr><td><code>ipc</code></td><td>Ring channels, shared memory, memfd, signals, compositor ring, ZDP.</td></tr>
+      <tr><td><code>klog</code></td><td>Leveled kernel log read back by the shell’s <code>klog</code> command.</td></tr>
+      <tr><td><code>memory</code></td><td>RMM frames, heap, paging, heap statistics, compression, CLOCK eviction, swap.</td></tr>
+      <tr><td><code>process</code></td><td>Process objects, scheduler, signals, VMA, snapshots.</td></tr>
+      <tr><td><code>sync</code></td><td>Futex, wait queues, and wait conditions.</td></tr>
+      <tr><td><code>timer</code></td><td>Tick counter, uptime, TSC calibration.</td></tr>
+      <tr><td><code>tracepoints</code></td><td>Tracepoint sites, including those eBPF programs can attach to when that feature is on.</td></tr>
+      <tr><td><code>worker_pool</code></td><td>Kernel worker pool.</td></tr>
+      <tr><td><code>userspace</code></td><td>In-kernel compositor, demo client, and related launchers.</td></tr>
+      <tr><td><code>tests</code>, <code>tests_fixed</code>, <code>tests_mem</code>, <code>tests_sched</code>, <code>tests_security</code></td><td>Boot-time <code>test!</code> suites. Network tests compile with <code>net</code>.</td></tr>
+      <tr><td><code>bench_fork</code>, <code>bench_tlb</code></td><td>Microbenchmarks, not part of the default pass/fail summary.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Feature-gated</h2>
+  <table>
+    <thead>
+      <tr><th>Module</th><th>Flag</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>shell</code>, <code>edit</code></td><td><code>shell</code> (requires <code>vfs</code>)</td></tr>
+      <tr><td><code>net</code>, <code>tests_net</code></td><td><code>net</code> (smoltcp)</td></tr>
+      <tr><td><code>ebpf</code></td><td><code>ebpf</code></td></tr>
+      <tr><td><code>doom</code>, <code>tetris</code></td><td><code>games</code></td></tr>
+      <tr><td><code>wayland</code></td><td><code>wayland</code></td></tr>
+      <tr><td><code>you_shell_checkpoint</code></td><td><code>you-shell-checkpoint</code></td></tr>
+      <tr><td><code>zig_ffi</code>, <code>zig_kernel_ops</code></td><td><code>zig-hotpaths</code></td></tr>
+      <tr><td><code>soak</code></td><td><code>soak</code></td></tr>
+      <tr><td><code>fault_injection</code></td><td><code>fault-injection</code></td></tr>
+    </tbody>
+  </table>
+
+  <h2>eBPF</h2>
+  <p>
+    <code>src/ebpf</code> defines the 8-byte instruction, ALU and jump opcodes, a verifier, a VM, maps, and an attach path. The changelog lists hash maps, tail calls, bounded loops, and syscall tracepoints as work that landed in tree. The verifier is what makes the VM “checked” in the project’s wording. It is still kernel code running with kernel privilege after verification, not a separate security domain.
+  </p>
+
+  <h2>Networking</h2>
+  <p>
+    <code>src/net</code> splits device, DNS, HTTP, sockets, and the smoltcp stack, plus a bridge used by the rest of the kernel. Sockets support the TCP and UDP shapes smoltcp is configured for in <code>Cargo.toml</code>. The <code>tcp:</code> scheme is the Redox-style front door.
+  </p>
+
+  <h2>Zig objects</h2>
+  <table>
+    <thead>
+      <tr><th>File</th><th>Exports</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>src/zig/blitter.zig</code></td><td>Framebuffer fill, blit, scroll, clear, lines, gradients, blends, and the Doom fire step. Pixel format XRGB8888.</td></tr>
+      <tr><td><code>src/zig/kernel_ops.zig</code></td><td>Bitmap scan, block copy and zero, CRC32, inode scan, packet copy, IP checksum.</td></tr>
+      <tr><td><code>src/zig/doom_port.zig</code></td><td>A Doom port used as a userspace ELF experiment. A complete game link is roadmap.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Libraries outside the kernel crate</h2>
+  <ul class="clean">
+    <li><code>libs/ziqa_sys</code> — syscall numbers, time, shared memory, display, and input wrappers for small Rust guests.</li>
+    <li><code>libs/ziqa_crt0</code> — startup assembly those guests link first.</li>
+    <li><code>third_party/rmm</code> — frame allocator and page-table types inherited from Redox’s memory manager, with x86_64, aarch64, and riscv64 page-table code of its own.</li>
+  </ul>
+</Section>

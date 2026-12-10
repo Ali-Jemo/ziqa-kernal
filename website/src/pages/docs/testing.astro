@@ -1,0 +1,58 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Testing"
+  description="How ZiqaKernel is tested: boot-time self-tests, userspace probes, soak, and fault injection."
+  section="docs"
+  kicker="Verification"
+>
+  <p class="dek">
+    Tests are guests of QEMU, or host scripts that drive QEMU. There is no hosted <code>cargo test</code> binary for the kernel. The layers below come from <code>docs/TESTING.md</code> and the Makefile.
+  </p>
+
+  <h2>Boot self-tests</h2>
+  <pre><code>make test</code></pre>
+  <p>
+    Release bootimage, headless QEMU, log in <code>/tmp/ziqa-test.log</code>. Suites: <code>src/tests.rs</code>, <code>tests_fixed.rs</code>, <code>tests_sched.rs</code>, <code>tests_mem.rs</code>, <code>tests_security.rs</code>, and <code>tests_net.rs</code> when networking is compiled. The harness prints <code>[TEST] Results:</code>. The recipe fails on a missing summary or on a <code>[TEST] FAIL</code> line.
+  </p>
+  <p>
+    The README’s latest recorded run, 4 December 2026, was <code>80/80 passed</code> on a default-feature release image. That checkout included uncommitted changes. A clean tree needs its own run before anyone quotes the same count. The run used 512 MiB and VirtIO block and network. It did not measure hardware, GUI sessions, or other architectures.
+  </p>
+
+  <h2>Userspace</h2>
+  <table>
+    <thead>
+      <tr><th>Command</th><th>What it does</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>make ul-test</code></td><td><code>scripts/ul-test.sh</code>. Boots QEMU, runs one static musl program from a FAT image, checks a serial marker.</td></tr>
+      <tr><td><code>make ul-probe</code></td><td><code>scripts/ul-probe.sh</code>. Linux ABI probes (mmap aliasing, file identity, signals, auxv, shared libraries). <code>PROBE=signal</code> selects one.</td></tr>
+      <tr><td><code>make wayland-smoke</code></td><td><code>scripts/wayland-smoke.sh</code>. Experimental musl and libwayland client against the compositor, with VirtIO GPU.</td></tr>
+    </tbody>
+  </table>
+  <p>
+    These harnesses use different feature sets. A green boot self-test is not a green probe run. Several scripts share the default target directory and <code>disk.img</code>; the testing doc says to isolate artifacts before running them at the same time. Probe notes live in <code>userspace/probes/README.md</code>.
+  </p>
+
+  <h2>Soak and faults</h2>
+  <pre><code>make soak            # scripts/soak.sh, override with SOAK_TIMEOUT=600
+make test-fault      # release image plus the fault-injection feature</code></pre>
+  <p>
+    Soak prints <code>[SOAK] heartbeat</code> when the <code>soak</code> feature is on (the script also passes <code>skip-self-tests</code>). <code>SOAK_SMP</code> defaults to 1 because TCG application-processor bring-up can stall. <code>src/fault_injection.rs</code> exposes <code>configure(site_id, rate_per_million)</code> and <code>should_fail</code>. Defining a site id does not mean every allocator or disk path consults it. <code>make test-fault</code> checks for a test summary and the absence of <code>[PANIC]</code>.
+  </p>
+
+  <h2>Multi-arch and fuzzing</h2>
+  <p>
+    <code>make run-aarch64</code> and <code>make run-riscv64</code> are described under <a href="/docs/qemu">QEMU</a>. <code>scripts/arch-compliance.sh</code> checks that target specs exist and records gaps against Arm ACS and riscv-arch-test. <code>scripts/sysfuzz.sh</code> is a random syscall hammer in the style of syzkaller. A coverage-guided syzkaller port is explicitly out of scope in the testing doc.
+  </p>
+  <p>
+    Nightly workflow configuration exists at <code>.github/workflows/nightly.yml</code>. The testing doc says the file’s existence does not prove a successful CI run, and that some smoke steps are non-gating.
+  </p>
+
+  <h2>Reading a failure</h2>
+  <p>
+    Serial output is the evidence. A frozen QEMU window without a timer tick or a changing pid is not, by itself, proof that the scheduler is dead, and a moving serial log is not proof that the framebuffer path is healthy. The project’s agent notes make the same distinction: prefer the log.
+  </p>
+</Section>

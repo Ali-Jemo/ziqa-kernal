@@ -1,0 +1,48 @@
+---
+import { alternates, homeHref, navItems, repoUrl } from '../data/site';
+import type { Lang } from '../data/site';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const items = navItems(lang);
+const path = Astro.url.pathname.length > 1 && Astro.url.pathname.endsWith('/')
+  ? Astro.url.pathname.slice(0, -1)
+  : Astro.url.pathname || '/';
+const alts = alternates(path);
+const otherHref = lang === 'ar' ? alts.en : alts.ar;
+const otherLabel = lang === 'ar' ? 'English' : 'العربية';
+---
+
+<header class="site-header" data-open="false">
+  <div class="header-inner">
+    <a class="brand" href={homeHref(lang)}>
+      <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="7" fill="currentColor" opacity="0.12"></rect>
+        <path d="M8 9h16L12 16.2 24 23H8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"></path>
+      </svg>
+      Ziqa
+    </a>
+    <button id="nav-toggle" class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+      {lang === 'ar' ? 'القائمة' : 'Menu'}
+    </button>
+    <nav id="site-nav" class="site-nav" aria-label={lang === 'ar' ? 'الرئيسي' : 'Primary'}>
+      {
+        items.map((item) => (
+          <a href={item.href} aria-current={path === item.href || (item.href !== homeHref(lang) && path.startsWith(item.href)) ? 'page' : undefined}>
+            {item.label}
+          </a>
+        ))
+      }
+      <a href={repoUrl}>GitHub</a>
+    </nav>
+    <div class="tools">
+      <a href={otherHref} hrefLang={lang === 'ar' ? 'en' : 'ar'} lang={lang === 'ar' ? 'en' : 'ar'}>
+        {otherLabel}
+      </a>
+      <button id="theme-toggle" type="button" aria-pressed="false">Light</button>
+    </div>
+  </div>
+</header>

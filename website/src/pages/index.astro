@@ -1,0 +1,123 @@
+---
+import Base from '../layouts/Base.astro';
+import BootDiagram from '../components/BootDiagram.astro';
+import { cloneCommand, repoUrl } from '../data/site';
+---
+
+<Base
+  title="Ziqa"
+  description="ZiqaKernel is an experimental capability-based bare-metal x86_64 kernel in Rust, with optional Zig hot paths, pluggable ABIs, and Redox-inspired scheme resources."
+  jsonLd={true}
+>
+  <div class="page">
+    <header class="hero">
+      <div>
+        <p class="kicker">Experimental kernel · Rust and Zig</p>
+        <h1>ZiqaKernel</h1>
+        <p class="lede">A capability-based bare-metal kernel for x86_64.</p>
+        <p class="dek">
+          ZiqaKernel is a research operating system written in <code>no_std</code> Rust, with optional Zig routines on hot paths. It explores pluggable ABIs — Linux ELF, Redox ELF, ZiqaNative, and WASM — and Redox-inspired resources addressed as schemes such as <code>pipe:</code> and <code>tcp:</code>.
+        </p>
+        <div class="actions">
+          <a class="btn primary" href={repoUrl}>View on GitHub</a>
+          <a class="btn" href="/docs/getting-started">Read the docs</a>
+          <a class="btn" href="/architecture">Architecture</a>
+        </div>
+        <div class="clone">
+          <code id="clone-cmd">{cloneCommand}</code>
+          <button class="btn" type="button" data-copy="#clone-cmd">Copy</button>
+        </div>
+      </div>
+      <aside class="fact-card">
+        <h2>At a glance</h2>
+        <dl>
+          <div>
+            <dt>Language</dt>
+            <dd>Rust nightly, Zig hot paths</dd>
+          </div>
+          <div>
+            <dt>Primary ISA</dt>
+            <dd>x86_64, long mode</dd>
+          </div>
+          <div>
+            <dt>Package</dt>
+            <dd>ziqa-kernel 0.1.0</dd>
+          </div>
+          <div>
+            <dt>License</dt>
+            <dd>MIT OR Apache-2.0</dd>
+          </div>
+          <div>
+            <dt>Status</dt>
+            <dd>Early research</dd>
+          </div>
+        </dl>
+      </aside>
+    </header>
+
+    <section>
+      <h2>What the tree actually contains</h2>
+      <p class="section-lead">
+        These are subsystems present in this repository. A module on disk is a starting point for reading the code, and a passing self-test is a statement about that QEMU run.
+      </p>
+      <div class="grid four">
+        <article class="card">
+          <p class="tag">ABI</p>
+          <h3>Pluggable binaries</h3>
+          <p>An <code>AbiPlugin</code> detects a binary, loads it, and handles its syscalls. Linux, Redox, and ZiqaNative are always registered. WASM is behind the <code>wasm</code> feature, which the default <code>full</code> set enables.</p>
+        </article>
+        <article class="card">
+          <p class="tag">Resources</p>
+          <h3>Scheme registry</h3>
+          <p>Drivers, files, and protocols implement a <code>Scheme</code> trait and register names such as <code>pipe</code>, <code>pty</code>, <code>proc</code>, <code>tcp</code>, and <code>zdp</code>.</p>
+        </article>
+        <article class="card">
+          <p class="tag">Scheduling</p>
+          <h3>DWRR by vruntime</h3>
+          <p>The ready queue is a set of <code>(vruntime, pid)</code>. <code>schedule</code> runs the lowest virtual runtime and charges elapsed microseconds on a switch.</p>
+        </article>
+        <article class="card">
+          <p class="tag">Security model</p>
+          <h3>Capability tokens</h3>
+          <p>Access is mediated by unforgeable tokens for memory, files, devices, IPC, and other kinds, with a revocation tree. The project still describes itself as research code, not a security boundary.</p>
+        </article>
+      </div>
+    </section>
+
+    <section>
+      <h2>Boot, then a shell</h2>
+      <p class="section-lead">
+        The default image is built with <code>cargo-bootimage</code> and the repository’s patched bootloader. <code>make run</code> starts headless QEMU with a serial console, a VirtIO block device, and a VirtIO network device.
+      </p>
+      <BootDiagram />
+      <p><a href="/architecture/boot">Boot flow in detail</a></p>
+    </section>
+
+    <section>
+      <h2>Documented scope</h2>
+      <div class="note">
+        <p>
+          <strong>A headless x86_64 QEMU run on 4 December 2026</strong> reported <code>[TEST] Results: 80/80 passed</code> and <code>ZiqaKernel v1.0 ready</code> for a default-feature release image with 512 MiB of RAM and VirtIO block and network devices. The README records that this tree included uncommitted changes, and that the run does not establish physical-hardware support, complete Linux or Redox semantics, a working GUI session, other architectures, or production security.
+        </p>
+      </div>
+    </section>
+
+    <section>
+      <h2>Read next</h2>
+      <div class="grid three">
+        <article class="card">
+          <h3><a href="/docs/getting-started">Getting started</a></h3>
+          <p>Toolchain, <code>make build</code>, and <code>make run</code>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="/architecture">Architecture</a></h3>
+          <p>Memory, interrupts, scheduler, drivers, ABIs, VFS, IPC, and graphics.</p>
+        </article>
+        <article class="card">
+          <h3><a href="/roadmap">Roadmap</a></h3>
+          <p>What is in the tree, what is experimental, and what is still a plan.</p>
+        </article>
+      </div>
+    </section>
+  </div>
+</Base>

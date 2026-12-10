@@ -1,0 +1,57 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Capabilities"
+  description="ZiqaKernel’s capability tokens, resource kinds, delegation, and revocation, and the limits of that model."
+  section="architecture"
+  kicker="Security model"
+>
+  <p class="dek">
+    <code>src/capability/mod.rs</code> replaces Unix ACLs with tokens. A process may operate on a resource when its capability space holds a matching token. The project README is explicit that this is not a security boundary suitable for untrusted workloads.
+  </p>
+
+  <h2>Token</h2>
+  <p>
+    Each <code>CapabilityToken</code> has a global <code>CapabilityId</code>, an optional parent id, a <code>ResourceKind</code>, permission bits, and a target integer (an fd, an address, a port, or similar). Kinds in the enum are:
+  </p>
+  <ul class="clean">
+    <li><code>Memory</code></li>
+    <li><code>File</code></li>
+    <li><code>Network</code></li>
+    <li><code>DeviceIo</code></li>
+    <li><code>ProcessCreate</code></li>
+    <li><code>AbiPlugin</code></li>
+    <li><code>ProcessDebug</code></li>
+    <li><code>IpcChannel</code></li>
+    <li><code>ZiqaFsMount</code></li>
+  </ul>
+  <p>
+    Permissions are read, write, execute, and delegate. Helpers build read-only, read-write, and full masks. <code>has_permission</code> scans the process’s token list.
+  </p>
+
+  <h2>Delegation and revocation</h2>
+  <p>
+    Granting a token allocates an id, stores it on the process, and, when a parent id is set, records the child in a global revocation tree. <code>revoke_local</code> drops one token from one process. <code>revoke_global</code> collects every descendant id, walks every scheduled pid, and removes those tokens. The comment beside that walk says a revoked memory capability should ideally be unmapped, and that the current code severs later access checks. Revocation runs when <code>revoke_global</code> is called. It is not a hardware capability machine.
+  </p>
+
+  <h2>Where checks show up</h2>
+  <ul class="clean">
+    <li>Opening files through the Linux ABI requires a <code>File</code> capability, for <code>open</code> and for <code>openat</code>.</li>
+    <li>The <code>memory</code> scheme’s physical node requires <code>DeviceIo</code> in addition to a memory capability, and writes require a write-capable token captured at open. An earlier revision allowed physical writes behind a read capability. That was fixed in November 2026 and covered by a boot test.</li>
+    <li>Shared-memory attach checks the owner and the capability.</li>
+    <li>Orbital, when launched, is granted file, memory, device I/O, and IPC capabilities. That grant is broad on purpose for the compositor process.</li>
+  </ul>
+
+  <h2>What this model does not provide</h2>
+  <ul class="clean">
+    <li>Cryptographic randomness in every build. Without RDRAND, <code>rand:</code> and <code>getrandom</code> fall back to SplitMix64 seeded from the TSC.</li>
+    <li>A verified absence of confused-deputy paths. The Redox framebuffer map has been noted as missing a <code>DeviceIo</code> check.</li>
+    <li>Hardware isolation beyond paging and the SMEP, SMAP, and UMIP bits <code>init</code> sets when CPUID reports them. The kernel heap’s place in the low half remains an audit item even with the mmap overlap check.</li>
+    <li>A production audit. <code>docs/SecurityDevelopmentWorkflow.md</code> is a workflow note, not a certification.</li>
+  </ul>
+  <p>
+    Self-tests in <code>src/tests_security.rs</code> check capability denials and that SMEP, SMAP, and UMIP bits still match what <code>init</code> enabled. A passing harness is a statement about those checks.
+  </p>
+</Section>

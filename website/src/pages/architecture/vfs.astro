@@ -1,0 +1,57 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Filesystems"
+  description="ZiqaKernel’s virtual filesystem, ramfs, FAT32, and the journaled ZiqaFS."
+  section="architecture"
+  kicker="VFS"
+>
+  <p class="dek">
+    <code>src/fs</code> is compiled when the <code>vfs</code> feature is on. The default <code>full</code> and the smaller <code>fast-dev</code> sets both enable it. <code>fat32</code> and <code>ziqafs</code> are additional flags in <code>full</code>.
+  </p>
+
+  <h2>VFS</h2>
+  <p>
+    The VFS stores a tree of mounted files and delegates <code>scheme:path</code> opens to the scheme registry. Paths are normalized: <code>.</code> and <code>..</code> collapse, and relative paths resolve against a per-process working directory. The <code>File</code> trait requires read, write, file type, size, and an optional truncate. Types are regular file, directory, and character device.
+  </p>
+  <p>
+    <code>pagecache.rs</code> is part of the module tree. Older roadmap notes called it unused. This site does not claim a unified page cache in front of every filesystem.
+  </p>
+
+  <h2>Ramfs</h2>
+  <p>
+    <code>RamFile</code> is an in-memory file. Boot uses it for the synthetic <code>/sys</code> tree, device nodes under <code>/dev/dri</code>, and similar probe files. Truncate is implemented for ramfs files, with a bound.
+  </p>
+
+  <h2>FAT32</h2>
+  <p>
+    <code>src/fs/fat32.rs</code> is a pure-Rust FAT32 driver: MBR and BPB parsing, cluster chains, and directory entries. The host builds <code>disk.img</code> as a 64 MiB MBR disk with a FAT32 partition starting at 1 MiB, using <code>parted</code>, <code>mkfs.vfat</code>, and mtools. The kernel sees that image through VirtIO block. <code>make fat-disk</code> overwrites <code>disk.img</code>. A plain <code>make run</code> creates the image only when it is missing.
+  </p>
+  <p>
+    FAT32 truncate grows and shrinks the cluster chain and writes the directory entry back. Create, remove, and rename are wired through the VFS for the FAT mount. The shell uses this tree for everyday <code>ls</code>, <code>cat</code>, and <code>edit</code>.
+  </p>
+
+  <h2>ZiqaFS</h2>
+  <p>
+    ZiqaFS is a small journaled filesystem under <code>src/fs/ziqafs/</code>:
+  </p>
+  <ul class="clean">
+    <li><code>types</code> — on-disk superblock, inodes, and constants.</li>
+    <li><code>block</code> — block I/O and bitmap allocation.</li>
+    <li><code>inode</code> — inode allocation and block mapping.</li>
+    <li><code>journal</code> — a write-ahead log.</li>
+    <li><code>dir</code> and <code>file</code> — directory entries and file operations.</li>
+    <li><code>fsck</code> — a consistency check.</li>
+    <li><code>vfs</code> — the adapter that mounts into the VFS. Shell commands <code>cp</code>, <code>stat</code>, <code>du</code>, and <code>diskinfo</code> are compiled only with this feature.</li>
+  </ul>
+  <p>
+    November 2026 notes say create, remove, and rename on the ZiqaFS mount were connected after previously being no-ops, and that <code>rmdir</code> stays unsupported. Read <code>src/fs/ziqafs/vfs.rs</code> before assuming a POSIX directory model.
+  </p>
+
+  <h2>Shell surface</h2>
+  <p>
+    With the shell feature, builtins cover <code>ls</code>, <code>dir</code>, <code>cd</code>, <code>pwd</code>, <code>mkdir</code>, <code>rm</code>, <code>cat</code>, <code>mv</code>, <code>touch</code>, and <code>edit</code>. Unknown names are resolved as paths and spawned as ELF files when the VFS can read them.
+  </p>
+</Section>

@@ -1,0 +1,60 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Scheduler"
+  description="ZiqaKernel’s CFS-style DWRR scheduler: the vruntime ready queue, process states, fork, and signals."
+  section="architecture"
+  kicker="Processes"
+>
+  <p class="dek">
+    Scheduling lives in <code>src/process/scheduler.rs</code>. The ready queue is documented in source as a deficit-round-robin queue with CFS-style virtual runtime: a <code>BTreeSet</code> of <code>(vruntime, pid)</code> so the smallest key is the next task.
+  </p>
+
+  <h2>Dispatch</h2>
+  <ol class="flow">
+    <li>
+      <strong>Enqueue</strong>
+      <span><code>push_ready</code> inserts the pid at its current virtual runtime.</span>
+    </li>
+    <li>
+      <strong>Pick</strong>
+      <span><code>schedule</code> pops the lowest vruntime. Equal vruntimes break ties by pid.</span>
+    </li>
+    <li>
+      <strong>Charge</strong>
+      <span>On a switch, the outgoing task’s vruntime increases by the elapsed microseconds.</span>
+    </li>
+    <li>
+      <strong>Switch</strong>
+      <span>The trap frame and the per-CPU kernel stack are updated, then the new address space runs.</span>
+    </li>
+  </ol>
+
+  <h2>Process model</h2>
+  <p>
+    A process has a <code>Pid</code>, an <code>AbiKind</code> (<code>LinuxElf</code>, <code>Wasm</code>, <code>ZiqaNative</code>, or <code>RedoxElf</code>), and a state: created, ready, running, blocked, canceled, or exited with a code. The CPU image kept for a switch is the <code>CpuState</code> struct: callee-saved and caller-saved registers plus the interrupt frame (RIP, CS, RFLAGS, RSP, SS).
+  </p>
+  <p>
+    <code>priority</code> is a <code>u8</code> on the process, clamped to 0–4, inherited by children, and stored in snapshots. The vruntime charge in <code>scheduler.rs</code> adds elapsed time directly. The field is not used as a weight in that charge.
+  </p>
+  <p>
+    Fork builds a child address space. The pager’s copy-on-write path shares frames until a write fault. Exec replaces an address space and, on page-table allocation failure, keeps the old one. Wait status encoding in <code>src/abi/mod.rs</code> distinguishes a normal exit from a signal death so <code>WIFSIGNALED</code> can be observed.
+  </p>
+
+  <h2>Blocking and the shell</h2>
+  <p>
+    Tasks block on wait conditions used by pipes, PTYs, and similar schemes. The foreground shell can disable preemption while it owns the framebuffer console, which keeps timer slices from pulling input away from the prompt. <code>sched_yield</code> is wired to <code>SCHEDULER.schedule()</code> after a defect fix recorded in November 2026; before that, a shadowed handler returned success without scheduling.
+  </p>
+
+  <h2>Signals and snapshots</h2>
+  <p>
+    <code>src/process/signal.rs</code> queues signals and tracks dispositions. <code>src/process/snapshot.rs</code> serializes a process (the file header is described as ZSNP in the changelog) including metadata, registers, VMAs, and the file-descriptor table, and can restore from FAT32-backed storage. The changelog’s remaining limits: snapshots omit transient resources such as sockets and scheme handles, and a restored process is a debugging image rather than a migrated live process. <code>umask</code> is not part of the snapshot format; restored processes receive the default <code>0o022</code>.
+  </p>
+
+  <h2>Known sharp edges</h2>
+  <p>
+    The November 2026 changelog still records that thread-exit reclamation is not race-free: a thread’s kernel stack or CR3 can be freed while another CPU runs it. Fork- and exit-heavy workloads are the risk the note names. That item is an open limitation, not a closed one.
+  </p>
+</Section>

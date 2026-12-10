@@ -1,0 +1,39 @@
+---
+import Section from '../layouts/Section.astro';
+import { repoUrl } from '../data/site';
+---
+
+<Section
+  title="License"
+  description="ZiqaKernel is dual-licensed under the MIT license or the Apache License 2.0."
+  kicker="Legal"
+>
+  <p class="dek">
+    You may use the kernel under either license, at your option. The texts are <a href={`${repoUrl}/blob/master/LICENSE-MIT`}>LICENSE-MIT</a> and <a href={`${repoUrl}/blob/master/LICENSE-APACHE`}>LICENSE-APACHE</a> in the repository. SPDX identifier: <code>MIT OR Apache-2.0</code>.
+  </p>
+
+  <h2>Copyright</h2>
+  <p>
+    The MIT file states: Copyright (c) 2026 Ali Hussein Hadi Obais. The Apache file applies to the same work. This site does not reproduce the full license texts. Read them in the repository before you redistribute.
+  </p>
+
+  <h2>Contributions</h2>
+  <p>
+    Unless a contributor explicitly states otherwise, a contribution intentionally submitted for inclusion is dual-licensed as above, without additional terms. See <a href="/docs/contributing">Contributing</a>.
+  </p>
+
+  <h2>Other licenses in the tree</h2>
+  <p>
+    Vendored projects keep their own terms. Check the license file next to the code before you ship a binary that includes them:
+  </p>
+  <ul class="clean">
+    <li><code>third_party/bootloader-0.9.23</code> and <code>third_party/bootloader-0.9.34-fixed</code> — MIT or Apache-2.0 (the Rust OSDev bootloader).</li>
+    <li><code>third_party/rmm</code> — Redox memory manager; see its README and license headers.</li>
+    <li><code>third_party/orbclient</code> and <code>third_party/orbfont</code> — Redox GUI libraries.</li>
+    <li><code>gui/orbital-master</code> — Orbital compositor license in that directory.</li>
+    <li>Userspace programs and probes may pull in third-party notices of their own. <code>userspace/BUSYBOX_PORTING.md</code> is about a porting effort, not a statement that BusyBox is relicensed.</li>
+  </ul>
+  <p>
+    Dependencies fetched by Cargo (smoltcp, the <code>x86_64</code> crate, <code>lz4_flex</code>, and the rest of <code>Cargo.lock</code>) stay under the licenses their crates declare.
+  </p>
+</Section>

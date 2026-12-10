@@ -1,0 +1,52 @@
+---
+import Section from '../../layouts/Section.astro';
+import BootDiagram from '../../components/BootDiagram.astro';
+---
+
+<Section
+  title="Boot"
+  description="How ZiqaKernel starts: rust-bootloader, kernel_main, and the init sequence for memory, devices, and ABI plugins."
+  section="architecture"
+  kicker="Boot flow"
+>
+  <p class="dek">
+    The image is a bootloader payload. Cargo metadata points <code>bootimage</code> at QEMU with a raw kernel image, <code>disk.img</code> on VirtIO block, serial on stdio, no display, and a user-mode VirtIO NIC. The physical-memory window is fixed at <code>0xFFFF800000000000</code>.
+  </p>
+
+  <h2>Bootloader</h2>
+  <p>
+    The crate dependency is rust-bootloader 0.9 with <code>map_physical_memory</code>. Crates.io is patched to <code>third_party/bootloader-0.9.34-fixed</code> because the stock 0.9.34 target JSON used the removed <code>x86-softfloat</code> ABI spelling. The fixed tree accepts <code>softfloat</code>. The bootloader’s own assembly stages bring the machine up far enough to call the Rust entry.
+  </p>
+
+  <h2>kernel_main</h2>
+  <p>
+    <code>src/main.rs</code> is <code>#![no_std]</code> and <code>#![no_main]</code>. <code>entry_point!(kernel_main)</code> is the handoff. The function logs <code>ZiqaKernel v1.0 booting</code>, calls <code>init</code>, builds the VFS (including a synthetic sysfs tree used by libudev-style scans), registers schemes, and eventually prints <code>ZiqaKernel v1.0 ready</code>. The in-kernel shell banner in <code>src/shell.rs</code> still says <code>v0.1</code>. The Cargo package version is <code>0.1.0</code>. Those three strings coexist in the tree.
+  </p>
+
+  <BootDiagram />
+
+  <h2>What init does, in order</h2>
+  <p>From <code>src/init.rs</code>:</p>
+  <ol>
+    <li>Store <code>BootInfo</code> and initialize BSP per-CPU data (GS.base).</li>
+    <li>Load the GDT, build the IDT, detect CPU features (including SMEP, SMAP, and UMIP when CPUID reports them), initialize the legacy PICs, and program the syscall MSRs.</li>
+    <li>Hand the bootloader memory map to RMM, install the frame allocator, and map the 128 MiB kernel heap.</li>
+    <li>Initialize the kernel address-space mapper and the scheduler.</li>
+    <li>Scan PCI, then register VirtIO block (two implementations), VirtIO net when <code>net</code> is on, ATA, VirtIO GPU, xHCI, AHCI, NVMe, and audio. <code>scan</code> matches drivers to devices. Bochs/BGA framebuffer init follows.</li>
+    <li>Parse ACPI. When tables exist, enable the local APIC, redirect IRQs 1, 12, and 2, calibrate the APIC timer and the TSC, and boot application processors. Otherwise the log says the legacy PIC remains, and only the TSC is calibrated.</li>
+    <li>Register IPC channels 1 (mouse), 3 (compositor), and 4 (compositor input).</li>
+  </ol>
+  <p>
+    A fixed serial line then prints <code>ABI plugins 2 registered</code>. That text is a literal in <code>init</code>, not a count. <code>init_abi_registry</code> registers the Linux plugin, the Redox plugin, the WASM plugin when the feature is enabled, and the ZiqaNative plugin.
+  </p>
+
+  <h2>After init</h2>
+  <p>
+    Higher-level startup stays in <code>main.rs</code>: VFS mounts, scheme initialization, optional self-tests, optional GUI or demo tasks, and the shell. <code>skip-self-tests</code> exists so GUI images can boot without the harness. The shell disables timer preemption while it owns a framebuffer console, so background tasks do not steal the command line; a GUI path leaves preemption enabled.
+  </p>
+
+  <h2>Other architectures</h2>
+  <p>
+    <code>src/arch/mod.rs</code> selects <code>x86_64</code>, <code>x86</code>, <code>aarch64</code>, or <code>riscv64</code> with <code>target_arch</code>. <code>make run-aarch64</code> tries a QEMU <code>virt</code> direct-kernel boot. <code>make run-riscv64</code> attempts a build and prints a caveat. The testing guide says these targets do not establish a successful multi-architecture boot.
+  </p>
+</Section>
