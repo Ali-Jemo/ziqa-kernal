@@ -686,9 +686,10 @@ impl Driver for AhciDriver {
             return Err(());
         }
 
-        // Enable AHCI mode and interrupts.
+        // Enable AHCI mode. Interrupts stay off: completion is polled on
+        // PORT_CI and no IRQ handler is registered.
         let ghc = controller.hba_read(HBA_GHC);
-        controller.hba_write(HBA_GHC, ghc | GHC_AE | GHC_IE);
+        controller.hba_write(HBA_GHC, ghc | GHC_AE);
 
         // Read capabilities.
         let cap = controller.hba_read(HBA_CAP);

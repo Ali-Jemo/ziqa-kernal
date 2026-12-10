@@ -1118,9 +1118,9 @@ pub(crate) fn msix_program(bar_phys: u64, table_off: u32, vec: u8, vector: u8) -
     }
     let entry_va = p2v(bar_phys) + (table_off + vec as u32 * 16) as u64;
     // MSI message address targets the LAPIC. In xAPIC mode the address is the
-    // LAPIC's *physical* base (low 12 bits zero) with the destination APIC ID
-    // in bits 31:20; LAPIC_VADDR is the direct-map virtual alias, so recover
-    // the physical base via phys_offset.
+    // LAPIC's *physical* base (low 12 bits zero) with the 8-bit destination
+    // APIC ID in bits 19:12; LAPIC_VADDR is the direct-map virtual alias, so
+    // recover the physical base via phys_offset.
     let lapic_phys = unsafe { crate::arch::x86_64::apic::LAPIC_VADDR }
         .wrapping_sub(crate::memory::paging::phys_offset().as_u64());
     let msg_addr = (lapic_phys & 0xFFFF_FFFF_F000)

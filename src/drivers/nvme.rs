@@ -63,8 +63,9 @@ const CC_EN: u32 = 1;
 const CC_CSS_NVM: u32 = 0 << 4;
 const CC_MPS_SHIFT: u32 = 7;
 const CC_SHN_SHIFT: u32 = 14;
-const CC_IOSQES_SHIFT: u32 = 16;
-const CC_IOCQES_SHIFT: u32 = 20;
+// CC queue entry sizes: IOCQES bits 19:16, IOSQES bits 23:20.
+const CC_IOCQES_SHIFT: u32 = 16;
+const CC_IOSQES_SHIFT: u32 = 20;
 
 // ── Controller Status (CSTS) bits ────────────────────────────────────────────
 const CSTS_RDY: u32 = 1;
@@ -558,7 +559,8 @@ impl NvmeController {
             prp1: cq_phys,
             prp2: 0,
             cdw10: ((IO_Q_SIZE as u32 - 1) << 16) | (qid as u32),
-            cdw11: 1,
+            // Polling driver: leave CQ interrupts disabled (no MSI-X setup).
+            cdw11: 0,
             cdw12: 0,
             cdw13: 0,
             cdw14: 0,
@@ -578,7 +580,8 @@ impl NvmeController {
             prp1: sq_phys,
             prp2: 0,
             cdw10: ((IO_Q_SIZE as u32 - 1) << 16) | (qid as u32),
-            cdw11: ((qid as u32) << 16) | (qid as u32),
+            // CDW11: CQID in bits 31:16; priority/reserved low bits zero.
+            cdw11: (qid as u32) << 16,
             cdw12: 0,
             cdw13: 0,
             cdw14: 0,
@@ -586,6 +589,7 @@ impl NvmeController {
         };
         self.submit_admin_cmd(&cmd).map(drop)
     }
+
 }
 
 // ── BlockDevice implementation ───────────────────────────────────────────────
@@ -593,7 +597,10 @@ impl NvmeController {
 struct NvmeBlockDevice {
     controller: Arc<NvmeController>,
     nsid: u32,
+    /// Namespace size in NVMe LBAs (not 512-byte sectors).
     namespace_size: u64,
+    /// Formatted LBA size in bytes. The `BlockDevice` API stays 512-byte based.
+    lba_size: usize,
     queue_count: usize,
     next_queue: Mutex<usize>,
 }
@@ -602,12 +609,18 @@ unsafe impl Send for NvmeBlockDevice {}
 unsafe impl Sync for NvmeBlockDevice {}
 
 impl NvmeBlockDevice {
-    fn new(controller: Arc<NvmeController>, nsid: u32, namespace_size: u64) -> Self {
+    fn new(
+        controller: Arc<NvmeController>,
+        nsid: u32,
+        namespace_size: u64,
+        lba_size: usize,
+    ) -> Self {
         let qc = controller.io_queues.len();
         Self {
             controller,
             nsid,
             namespace_size,
+            lba_size,
             queue_count: qc,
             next_queue: Mutex::new(0),
         }
@@ -623,21 +636,45 @@ impl NvmeBlockDevice {
 
 impl BlockDevice for NvmeBlockDevice {
     fn read_sectors(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), AbiError> {
-        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > self.namespace_size
-            && self.namespace_size != 0
-        {
+        // `sector`/`count` are 512-byte units (the BlockDevice contract);
+        // NVMe commands operate in formatted-LBA units.
+        let sectors_per_lba = (self.lba_size / SECTOR_SIZE) as u64;
+        let total_sectors = self
+            .namespace_size
+            .checked_mul(sectors_per_lba)
+            .ok_or(AbiError::OutOfBounds)?;
+        let end = (sector as u64)
+            .checked_add(count as u64)
+            .ok_or(AbiError::OutOfBounds)?;
+        if end > total_sectors {
             return Err(AbiError::OutOfBounds);
         }
-        let byte_len = (count as usize).checked_mul(SECTOR_SIZE).ok_or(AbiError::OutOfBounds)?;
+        let byte_len = (count as usize)
+            .checked_mul(SECTOR_SIZE)
+            .ok_or(AbiError::OutOfBounds)?;
         if buf.len() < byte_len {
             return Err(AbiError::OutOfBounds);
         }
         let mut remaining = count as u64;
-        let mut current_lba = sector;
+        let mut current_sector = sector;
         let mut offset = 0usize;
         while remaining > 0 {
-            let chunk = remaining.min(BUF_PAGE_SECTORS as u64) as u16;
             let (bounce_phys, bounce_virt) = alloc_dma_page()?;
+            // 512-byte namespaces keep the existing multi-LBA batching.
+            // Larger LBAs are read a whole LBA at a time, then sliced.
+            let (lba, copy_sectors, copy_offset, copy_len) = if sectors_per_lba == 1 {
+                let chunk = remaining.min(BUF_PAGE_SECTORS as u64);
+                (current_sector, chunk, 0usize, (chunk as usize) * SECTOR_SIZE)
+            } else {
+                let in_lba = current_sector % sectors_per_lba;
+                let chunk = remaining.min(sectors_per_lba - in_lba);
+                (
+                    current_sector / sectors_per_lba,
+                    chunk,
+                    (in_lba as usize) * SECTOR_SIZE,
+                    (chunk as usize) * SECTOR_SIZE,
+                )
+            };
             let qid = self.next_qid();
             let cmd = SubmissionQueueEntry {
                 opcode: IO_OPCODE_READ,
@@ -648,9 +685,9 @@ impl BlockDevice for NvmeBlockDevice {
                 metadata_ptr: 0,
                 prp1: bounce_phys,
                 prp2: 0,
-                cdw10: (current_lba & 0xFFFFFFFF) as u32,
-                cdw11: (current_lba >> 32) as u32,
-                cdw12: (chunk as u32) - 1,
+                cdw10: (lba & 0xFFFFFFFF) as u32,
+                cdw11: (lba >> 32) as u32,
+                cdw12: (copy_sectors as u32) - 1,
                 cdw13: 0,
                 cdw14: 0,
                 cdw15: 0,
@@ -660,46 +697,95 @@ impl BlockDevice for NvmeBlockDevice {
                 free_dma_page(bounce_phys);
                 return Err(e);
             }
+            // SAFETY: the DMA page is owned by us until freed; both ranges are
+            // bounded by one 4 KiB page and by the caller's validated buffer.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    bounce_virt.as_ptr::<u8>(),
+                    bounce_virt.as_ptr::<u8>().add(copy_offset),
                     buf.as_mut_ptr().add(offset),
-                    (chunk as usize) * SECTOR_SIZE,
+                    copy_len,
                 );
             }
             free_dma_page(bounce_phys);
-            offset += (chunk as usize) * SECTOR_SIZE;
-            current_lba += chunk as u64;
-            remaining -= chunk as u64;
+            offset += copy_len;
+            current_sector += copy_sectors;
+            remaining -= copy_sectors;
         }
         Ok(())
     }
 
     fn write_sectors(&self, sector: u64, count: u32, buf: &[u8]) -> Result<(), AbiError> {
-        if (count as u64).checked_add(sector).ok_or(AbiError::OutOfBounds)? > self.namespace_size
-            && self.namespace_size != 0
-        {
+        let sectors_per_lba = (self.lba_size / SECTOR_SIZE) as u64;
+        let total_sectors = self
+            .namespace_size
+            .checked_mul(sectors_per_lba)
+            .ok_or(AbiError::OutOfBounds)?;
+        let end = (sector as u64)
+            .checked_add(count as u64)
+            .ok_or(AbiError::OutOfBounds)?;
+        if end > total_sectors {
             return Err(AbiError::OutOfBounds);
         }
-        let byte_len = (count as usize).checked_mul(SECTOR_SIZE).ok_or(AbiError::OutOfBounds)?;
+        let byte_len = (count as usize)
+            .checked_mul(SECTOR_SIZE)
+            .ok_or(AbiError::OutOfBounds)?;
         if buf.len() < byte_len {
             return Err(AbiError::OutOfBounds);
         }
         let mut remaining = count as u64;
-        let mut current_lba = sector;
+        let mut current_sector = sector;
         let mut offset = 0usize;
         while remaining > 0 {
-            let chunk = remaining.min(BUF_PAGE_SECTORS as u64) as u16;
             let (bounce_phys, bounce_virt) = alloc_dma_page()?;
-            let copy_size = (chunk as usize) * SECTOR_SIZE;
+            let (lba, copy_sectors, copy_offset, copy_len) = if sectors_per_lba == 1 {
+                let chunk = remaining.min(BUF_PAGE_SECTORS as u64);
+                (current_sector, chunk, 0usize, (chunk as usize) * SECTOR_SIZE)
+            } else {
+                let in_lba = current_sector % sectors_per_lba;
+                let chunk = remaining.min(sectors_per_lba - in_lba);
+                (
+                    current_sector / sectors_per_lba,
+                    chunk,
+                    (in_lba as usize) * SECTOR_SIZE,
+                    (chunk as usize) * SECTOR_SIZE,
+                )
+            };
+            // A partial LBA write must preserve the rest of the LBA.
+            let need_rmw =
+                sectors_per_lba > 1 && (copy_offset != 0 || copy_len != self.lba_size);
+            let qid = self.next_qid();
+            if need_rmw {
+                let read_cmd = SubmissionQueueEntry {
+                    opcode: IO_OPCODE_READ,
+                    flags: 0,
+                    command_id: 6,
+                    nsid: self.nsid,
+                    reserved: [0; 2],
+                    metadata_ptr: 0,
+                    prp1: bounce_phys,
+                    prp2: 0,
+                    cdw10: (lba & 0xFFFFFFFF) as u32,
+                    cdw11: (lba >> 32) as u32,
+                    cdw12: 0,
+                    cdw13: 0,
+                    cdw14: 0,
+                    cdw15: 0,
+                };
+                if let Err(e) = self.controller.submit_io_cmd(qid, &read_cmd) {
+                    free_dma_page(bounce_phys);
+                    return Err(e);
+                }
+            }
+            // SAFETY: DMA page is ours; ranges are bounded by one page and by
+            // the caller's validated buffer. For partial LBAs the page was just
+            // filled with the old LBA contents by the read above.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     buf.as_ptr().add(offset),
-                    bounce_virt.as_mut_ptr::<u8>(),
-                    copy_size,
+                    bounce_virt.as_mut_ptr::<u8>().add(copy_offset),
+                    copy_len,
                 );
             }
-            let qid = self.next_qid();
             let cmd = SubmissionQueueEntry {
                 opcode: IO_OPCODE_WRITE,
                 flags: 0,
@@ -709,9 +795,9 @@ impl BlockDevice for NvmeBlockDevice {
                 metadata_ptr: 0,
                 prp1: bounce_phys,
                 prp2: 0,
-                cdw10: (current_lba & 0xFFFFFFFF) as u32,
-                cdw11: (current_lba >> 32) as u32,
-                cdw12: (chunk as u32) - 1,
+                cdw10: (lba & 0xFFFFFFFF) as u32,
+                cdw11: (lba >> 32) as u32,
+                cdw12: (copy_sectors as u32) - 1,
                 cdw13: 0,
                 cdw14: 0,
                 cdw15: 0,
@@ -719,15 +805,16 @@ impl BlockDevice for NvmeBlockDevice {
             let res = self.controller.submit_io_cmd(qid, &cmd);
             free_dma_page(bounce_phys);
             res?;
-            offset += copy_size;
-            current_lba += chunk as u64;
-            remaining -= chunk as u64;
+            offset += copy_len;
+            current_sector += copy_sectors;
+            remaining -= copy_sectors;
         }
         Ok(())
     }
 
     fn total_sectors(&self) -> u64 {
         self.namespace_size
+            .saturating_mul((self.lba_size / SECTOR_SIZE) as u64)
     }
 }
 
@@ -758,13 +845,15 @@ impl Driver for NvmeDriver {
         enable_memory_space(device.address);
 
         let bar0 = device.bars[0];
-        if bar0 == 0 {
-            crate::println!("[NVMe] No BAR0 found");
+        if bar0 == 0 || bar0 & 1 != 0 {
+            crate::println!("[NVMe] No memory BAR0 found");
             return Err(());
         }
-        let (bar_addr, is_64) = bar_address(bar0);
-        let mut mmio_phys = bar_addr as u64;
-        if is_64 {
+        let (bar_addr, _is_io) = bar_address(bar0);
+        let mut mmio_phys = bar_addr;
+        // BAR type bits 2:1: 00 = 32-bit memory, 10 = 64-bit memory.
+        // `bar_address` reports I/O vs memory, not the memory BAR width.
+        if bar0 & 0b110 == 0b100 {
             mmio_phys |= (device.bars[1] as u64) << 32;
         }
         let mmio_base = VirtAddr::new(crate::memory::paging::phys_offset().as_u64() + mmio_phys);
@@ -798,6 +887,16 @@ impl Driver for NvmeDriver {
 
         let asq_phys = admin_sq_phys;
         let acq_phys = admin_cq_phys;
+        // Spec entry sequence: disable, wait RDY clear, then program queues.
+        // (Queues programmed while enabled are ignored by real controllers.)
+        controller.write_cc(0);
+        {
+            let mut t = 1_000_000u32;
+            while t > 0 && controller.read_csts() & CSTS_RDY != 0 {
+                t -= 1;
+                core::hint::spin_loop();
+            }
+        }
         controller.write_aqa(((ADMIN_Q_SIZE as u32 - 1) << 16) | (ADMIN_Q_SIZE as u32 - 1));
         controller.write_asq(asq_phys);
         controller.write_acq(acq_phys);
@@ -850,24 +949,88 @@ impl Driver for NvmeDriver {
         );
 
         // ── Async event configuration ─────────────────────────────────────────
-        let _ = controller.set_features_async_event();
-        crate::println!(
-            "[NVMe] async event config: {}",
-            if true { "OK" } else { "not supported" }
-        );
+        let async_msg = match controller.set_features_async_event() {
+            Ok(()) => "OK",
+            Err(_) => "not supported",
+        };
+        crate::println!("[NVMe] async event config: {}", async_msg);
 
         // ── Negotiate queue count ──────────────────────────────────────────────
         let desired_queues = MAX_IO_QUEUES;
         let granted_queues = controller
             .set_features_num_queues(desired_queues as u32)
             .unwrap_or(1);
-        let nq = granted_queues.max(1) as usize;
+        let nq = granted_queues.max(1).min(MAX_IO_QUEUES as u32) as usize;
         crate::println!(
             "[NVMe] I/O queues: {} (requested {}, granted {})",
             nq,
             desired_queues,
             granted_queues
         );
+
+        // Identify namespaces before creating IO queues: some controllers
+        // (QEMU) reject IO queue creation until a namespace is identified.
+        let mut namespace_specs: alloc::vec::Vec<(u32, u64, usize)> = alloc::vec::Vec::new();
+        for nsid in 1..=num_namespaces {
+            // Namespace IDs are contiguous from 1; first failure ends the scan
+            // (some controllers over-report NN, e.g. QEMU reports 256).
+            let ns = match controller.identify_namespace(nsid) {
+                Ok(ns) => ns,
+                Err(_) => break,
+            };
+            {
+                let nss: u64 = ns.ns_size;
+                if nss == 0 {
+                    continue;
+                }
+                let lba_idx = ns.formatted_lba_size as usize;
+                // LBA format descriptors start at byte 128 (0x80) of the
+                // namespace identify structure (each 4 bytes: LBADS, MS, RP).
+                // QEMU 11 places LBADS two bytes later; fall back to +2.
+                let desc_off = 0x80 + lba_idx * 4;
+                let lba_data_size: u64 = if lba_idx < ns.num_lba_formats.max(1) as usize
+                    && desc_off + 2 <= core::mem::size_of::<IdentifyNamespace>()
+                {
+                    let ns_ptr = &ns as *const _ as *const u8;
+                    let mut lba_bytes = u16::from_le_bytes(unsafe {
+                        [*ns_ptr.add(desc_off), *ns_ptr.add(desc_off + 1)]
+                    });
+                    if lba_bytes == 0 && desc_off + 4 <= core::mem::size_of::<IdentifyNamespace>() {
+                        lba_bytes = u16::from_le_bytes(unsafe {
+                            [*ns_ptr.add(desc_off + 2), *ns_ptr.add(desc_off + 3)]
+                        });
+                    }
+                    // LBADS is log2(LBA size in bytes): 9 -> 512, 12 -> 4096.
+                    if lba_bytes == 0 || lba_bytes > 12 {
+                        0
+                    } else {
+                        1u64 << lba_bytes
+                    }
+                } else {
+                    SECTOR_SIZE as u64
+                };
+                if !lba_data_size.is_power_of_two()
+                    || lba_data_size < SECTOR_SIZE as u64
+                    || lba_data_size > 4096
+                {
+                    crate::println!(
+                        "[NVMe] Namespace {}: unsupported LBA size {} B, skipped",
+                        nsid,
+                        lba_data_size
+                    );
+                    continue;
+                }
+                let ns_mb = nss * lba_data_size / 1024 / 1024;
+                crate::println!(
+                    "[NVMe] Namespace {}: {} LBAs ({} MB, {} B/sector)",
+                    nsid,
+                    nss,
+                    ns_mb,
+                    lba_data_size
+                );
+                namespace_specs.push((nsid, nss, lba_data_size as usize));
+            }
+        }
 
         // ── Create I/O queue pairs ────────────────────────────────────────────
         let q_size = IO_Q_SIZE.min(max_q_entries + 1);
@@ -908,41 +1071,19 @@ impl Driver for NvmeDriver {
             }));
         }
 
-        // ── Enumerate namespaces ───────────────────────────────────────────────
+        // ── Register namespaces identified above ───────────────────────────────
         let controller = Arc::new(controller);
         let mut ns_count = 0u32;
-        for nsid in 1..=num_namespaces {
-            if let Ok(ns) = controller.identify_namespace(nsid) {
-                let nss: u64 = ns.ns_size;
-                if nss == 0 {
-                    continue;
-                }
-                let lba_idx = (ns.formatted_lba_size & 0x07) as usize;
-                let lba_data_size: u64 = if lba_idx < ns.num_lba_formats.max(1) as usize {
-                    // LBA format descriptors start at byte 0x30 in the 4096-byte buffer.
-                    // Each descriptor is 4 bytes: u16 LBADS, u8 MS, u8 RP.
-                    let ns_ptr = &ns as *const _ as *const u8;
-                    let desc_off: usize = 0x30 + lba_idx * 4;
-                    let lba_bytes = u16::from_le_bytes(unsafe {
-                        [*ns_ptr.add(desc_off), *ns_ptr.add(desc_off + 1)]
-                    });
-                    lba_bytes as u64
-                } else {
-                    SECTOR_SIZE as u64
-                };
-                let ns_mb = nss * lba_data_size / 1024 / 1024;
-                crate::println!(
-                    "[NVMe] Namespace {}: {} LBAs ({} MB, {} B/sector)",
-                    nsid,
-                    nss,
-                    ns_mb,
-                    lba_data_size
-                );
-                let dev_name = alloc::format!("nvme0n{}", nsid);
-                let bd = Arc::new(NvmeBlockDevice::new(Arc::clone(&controller), nsid, nss));
-                block_registry::register(&dev_name, "nvme", bd);
-                ns_count += 1;
-            }
+        for (nsid, nss, lba_size) in namespace_specs {
+            let dev_name = alloc::format!("nvme0n{}", nsid);
+            let bd = Arc::new(NvmeBlockDevice::new(
+                Arc::clone(&controller),
+                nsid,
+                nss,
+                lba_size,
+            ));
+            block_registry::register(&dev_name, "nvme", bd);
+            ns_count += 1;
         }
 
         crate::println!(
