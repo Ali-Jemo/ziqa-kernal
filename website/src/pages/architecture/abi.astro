@@ -1,0 +1,68 @@
+---
+import Section from '../../layouts/Section.astro';
+import SyscallDiagram from '../../components/SyscallDiagram.astro';
+---
+
+<Section
+  title="ABIs and syscalls"
+  description="ZiqaKernel’s plugin ABIs: Linux ELF, Redox ELF, ZiqaNative, and feature-gated WASM, plus how syscalls enter the kernel."
+  section="architecture"
+  kicker="Userspace contract"
+>
+  <p class="dek">
+    The kernel does not hard-code a single system-call ABI. Each plugin implements <code>name</code>, <code>kind</code>, <code>can_load</code>, <code>load</code>, and <code>handle_syscall</code>. Detection looks at magic bytes: ELF (<code>0x7F ELF</code>) or WASM (<code>\0asm</code>).
+  </p>
+
+  <SyscallDiagram />
+
+  <h2>Plugins</h2>
+  <table>
+    <thead>
+      <tr><th>Plugin</th><th>Behavior in source</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Linux</td>
+        <td>
+          <code>src/abi/linux/</code> splits memory, process, file, filesystem, time, net, signal, epoll, eBPF, and miscellaneous handlers. ELF loading includes a dynamic linker path for <code>DT_NEEDED</code> libraries. Coverage is partial: handlers exist beside stubs, and the README says implemented calls may still miss semantics. Linux ELF detection wins for ordinary ELF64 files because that plugin is registered first.
+        </td>
+      </tr>
+      <tr>
+        <td>Redox</td>
+        <td>
+          Registered beside Linux. Most numbers delegate to Linux handlers, with Redox-specific calls such as <code>SYS_FMAP</code>. Redox ELFs are started through explicit spawn helpers, not by winning the ELF magic check. The historical changelog notes that the framebuffer map path did not require <code>DeviceIo</code>.
+        </td>
+      </tr>
+      <tr>
+        <td>ZiqaNative</td>
+        <td>
+          <code>src/abi/ziqa.rs</code> is registered for dispatch by <code>AbiKind</code>. It does not win ELF detection. Handlers delegate to the Linux-compatible path. A fully separate native ABI is a roadmap item, not the current plugin.
+        </td>
+      </tr>
+      <tr>
+        <td>WASM</td>
+        <td>
+          Feature <code>wasm</code>, on by default via <code>full</code>. The interpreter runs in kernel space. WASI surface in tree includes process exit, random, yield, and basic fd and argument helpers. It is not a complete WASI or a sandboxed runtime.
+        </td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>Calling conventions</h2>
+  <p>
+    The 64-bit path is the System V <code>syscall</code> instruction. <code>init_syscalls</code> sets EFER’s system-call extension, STAR so kernel CS is <code>0x08</code> and the user CS base is <code>0x10</code> (user CS <code>0x23</code>, user SS <code>0x1b</code>), LSTAR to <code>syscall_entry</code>, and SFMASK to clear IF, TF, DF, IOPL, and AC on entry. Arguments arrive in RDI, RSI, RDX, R10, R8, and R9. The return value is RAX.
+  </p>
+  <p>
+    <code>int 0x80</code> remains installed for binaries that use the older gate. The README and syscall notes treat that entry as something to audit separately from the <code>syscall</code> instruction: signal delivery and flag sanitizing have been called out as gaps on that path. Both doors exist; neither one means the Linux table is complete.
+  </p>
+
+  <h2>Errors</h2>
+  <p>
+    Plugin operations return <code>AbiError</code>: unknown format, parse error, out of memory, unsupported syscall number, capability denial, out of bounds, or a static message. Linux-facing code maps many of these onto negative errnos. The shell command <code>syscalls</code> prints the table compiled into the kernel, and <code>syscall</code> probes a single harmless number. That runtime listing is the accurate inventory; this site does not reproduce every number.
+  </p>
+
+  <h2>Userspace libraries</h2>
+  <p>
+    <code>libs/ziqa_sys</code> is a small Rust crate of syscall numbers and wrappers, including compositor and shared-memory helpers. <code>libs/ziqa_crt0</code> provides startup assembly for binaries built against that crate. Linux guests in the probe harnesses are ordinary ELF binaries, often static musl, loaded by the Linux plugin rather than by <code>ziqa_sys</code>.
+  </p>
+</Section>

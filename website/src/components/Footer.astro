@@ -1,0 +1,27 @@
+---
+import { githubUser, repoUrl, xUrl } from '../data/site';
+import type { Lang } from '../data/site';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const license = lang === 'ar' ? '/license' : '/license';
+const changelog = lang === 'ar' ? '/changelog' : '/changelog';
+---
+
+<footer class="site-footer">
+  <div class="footer-inner">
+    <p style="margin:0">
+      {lang === 'ar' ? 'زيقا نواة بحثية. الترخيص MIT أو Apache-2.0.' : 'ZiqaKernel is research code. MIT or Apache-2.0.'}
+    </p>
+    <nav aria-label={lang === 'ar' ? 'تذييل' : 'Footer'}>
+      <a href={license}>{lang === 'ar' ? 'الترخيص' : 'License'}</a>
+      <a href={changelog}>{lang === 'ar' ? 'السجل' : 'Changelog'}</a>
+      <a href={repoUrl}>GitHub</a>
+      <a href={githubUser}>Ali-Jemo</a>
+      <a href={xUrl}>@AliJem0</a>
+    </nav>
+  </div>
+</footer>

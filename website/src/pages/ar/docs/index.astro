@@ -1,0 +1,54 @@
+---
+import Section from '../../../layouts/Section.astro';
+---
+
+<Section
+  lang="ar"
+  title="التوثيق"
+  description="أدلة بناء ZiqaKernel وتشغيلها وقراءة شيفرتها."
+  section="docs"
+  kicker="أدلة"
+>
+  <p class="dek">
+    هذه الصفحات تصف المستودع كما هو. الأوامر تطابق Makefile وREADME. إذا كان النظام الفرعي منفّذًا جزئيًا، تقول الصفحة ذلك، ويبقى العمل المخطط في خارطة الطريق.
+  </p>
+
+  <div class="grid two">
+    <article class="card">
+      <h3><a href="/ar/docs/getting-started">البداية</a></h3>
+      <p>استنساخ المشروع وبناؤه وإقلاعه في QEMU بلا شاشة.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/toolchain">سلسلة الأدوات</a></h3>
+      <p>Rust nightly وQEMU وZig وأدوات صورة FAT. الصفحة بالإنجليزية.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/building">البناء</a></h3>
+      <p>أهداف make وميزات Cargo وملفات التعريف.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/qemu">التشغيل في QEMU</a></h3>
+      <p>المنفذ التسلسلي والواجهة الرسومية وVNC وصورة القرص.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/structure">هيكل المشروع</a></h3>
+      <p>المجلدات من محمّل الإقلاع إلى مسابير فضاء المستخدم.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/modules">مرجع الوحدات</a></h3>
+      <p>مسؤولية كل وحدة في النواة.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/testing">الاختبارات</a></h3>
+      <p>الاختبارات الذاتية ومسابير المستخدم والتشغيل الطويل وحقن الأعطال.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/contributing">المساهمة</a></h3>
+      <p>ترخيص المساهمات وطريقة التحقق من التغيير.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/ar/faq">أسئلة شائعة</a></h3>
+      <p>الحالة والأرقام والمعماريات والرسوم.</p>
+    </article>
+  </div>
+</Section>

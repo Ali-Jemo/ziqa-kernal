@@ -1,0 +1,73 @@
+---
+import Section from '../../layouts/Section.astro';
+import BootDiagram from '../../components/BootDiagram.astro';
+---
+
+<Section
+  title="Architecture"
+  description="How ZiqaKernel is structured: boot, memory, interrupts, scheduling, drivers, ABIs, filesystems, IPC, capabilities, and graphics."
+  section="architecture"
+  kicker="Overview"
+>
+  <p class="dek">
+    ZiqaKernel is a monolithic research kernel with a plugin ABI and a scheme registry. Userspace enters through a bootloader-built image. The kernel initializes hardware and memory, registers drivers and ABIs, then starts an in-kernel shell and, depending on features, further tasks.
+  </p>
+
+  <h2>Shape of a running system</h2>
+  <BootDiagram />
+
+  <h2>Layers</h2>
+  <div class="grid two">
+    <article class="card">
+      <h3><a href="/architecture/boot">Boot</a></h3>
+      <p>Patched rust-bootloader, <code>kernel_main</code>, and the ordered steps in <code>init</code>.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/memory">Memory</a></h3>
+      <p>High-half physical map, a low-half kernel heap, paging, VMAs, compression, and swap code.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/interrupts">Interrupts</a></h3>
+      <p>IDT, PIC and APIC, SMP startup, and the timer.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/scheduler">Scheduler</a></h3>
+      <p>CFS-style deficit round robin ordered by virtual runtime.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/drivers">Drivers</a></h3>
+      <p>PCI enumeration and the block, network, display, input, USB, and audio modules.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/abi">ABIs and syscalls</a></h3>
+      <p>Linux, Redox, ZiqaNative, and feature-gated WASM.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/vfs">Filesystems</a></h3>
+      <p>VFS, ramfs, FAT32, and journaled ZiqaFS.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/ipc">IPC and schemes</a></h3>
+      <p>Ring channels, shared memory, and the scheme table.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/security">Capabilities</a></h3>
+      <p>Tokens, delegation, and global revocation. Research model, not a hardened boundary.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/graphics">Graphics</a></h3>
+      <p>YOU Shell, Orbital, the kernel compositor, and experimental Linux Wayland bring-up. These paths are distinct.</p>
+    </article>
+  </div>
+
+  <h2>Repositories around the kernel</h2>
+  <ul class="clean">
+    <li><code>src/</code> — kernel.</li>
+    <li><code>src/zig/</code> — freestanding blitter, kernel ops, and a Doom port linked when Zig hot paths are enabled.</li>
+    <li><code>gui/</code> — YOU Shell and the Orbital compositor. They are different programs.</li>
+    <li><code>userspace/</code> and <code>scripts/</code> — guest binaries, probes, and QEMU harnesses.</li>
+    <li><code>libs/ziqa_sys</code> and <code>libs/ziqa_crt0</code> — a small userspace syscall library and startup object.</li>
+    <li><code>third_party/</code> — RMM, the patched bootloader, orbclient, and orbfont, each with its own license.</li>
+    <li><code>docs/</code> and <code>conductor/</code> — design notes. Where they disagree with the README or the source, the site follows the source and the README’s status statement.</li>
+  </ul>
+</Section>

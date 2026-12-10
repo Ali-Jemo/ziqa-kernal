@@ -1,0 +1,19 @@
+{
+  "name": "ziqa-website",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Official website for ZiqaKernel",
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "ASTRO_TELEMETRY_DISABLED=1 astro build",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@astrojs/sitemap": "^3.6.0",
+    "@fontsource/ibm-plex-mono": "^5.2.7",
+    "@fontsource/ibm-plex-sans": "^5.2.7",
+    "@fontsource/ibm-plex-sans-arabic": "^5.2.8",
+    "astro": "^5.16.0"
+  }
+}

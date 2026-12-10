@@ -1,0 +1,58 @@
+---
+import Section from '../layouts/Section.astro';
+---
+
+<Section
+  title="Roadmap"
+  description="What ZiqaKernel already contains, what is experimental, and what remains planned."
+  kicker="Plans"
+>
+  <p class="dek">
+    Items under “In the tree” have source in this repository. Items under “Experimental” exist as code or harnesses whose runtime the project does not treat as established. Items under “Roadmap” are not implemented as a finished feature. Historical write-ups in <code>conductor/ZIQA_KERNEL_ROADMAP.md</code> call themselves superseded; this page follows the README and the current modules.
+  </p>
+
+  <h2>In the tree</h2>
+  <ul class="clean">
+    <li>x86_64 boot through a patched rust-bootloader, with GDT, IDT, PIC or APIC, syscall MSRs, and a serial shell.</li>
+    <li>RMM frames, 4-level paging, a 128 MiB heap, VMAs, and copy-on-write fork support.</li>
+    <li>A DWRR scheduler ordered by virtual runtime.</li>
+    <li>PCI scan and registered VirtIO block, VirtIO net, VirtIO GPU, ATA, AHCI, NVMe, xHCI, and audio drivers.</li>
+    <li>VFS, ramfs, FAT32, and journaled ZiqaFS.</li>
+    <li>Scheme registry, ring IPC, shared memory, and capability tokens with a revocation tree.</li>
+    <li>Linux, Redox, and ZiqaNative ABI plugins, plus WASM under the default feature set.</li>
+    <li>eBPF verifier, VM, maps, and attach points.</li>
+    <li>smoltcp networking behind VirtIO and the <code>tcp:</code> scheme.</li>
+    <li>Zig blitter and kernel ops linked by <code>build.rs</code>.</li>
+    <li>Boot-time self-tests. One recorded QEMU run reported 80/80 on 4 December 2026.</li>
+  </ul>
+
+  <h2>Experimental</h2>
+  <ul class="clean">
+    <li>SMP bring-up. The sequence is in source. QEMU TCG application processors can stall, and soak defaults to one CPU.</li>
+    <li>xHCI and HDA. Both are registered. A finished USB HID stack or a PCM audio path is not established.</li>
+    <li>LZ4 compression, CLOCK eviction, and the swap backend. The modules exist. The README says they are not proof of savings or of working swap.</li>
+    <li>Linux syscall semantics, the <code>int 0x80</code> entry, and the dynamic linker. Probes cover slices of this, not the whole table.</li>
+    <li>Orbital, YOU Shell, the kernel compositor, ZDP, and Wayland. Separate paths, separately incomplete. Weston has prior bring-up notes. Hyprland and Omarchy do not.</li>
+    <li>Process snapshots. Useful as a RAM image for debugging. Sockets and scheme handles are not captured. Thread teardown across CPUs is still called racy.</li>
+    <li>aarch64 and riscv64 trees, and the i686 <code>src/arch/x86</code> module. No verified boot is claimed.</li>
+    <li>The io_uring-shaped queue and userspace driver skeletons.</li>
+    <li>Entropy when RDRAND is absent.</li>
+  </ul>
+
+  <h2>Roadmap</h2>
+  <ul class="clean">
+    <li>Move block, network, and GPU work into Ring 3 behind <code>DeviceIo</code>, past the current in-kernel drivers.</li>
+    <li>A Ziqa-native ABI that is more than a delegate to the Linux handlers.</li>
+    <li>Zig on more than the blitter and the current kernel ops: the notes mention VFS and network paths as candidates.</li>
+    <li>Demand paging with a defined anonymous and file-backed policy, plus eviction that the project is willing to call working swap.</li>
+    <li>A USB stack with real HID and mass storage, and an audio path that reaches PCM.</li>
+    <li>Display that goes beyond a linear framebuffer and CPU blits, if a DRM/KMS acceleration path is finished.</li>
+    <li>Multi-architecture boots with the same kind of serial evidence the x86_64 self-test already has.</li>
+    <li>A playable Doom built on <code>doom_port.zig</code> and <code>doomgeneric</code>, which is not wired today.</li>
+    <li>Self-hosting a compiler. The kernel does not build itself.</li>
+  </ul>
+
+  <p>
+    Nothing on the roadmap should be read as a commitment to a date. The repository’s direction is recorded in <code>conductor/docs/IMPLEMENTATION_ROADMAP.md</code> and the historical roadmap file, both of which ask readers to re-check the source.
+  </p>
+</Section>

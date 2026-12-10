@@ -1,0 +1,54 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="IPC and schemes"
+  description="ZiqaKernel IPC channels, shared memory, and the Redox-inspired scheme registry."
+  section="architecture"
+  kicker="Resources"
+>
+  <p class="dek">
+    Two mechanisms sit side by side. Schemes are named services inside the kernel (or hosted for userspace). IPC channels are fixed ring buffers between processes, plus shared-memory regions for larger payloads such as framebuffer surfaces.
+  </p>
+
+  <h2>Channels</h2>
+  <p>
+    <code>src/ipc/mod.rs</code> defines a message of at most 256 bytes and a ring of 16 messages. The global table holds 32 channels. A channel tracks reader and writer counts so a read returns EOF when no writers remain and the ring is empty, matching the shape of a Linux pipe. Wait conditions block readers and writers. Boot registers channel 1 for the mouse, channel 3 for the compositor protocol, and channel 4 for compositor input. Channel ids are 1-based after a fix that removed a legacy table where id 0 could not be used.
+  </p>
+  <p>
+    Shared memory bases regions at <code>0x8000_0000</code> with a 16 MiB stride. Each region is at most 16 MiB. Attach maps frames after an owner and capability check. <code>memfd</code> backs Linux <code>memfd_create</code> and Wayland <code>wl_shm</code> pools. Signals have their own module under <code>src/ipc/signal.rs</code> as well as the process signal state.
+  </p>
+
+  <h2>Scheme trait</h2>
+  <p>
+    A scheme implements <code>open</code>, <code>read</code>, <code>write</code>, <code>close</code>, and optionally <code>fevent</code> and <code>ioctl</code>. The default ioctl returns a static <code>ENOTTY</code> string rather than success. <code>scheme::init</code> fills <code>SCHEME_REGISTRY</code>:
+  </p>
+  <table>
+    <thead>
+      <tr><th>Name</th><th>Module</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>debug</code></td><td>Serial and debug console.</td></tr>
+      <tr><td><code>pipe</code>, <code>pty</code></td><td>Pipes and pseudo-terminals. <code>/dev/ptmx</code> is planted for glibc <code>openpty</code>.</td></tr>
+      <tr><td><code>time</code>, <code>timerfd</code></td><td>Clock and timerfd.</td></tr>
+      <tr><td><code>proc</code></td><td>Procfs. It replaced an older proc scheme that only answered two literal paths.</td></tr>
+      <tr><td><code>irq</code>, <code>keyboard</code>, <code>serio</code></td><td>Interrupt and input endpoints.</td></tr>
+      <tr><td><code>acpi</code>, <code>dtb</code></td><td>ACPI tables, and a device-tree blob for firmware that passes an FDT.</td></tr>
+      <tr><td><code>memory</code></td><td>Physical memory, with extra checks. Writes require a write-capable Memory capability, and the physical node also requires <code>DeviceIo</code>.</td></tr>
+      <tr><td><code>event</code>, <code>eventfd</code>, <code>inotify</code>, <code>signal</code></td><td>Readiness, eventfd, inotify, and signals.</td></tr>
+      <tr><td><code>user</code> and an empty name</td><td>Userspace-hosted schemes, the Redox pattern for Ring 3 drivers.</td></tr>
+      <tr><td><code>sys</code></td><td>System endpoints such as context, scheme list, CPU, and uptime.</td></tr>
+      <tr><td><code>rand</code></td><td>RDRAND when available, otherwise TSC-seeded SplitMix64. The fallback is not a CSPRNG.</td></tr>
+      <tr><td><code>namespace</code></td><td>Scheme namespace service.</td></tr>
+      <tr><td><code>tcp</code></td><td>Only with the <code>net</code> feature. smoltcp sockets behind a <code>tcp:</code> URL.</td></tr>
+      <tr><td><code>display</code>, <code>display_v2</code>, <code>orbital</code>, <code>input</code></td><td>Orbital compatibility bridge.</td></tr>
+      <tr><td><code>zdp</code>, <code>ziqa_display</code></td><td>Experimental Ziqa display sessions. Copy-based buffers and present acknowledgements. The source comment says this is not libwayland or AF_UNIX.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>ZDP and io_uring</h2>
+  <p>
+    <code>src/ipc/zdp.rs</code> is a little-endian display protocol with a fixed header and typed payloads. <code>PresentAck</code> is tied to real framebuffer output in the display scheme. <code>src/io/uring.rs</code> defines submission and completion entries in the shape of Linux io_uring. The roadmap calls that fast path partial; this page does not claim a complete io_uring implementation.
+  </p>
+</Section>

@@ -1,0 +1,61 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Graphics"
+  description="The separate display stacks in the ZiqaKernel repository: YOU Shell, Orbital, the kernel compositor, and experimental Wayland."
+  section="architecture"
+  kicker="Display"
+>
+  <p class="dek">
+    The repository has more than one display path. Their features are not interchangeable, and a source file for one of them is not a working desktop. The GUI readme and <code>gui/LIVE_PATH.md</code> are the status documents.
+  </p>
+
+  <h2>Four paths</h2>
+  <table>
+    <thead>
+      <tr><th>Path</th><th>Where it lives</th><th>How it is selected</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>YOU Shell</td>
+        <td><code>gui/you-shell-core</code>, host in <code>gui/you-shell-host</code>, kernel adapter <code>src/you_shell_checkpoint.rs</code></td>
+        <td>Feature <code>you-shell-checkpoint</code>, which depends on the <code>you-shell-core</code> crate.</td>
+      </tr>
+      <tr>
+        <td>Orbital</td>
+        <td><code>gui/orbital-master</code>, a Redox-derived compositor, with orbclient and orbfont under <code>third_party/</code></td>
+        <td><code>orbital</code> and <code>embed-orbital</code>. <code>make run-gui</code> builds this path. It does not start YOU Shell. The shell builtin <code>orbital</code> exists only when both features are on.</td>
+      </tr>
+      <tr>
+        <td>Kernel compositor</td>
+        <td><code>src/userspace/compositor.rs</code></td>
+        <td>Feature <code>kernel-compositor</code>. Shared-memory surfaces and the legacy channel-3 IPC protocol (create surface, flush, damage, attach, position, input).</td>
+      </tr>
+      <tr>
+        <td>Linux Wayland</td>
+        <td><code>src/wayland</code>, <code>userspace/wayland-compositor</code>, <code>third_party/WAYLAND.md</code></td>
+        <td>Feature <code>wayland</code> (requires <code>net</code>). <code>make wayland-smoke</code> is the harness. Weston has prior QEMU bring-up notes. Hyprland and Omarchy are named as compatibility targets, not as verified desktops.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>Pixels</h2>
+  <p>
+    VirtIO GPU can own a linear framebuffer. If that setup fails, BGA remains the console so a QEMU window still shows the shell. The Zig blitter, linked with <code>zig-hotpaths</code>, draws XRGB8888 rectangles, bitmaps, lines, scrolls, and the Doom fire effect into a caller-provided framebuffer. Those are CPU routines with a C ABI, not a GPU shader pipeline.
+  </p>
+  <p>
+    ZDP (<code>zdp:</code> and <code>ziqa_display:</code>) is a separate experimental session protocol with copy-based buffers. Orbital continues to use the bridge schemes <code>display</code>, <code>orbital</code>, and <code>input</code>.
+  </p>
+
+  <h2>Input</h2>
+  <p>
+    PS/2 keyboard and mouse are the devices the APIC redirects. GUI runners have iterated on how QEMU, GTK, and the serial port share the keyboard. <code>make run-gui</code> calls <code>tools/run-gui.sh</code>, which the changelog describes as a TCP serial port attached with <code>socat</code> so the host terminal keeps the shell while a window shows the framebuffer. <code>make run-vnc</code> exposes VNC on display <code>:0</code>.
+  </p>
+
+  <h2>Demos inside the kernel</h2>
+  <p>
+    With <code>games</code> (part of <code>full</code>), the shell offers <code>doom</code> and <code>tetris</code>. <code>doom</code> is the fire demo driven by the Zig blitter; <code>src/zig/doom_port.zig</code> is a further porting effort, and a full playable Doom linked against <code>doomgeneric</code> is still described as future work. <code>nwm-test</code> is listed in the shell help as a native compositor plus a Zig client. Treat that command as an experimental demo, consistent with the GUI status page, not as a shipped desktop.
+  </p>
+</Section>

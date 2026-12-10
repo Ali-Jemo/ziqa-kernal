@@ -1,0 +1,124 @@
+---
+import Base from '../../layouts/Base.astro';
+import BootDiagram from '../../components/BootDiagram.astro';
+import { cloneCommand, repoUrl } from '../../data/site';
+---
+
+<Base
+  lang="ar"
+  title="زيقا"
+  description="زيقا نواة تجريبية لمعالج x86_64، مكتوبة بلغة Rust، مع مسارات Zig اختيارية، وواجهات ABI قابلة للتبديل، وموارد على نمط Redox."
+  jsonLd={true}
+>
+  <div class="page">
+    <header class="hero">
+      <div>
+        <p class="kicker">نواة تجريبية · Rust و Zig</p>
+        <h1>ZiqaKernel</h1>
+        <p class="lede">نواة بحثية للمعالج x86_64، مبنية على رموز الصلاحيات.</p>
+        <p class="dek">
+          ZiqaKernel نظام تشغيل بحثي مكتوب بـ Rust من دون مكتبة معيارية (<code>no_std</code>)، مع دوال Zig اختيارية على المسارات الساخنة. تستكشف واجهات ABI متعددة — Linux ELF وRedox ELF وZiqaNative وWASM — وموارد تُعنون كـ schemes على طريقة Redox، مثل <code>pipe:</code> و<code>tcp:</code>.
+        </p>
+        <div class="actions">
+          <a class="btn primary" href={repoUrl}>المستودع على GitHub</a>
+          <a class="btn" href="/ar/docs/getting-started">ابدأ من هنا</a>
+          <a class="btn" href="/ar/architecture">البنية</a>
+        </div>
+        <div class="clone">
+          <code id="clone-cmd">{cloneCommand}</code>
+          <button class="btn" type="button" data-copy="#clone-cmd">نسخ</button>
+        </div>
+      </div>
+      <aside class="fact-card">
+        <h2>باختصار</h2>
+        <dl>
+          <div>
+            <dt>اللغة</dt>
+            <dd>Rust nightly ومسارات Zig</dd>
+          </div>
+          <div>
+            <dt>المعالج</dt>
+            <dd>x86_64</dd>
+          </div>
+          <div>
+            <dt>الحزمة</dt>
+            <dd>ziqa-kernel 0.1.0</dd>
+          </div>
+          <div>
+            <dt>الترخيص</dt>
+            <dd>MIT أو Apache-2.0</dd>
+          </div>
+          <div>
+            <dt>الحالة</dt>
+            <dd>بحث مبكر</dd>
+          </div>
+        </dl>
+      </aside>
+    </header>
+
+    <section>
+      <h2>ما يحتويه المستودع فعلًا</h2>
+      <p class="section-lead">
+        هذه أنظمة فرعية موجودة في الشيفرة. وجود ملف في الشجرة نقطة بداية للقراءة، ونجاح اختبار ذاتي يصف تشغيل QEMU الذي سُجّل، لا أكثر.
+      </p>
+      <div class="grid four">
+        <article class="card">
+          <p class="tag">ABI</p>
+          <h3>ثنائيات متعددة</h3>
+          <p>سمة <code>AbiPlugin</code> تتعرّف على الثنائي وتحمّله وتعالج نداءاته. تُسجَّل Linux وRedox وZiqaNative دائمًا. WASM خلف ميزة <code>wasm</code> وهي ضمن المجموعة الافتراضية <code>full</code>.</p>
+        </article>
+        <article class="card">
+          <p class="tag">موارد</p>
+          <h3>سجل الـ schemes</h3>
+          <p>التعريفات والملفات والبروتوكولات تنفّذ سمة <code>Scheme</code> بأسماء مثل <code>pipe</code> و<code>pty</code> و<code>proc</code> و<code>tcp</code> و<code>zdp</code>.</p>
+        </article>
+        <article class="card">
+          <p class="tag">جدولة</p>
+          <h3>DWRR حسب vruntime</h3>
+          <p>طابور الجاهزية مجموعة من <code>(vruntime, pid)</code>. <code>schedule</code> يشغّل أصغر زمن افتراضي ويضيف الميكروثواني المنقضية عند التبديل.</p>
+        </article>
+        <article class="card">
+          <p class="tag">نموذج أمني</p>
+          <h3>رموز صلاحيات</h3>
+          <p>الوصول يمر عبر رموز للذاكرة والملفات والأجهزة وIPC، مع شجرة إبطال. المشروع يصف نفسه كشيفرة بحث، لا كحد أمني جاهز.</p>
+        </article>
+      </div>
+    </section>
+
+    <section>
+      <h2>إقلاع ثم صدفة</h2>
+      <p class="section-lead">
+        الصورة الافتراضية تُبنى بـ <code>cargo-bootimage</code> ومحمّل الإقلاع المصحح في المستودع. <code>make run</code> يشغّل QEMU من دون شاشة، مع منفذ تسلسلي وقرص VirtIO وشبكة VirtIO.
+      </p>
+      <BootDiagram lang="ar" />
+      <p><a href="/architecture/boot">تفاصيل الإقلاع بالإنجليزية</a></p>
+    </section>
+
+    <section>
+      <h2>النطاق الموثَّق</h2>
+      <div class="note">
+        <p>
+          <strong>تشغيل QEMU بلا شاشة في 4 ديسمبر 2026</strong> طبع <code>[TEST] Results: 80/80 passed</code> و<code>ZiqaKernel v1.0 ready</code> لصورة release بالميزات الافتراضية، بذاكرة 512 ميبيبايت وأجهزة VirtIO للكتلة والشبكة. يذكر README أن الشجرة كانت تتضمن تغييرات غير مُودعة، وأن التشغيل لا يثبت دعم عتاد حقيقي، ولا اكتمال دلالات Linux أو Redox، ولا جلسة رسومية، ولا المعماريات الأخرى، ولا أمنًا إنتاجيًا.
+        </p>
+      </div>
+    </section>
+
+    <section>
+      <h2>تابع القراءة</h2>
+      <div class="grid three">
+        <article class="card">
+          <h3><a href="/ar/docs/getting-started">البداية</a></h3>
+          <p>سلسلة الأدوات، ثم <code>make build</code> و<code>make run</code>.</p>
+        </article>
+        <article class="card">
+          <h3><a href="/ar/architecture">البنية</a></h3>
+          <p>الذاكرة والمقاطعات والمجدول والتعريفات وواجهات ABI.</p>
+        </article>
+        <article class="card">
+          <h3><a href="/ar/roadmap">خارطة الطريق</a></h3>
+          <p>ما هو في الشجرة، وما هو تجريبي، وما زال خطة.</p>
+        </article>
+      </div>
+    </section>
+  </div>
+</Base>

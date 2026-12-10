@@ -1,0 +1,51 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Drivers"
+  description="PCI enumeration and the block, network, display, input, USB, and audio drivers compiled into ZiqaKernel."
+  section="architecture"
+  kicker="Devices"
+>
+  <p class="dek">
+    <code>drivers::pci::init</code> walks PCI configuration space. <code>DeviceManager</code> holds drivers that implement a match-and-init trait. <code>scan</code> pairs them with discovered devices. A block registry records disks the VFS and shell can name.
+  </p>
+
+  <h2>Registered from init</h2>
+  <table>
+    <thead>
+      <tr><th>Module</th><th>Role in the tree</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>virtio_block</code>, <code>virtio_block_new</code></td><td>VirtIO block. QEMU is started with <code>virtio-blk-pci</code> for <code>disk.img</code>. Two implementations are both registered.</td></tr>
+      <tr><td><code>ata</code></td><td>Legacy ATA.</td></tr>
+      <tr><td><code>ahci</code></td><td>AHCI/SATA. The changelog describes DMA bounce buffers and per-port <code>BlockDevice</code> registration. Treat port-multiplier and NCQ wording in older notes as historical claims.</td></tr>
+      <tr><td><code>nvme</code></td><td>NVMe admin and I/O queues, namespace identify, block devices named along the lines of <code>nvme0nN</code>.</td></tr>
+      <tr><td><code>virtio_net</code></td><td>Compiled with the <code>net</code> feature. QEMU attaches <code>virtio-net-pci</code> to a user-mode netdev. The stack on top is smoltcp.</td></tr>
+      <tr><td><code>virtio_gpu</code></td><td>VirtIO GPU. Display init reports success or failure; the compositor is only supposed to take a working framebuffer, leaving BGA in place otherwise.</td></tr>
+      <tr><td><code>framebuffer</code>, <code>vga</code>, <code>fb_console</code></td><td>Bochs VGA / BGA linear framebuffer and the text console. The shell watches <code>GPU_CONSOLE_ACTIVE</code>.</td></tr>
+      <tr><td><code>keyboard</code>, <code>ps2_mouse</code></td><td>PS/2 keyboard and a 3-byte mouse packet decoder. IRQ 1 and IRQ 12 are the redirected lines.</td></tr>
+      <tr><td><code>evdev</code></td><td>Linux evdev-style input nodes used by the synthetic <code>/dev/input</code> tree.</td></tr>
+      <tr><td><code>uart</code></td><td>16550 serial. Headless QEMU uses this as the console (<code>uart_16550</code>).</td></tr>
+      <tr><td><code>rtc</code></td><td>x86_64 real-time clock.</td></tr>
+      <tr><td><code>acpi</code></td><td>RSDP, MADT, and FADT parsing for processor topology and interrupt routing.</td></tr>
+      <tr><td><code>xhci</code></td><td>Registered at boot. The project docs describe probe and ring scaffolding, and say a USB stack must not be assumed complete.</td></tr>
+      <tr><td><code>audio</code></td><td>Registered at boot. Intel HDA-style PCI class match and CORB/RIRB scaffolding. The README says audio must not be assumed complete; there is no claim of a PCM path.</td></tr>
+      <tr><td><code>drm</code></td><td>Present when the <code>drm</code> feature is on (it is in <code>full</code>). Linux read and poll compile DRM event handling only under that flag.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>How a device becomes a file</h2>
+  <p>
+    Block devices join <code>block_registry</code>. The shell’s <code>lsblk</code> and <code>blkinfo</code> print that registry. Filesystems mount on top: FAT32 for the host-built <code>disk.img</code>, ZiqaFS when that feature formats or mounts a disk. Character devices and protocol endpoints are schemes, documented with <a href="/architecture/ipc">IPC and schemes</a>.
+  </p>
+  <p>
+    <code>main.rs</code> also plants a ramfs sysfs and a <code>/dev/dri</code> tree with VirtIO-GPU PCI ids (<code>1af4:1050</code>) so Linux userspace probes such as libdrm have nodes to open. Those files are synthetic contents, not a live walk of PCI config space.
+  </p>
+
+  <h2>Userspace driver experiments</h2>
+  <p>
+    The <code>userspace-drivers-test</code> feature and older notes describe DRM and VirtIO-net experiments that talk to the kernel through IPC and a device-map syscall. They are scaffolding toward moving device logic to Ring 3. Block setup today still happens inside <code>init</code>.
+  </p>
+</Section>

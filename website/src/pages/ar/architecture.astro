@@ -1,0 +1,76 @@
+---
+import Section from '../../layouts/Section.astro';
+import BootDiagram from '../../components/BootDiagram.astro';
+---
+
+<Section
+  lang="ar"
+  title="البنية"
+  description="كيف تُبنى ZiqaKernel: الإقلاع والذاكرة والمقاطعات والجدولة والتعريفات وواجهات ABI وأنظمة الملفات وIPC والصلاحيات والرسوم."
+  section="architecture"
+  kicker="نظرة عامة"
+>
+  <p class="dek">
+    ZiqaKernel نواة بحثية أحادية، مع واجهة ABI قابلة للتركيب وسجل schemes. فضاء المستخدم يدخل عبر صورة يبنيها محمّل الإقلاع. تهيّئ النواة العتاد والذاكرة، وتسجّل التعريفات وواجهات ABI، ثم تبدأ صدفة داخل النواة، ومهامًا إضافية حسب الميزات.
+  </p>
+
+  <h2>شكل النظام وهو يعمل</h2>
+  <BootDiagram lang="ar" />
+
+  <h2>الطبقات</h2>
+  <p>
+    الصفحات التالية بالإنجليزية لأن تفاصيل العناوين وأسماء الدوال تبقى أدق بلغتها في المصدر:
+  </p>
+  <div class="grid two">
+    <article class="card">
+      <h3><a href="/architecture/boot">الإقلاع</a></h3>
+      <p>محمّل rust-bootloader المصحح، و<code>kernel_main</code>، وترتيب <code>init</code>.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/memory">الذاكرة</a></h3>
+      <p>خريطة النصف العالي، وكومة النواة في النصف المنخفض، والصفحات، وVMA، والضغط، والمبادلة.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/interrupts">المقاطعات</a></h3>
+      <p>IDT وPIC وAPIC وإقلاع المعالجات الإضافية والمؤقت.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/scheduler">المجدول</a></h3>
+      <p>جدولة على طريقة CFS، مرتبة بالزمن الافتراضي.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/drivers">التعريفات</a></h3>
+      <p>مسح PCI والكتلة والشبكة والعرض والإدخال وUSB والصوت.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/abi">واجهات ABI</a></h3>
+      <p>Linux وRedox وZiqaNative، وWASM خلف ميزة.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/vfs">أنظمة الملفات</a></h3>
+      <p>VFS وramfs وFAT32 وZiqaFS.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/ipc">IPC والـ schemes</a></h3>
+      <p>قنوات حلقية وذاكرة مشتركة وجدول الـ schemes.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/security">الصلاحيات</a></h3>
+      <p>رموز وتفويض وإبطال عام. نموذج بحثي، لا حد مُحصَّن.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/architecture/graphics">الرسوم</a></h3>
+      <p>YOU Shell وأوربتال ومُركّب النواة وتجربة Wayland. مسارات منفصلة.</p>
+    </article>
+  </div>
+
+  <h2>حول النواة في المستودع</h2>
+  <ul class="clean">
+    <li><code>src/</code> النواة.</li>
+    <li><code>src/zig/</code> رسّام الإطارات وعمليات النواة ومنفذ Doom، تُربط عند تفعيل مسارات Zig.</li>
+    <li><code>gui/</code> صدفة YOU ومُركّب أوربتال. برنامجان مختلفان.</li>
+    <li><code>userspace/</code> و<code>scripts/</code> برامج الضيف ومسابير QEMU.</li>
+    <li><code>libs/ziqa_sys</code> و<code>libs/ziqa_crt0</code> مكتبة نداءات صغيرة وملف إقلاع لبرامج المستخدم.</li>
+    <li><code>third_party/</code> مدير ذاكرة RMM ومحمّل الإقلاع المصحح وorbclient وorbfont، ولكلٍ ترخيصه.</li>
+  </ul>
+</Section>

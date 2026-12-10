@@ -1,0 +1,61 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Documentation"
+  description="Guides for building, running, and reading ZiqaKernel: toolchain, QEMU, project layout, modules, tests, and contribution rules."
+  section="docs"
+  kicker="Guides"
+>
+  <p class="dek">
+    These pages describe the repository as it is. Commands match the Makefile and the README. Where a subsystem is only partly implemented, the page says so, and planned work stays on the roadmap.
+  </p>
+
+  <div class="grid two">
+    <article class="card">
+      <h3><a href="/docs/getting-started">Getting started</a></h3>
+      <p>Clone, build, and boot a headless QEMU session.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/toolchain">Toolchain</a></h3>
+      <p>Rust nightly, targets, QEMU, Zig, and the FAT image tools.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/building">Building</a></h3>
+      <p>Make targets, Cargo features, and profiles.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/qemu">Running in QEMU</a></h3>
+      <p>Serial, GUI, VNC, and the disk image.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/structure">Project structure</a></h3>
+      <p>Directories from the bootloader to userspace probes.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/modules">Module reference</a></h3>
+      <p>What each kernel module is responsible for.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/testing">Testing</a></h3>
+      <p>Boot self-tests, userspace probes, soak, and fault injection.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/contributing">Contributing</a></h3>
+      <p>License of contributions, and how to check a change.</p>
+    </article>
+    <article class="card">
+      <h3><a href="/docs/faq">FAQ</a></h3>
+      <p>Status, versions, architectures, and graphics.</p>
+    </article>
+  </div>
+
+  <h2>Elsewhere in the repository</h2>
+  <ul class="clean">
+    <li><a href="/architecture">Architecture</a> for the design of each subsystem.</li>
+    <li><a href="/roadmap">Roadmap</a> for work that is not done.</li>
+    <li><a href="/changelog">Changelog</a> for the historical notes in <code>conductor/docs/CHANGELOG.md</code>.</li>
+    <li>The kernel’s own index is <code>docs/index.md</code> in the git tree. This website restates that material for readers who are not already in the checkout.</li>
+  </ul>
+</Section>

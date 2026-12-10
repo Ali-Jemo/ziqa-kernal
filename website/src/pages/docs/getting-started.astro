@@ -1,0 +1,58 @@
+---
+import Section from '../../layouts/Section.astro';
+import { cloneCommand, repoUrl } from '../../data/site';
+---
+
+<Section
+  title="Getting started"
+  description="Clone ZiqaKernel, install the toolchain, and boot it under headless QEMU."
+  section="docs"
+  kicker="Start here"
+>
+  <p class="dek">
+    ZiqaKernel builds as a bare-metal Rust binary and runs in QEMU. The shortest path is a debug kernel with a serial console. Graphical targets and userspace probes come after that boot works.
+  </p>
+
+  <h2>1. Clone</h2>
+  <pre><code>{cloneCommand}
+cd ziqa-kernal</code></pre>
+  <p>
+    The repository is <a href={repoUrl}>github.com/Ali-Jemo/ziqa-kernal</a>.
+  </p>
+
+  <h2>2. Install the toolchain</h2>
+  <p>
+    You need Rust nightly with the <code>rust-src</code> and <code>llvm-tools-preview</code> components, the <code>x86_64-unknown-none</code> target, <code>cargo-bootimage</code>, QEMU (<code>qemu-system-x86_64</code>), GNU make, and Zig. The default feature set compiles Zig hot paths, so a stock <code>make build</code> fails closed if <code>zig</code> is missing. Details and the FAT-disk tools are on the <a href="/docs/toolchain">toolchain</a> page.
+  </p>
+  <pre><code>rustup show
+rustup component add rust-src llvm-tools-preview
+rustup target add x86_64-unknown-none
+cargo install cargo-bootimage</code></pre>
+  <p>
+    If a distro <code>cargo</code> shadows rustup, put <code>$HOME/.cargo/bin</code> first on <code>PATH</code>. The Makefile does this for its own recipes.
+  </p>
+
+  <h2>3. Build and run</h2>
+  <pre><code>make build   # debug kernel ELF
+make boot    # bootable debug image
+make run     # headless QEMU, serial on this terminal</code></pre>
+  <p>
+    <code>make run</code> sends <code>SIGKILL</code> to every <code>qemu-system-x86_64</code> on the machine before it starts. On a shared host, that stops unrelated guests. The first run creates <code>disk.img</code> when the file is absent. <code>make fat-disk</code> deletes and recreates that image.
+  </p>
+  <p>
+    A successful serial log reaches <code>ZiqaKernel v1.0 ready</code> and a shell prompt. Type <code>help</code>. Filesystem builtins include <code>ls</code>, <code>cat</code>, and <code>edit</code>. <code>meminfo</code>, <code>lsblk</code>, and <code>syscalls</code> print kernel state.
+  </p>
+
+  <h2>4. Check the self-tests</h2>
+  <pre><code>make test</code></pre>
+  <p>
+    This builds a release image, boots QEMU for up to four minutes, and requires a <code>[TEST] Results:</code> line with no <code>[TEST] FAIL</code>. It is the kernel’s test command. <code>cargo test</code> cannot link the <code>no_std</code> crate into a host executable.
+  </p>
+
+  <h2>5. Read the map</h2>
+  <ul class="clean">
+    <li><a href="/docs/building">Build options</a> if you want <code>fast-dev</code> or a GUI image.</li>
+    <li><a href="/docs/qemu">QEMU flags</a> for VNC and the GUI runner.</li>
+    <li><a href="/architecture">Architecture</a> once the shell prompt is up.</li>
+  </ul>
+</Section>

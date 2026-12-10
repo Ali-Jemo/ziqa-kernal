@@ -1,0 +1,42 @@
+---
+import Section from '../../layouts/Section.astro';
+import { repoUrl } from '../../data/site';
+---
+
+<Section
+  title="Contributing"
+  description="How to propose a change to ZiqaKernel, and the license that covers contributions."
+  section="docs"
+  kicker="Contributing"
+>
+  <p class="dek">
+    ZiqaKernel is an experimental tree. A useful change is small, matches behavior the code can actually support, and says so in the commit message when a path is still partial.
+  </p>
+
+  <h2>License of a contribution</h2>
+  <p>
+    The kernel is dual-licensed under MIT or Apache-2.0, at the recipient’s option. Unless you state otherwise, a contribution intentionally submitted for inclusion is dual-licensed the same way, without extra terms. That sentence is the project’s Apache-2.0 contribution clause, copied in spirit from the README. Files under <code>third_party/</code> and some of <code>userspace/</code> and <code>gui/orbital-master</code> keep their own licenses. Do not relicense those files by pasting them into <code>src/</code>.
+  </p>
+
+  <h2>Before writing a patch</h2>
+  <ul class="clean">
+    <li>Read the module you are changing, not only a roadmap paragraph. Several roadmap claims were later marked historical.</li>
+    <li>Prefer a fix that makes a failing self-test honest over a new subsystem.</li>
+    <li>Keep <code>unsafe</code> blocks small. The crate lints <code>unsafe_op_in_unsafe_fn</code> as a warning.</li>
+    <li>Do not describe USB, audio, SMP, non-x86 boots, or a desktop session as done because a driver registered or a window opened once.</li>
+  </ul>
+
+  <h2>Checking it</h2>
+  <pre><code>cargo check --target x86_64-unknown-none --bin ziqa-kernel \
+  --no-default-features --features fast-dev
+
+make test</code></pre>
+  <p>
+    <code>fast-dev</code> is the cheap compile. <code>make test</code> is the boot harness and needs QEMU. GUI and probe scripts are separate; run the one your change can affect. The full release link is slow because of fat LTO.
+  </p>
+
+  <h2>Sending it</h2>
+  <p>
+    Open a pull request against <a href={repoUrl}>Ali-Jemo/ziqa-kernal</a>. Describe the behavior you observed on serial, the command you ran, and the files you touched. If the change updates a documented limitation, update the README or <code>docs/</code> in the same change so the website’s source of truth stays aligned.
+  </p>
+</Section>

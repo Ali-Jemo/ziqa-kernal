@@ -1,0 +1,56 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Building"
+  description="Makefile targets, Cargo features, and release profiles for ZiqaKernel."
+  section="docs"
+  kicker="Build"
+>
+  <p class="dek">
+    Recipes live in the top-level Makefile. They call Cargo with <code>--target x86_64-unknown-none</code> and the binary name <code>ziqa-kernel</code>.
+  </p>
+
+  <h2>Make targets</h2>
+  <table>
+    <thead>
+      <tr><th>Command</th><th>Result</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>make build</code></td><td>Debug ELF at <code>target/x86_64-unknown-none/debug/ziqa-kernel</code>.</td></tr>
+      <tr><td><code>make release</code></td><td>Release ELF, <code>opt-level = "z"</code>, fat LTO, one codegen unit.</td></tr>
+      <tr><td><code>make boot</code></td><td>Debug build, then <code>cargo bootimage</code>.</td></tr>
+      <tr><td><code>make run</code></td><td>Kill existing <code>qemu-system-x86_64</code>, boot image, ensure <code>disk.img</code>, run headless QEMU with 512 MiB.</td></tr>
+      <tr><td><code>make run-gui</code></td><td><code>tools/run-gui.sh</code>. Builds the Orbital feature set, not YOU Shell.</td></tr>
+      <tr><td><code>make run-headless</code></td><td>Release GUI-feature image, serial only.</td></tr>
+      <tr><td><code>make run-vnc</code></td><td>Same image, VNC on <code>:0</code>.</td></tr>
+      <tr><td><code>make fat-disk</code></td><td>Replace <code>disk.img</code> with a new 64 MiB FAT32 disk.</td></tr>
+      <tr><td><code>make test</code></td><td>Release bootimage and the self-test harness.</td></tr>
+      <tr><td><code>make fast</code></td><td>Debug build with <code>-j</code> equal to <code>nproc</code>.</td></tr>
+      <tr><td><code>make clean</code></td><td>Delete <code>target/</code>.</td></tr>
+      <tr><td><code>make run-aarch64</code></td><td>Release build for the aarch64 target JSON or the builtin target, then QEMU <code>virt</code>.</td></tr>
+      <tr><td><code>make run-riscv64</code></td><td>Attempts a riscv64 build and prints a caveat. It does not claim a boot.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Features</h2>
+  <p>
+    <code>default = ["full"]</code>. <code>full</code> is <code>shell</code>, <code>vfs</code>, <code>ziqafs</code>, <code>fat32</code>, <code>net</code>, <code>ebpf</code>, <code>drm</code>, <code>games</code>, <code>wasm</code>, and <code>zig-hotpaths</code>. A smaller check:
+  </p>
+  <pre><code>cargo check --target x86_64-unknown-none --bin ziqa-kernel \
+  --no-default-features --features fast-dev</code></pre>
+  <p>
+    <code>fast-dev</code> is <code>shell</code> plus <code>vfs</code>. The Orbital image used by <code>make boot-gui</code> is <code>--no-default-features --features "skip-self-tests orbital embed-orbital"</code>. Other flags are listed on the <a href="/features">features</a> page.
+  </p>
+
+  <h2>Profiles</h2>
+  <p>
+    Dev builds use <code>opt-level = 0</code> and 16 codegen units. Release builds optimize for size, use fat LTO, and a single codegen unit. Both abort on panic. Release link times are correspondingly long; the repository’s <code>BUILD_OPTIMIZATION.md</code> discusses that tradeoff.
+  </p>
+
+  <h2>Bootloader patch</h2>
+  <p>
+    <code>[patch.crates-io]</code> replaces the crates.io bootloader with <code>third_party/bootloader-0.9.34-fixed</code>. A build that vendor-checks dependencies needs that path present. Do not drop the patch to “use upstream” unless the target JSON ABI name is fixed upstream as well.
+  </p>
+</Section>

@@ -1,0 +1,40 @@
+---
+import Section from '../../layouts/Section.astro';
+import { githubUser, repoUrl, xUrl } from '../../data/site';
+---
+
+<Section
+  lang="ar"
+  title="عن المشروع"
+  description="ZiqaKernel نواة نظام تشغيل تجريبية من Ali Jemo (JEMO)."
+  kicker="المشروع"
+>
+  <p class="dek">
+    ZiqaKernel نواة بحث شخصية. كُتبت لفهم إقلاع جهاز حديث، وكيف تجتمع فضاءات العناوين ونداءات النظام، وكيف تشارك أكثر من واجهة ABI نواة واحدة. YOU OS هو الاسم الذي يستخدمه المستودع لتجارب فضاء المستخدم وسطح المكتب حول هذه النواة.
+  </p>
+
+  <h2>المؤلف</h2>
+  <p>
+    Ali Jemo، ويُعرف أيضًا بـ JEMO. حساب GitHub <a href={githubUser}>Ali-Jemo</a>. حساب X <a href={xUrl}>@AliJem0</a>. ملفا ترخيص MIT وApache في المستودع يذكران صاحب الحقوق Ali Hussein Hadi Obais.
+  </p>
+  <p>
+    مستودع النواة هو <a href={repoUrl}>github.com/Ali-Jemo/ziqa-kernal</a>. هذا الموقع مجلد <code>website/</code> داخل المستودع نفسه. الموقع لا يعرض عدد النجوم مباشرة؛ صفحة GitHub هي مكان النجمة والاستنساخ.
+  </p>
+
+  <h2>الغرض</h2>
+  <ul class="clean">
+    <li>نواة <code>no_std</code> يمكن قراءتها، وفيها مسار العتاد والمجدول ونداء النظام في شجرة واحدة.</li>
+    <li>مكان لتجربة فحص صلاحية واسم scheme إلى جانب نداء بشكل Linux.</li>
+    <li>مختبر QEMU بسجلات تسلسلية واختبارات عند الإقلاع، فيُلاحَظ التغيير من دون برمجة عتاد.</li>
+  </ul>
+
+  <h2>ما يُتوقع</h2>
+  <p>
+    الواجهات تتحرك. أعلام الميزات تغيّر الملفات التي تُترجم. ملاحظة QEMU في ديسمبر 2026 أقوى نتيجة إقلاع منشورة، وهي محصورة بإعداد واحد. إن كنت تبحث عن نظام يومي فهذا المستودع ليس ذلك النظام. للقراءة ابدأ من <a href="/ar/docs/getting-started">البداية</a> و<a href="/ar/architecture">البنية</a>.
+  </p>
+
+  <h2>الاسم</h2>
+  <p>
+    اسم الصندوق <code>ziqa-kernel</code>. السجلات تطبع ZiqaKernel. مجلد المستودع مكتوب <code>ziqa-kernal</code>. هذا الموقع يستخدم ZiqaKernel للبرنامج ويُبقي اسم المستودع كما هو على GitHub.
+  </p>
+</Section>

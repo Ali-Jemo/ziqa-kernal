@@ -1,0 +1,54 @@
+---
+import Section from '../layouts/Section.astro';
+import { repoUrl } from '../data/site';
+---
+
+<Section
+  title="Changelog"
+  description="Historical change notes for ZiqaKernel, summarized from conductor/docs/CHANGELOG.md."
+  kicker="History"
+>
+  <p class="dek">
+    The full notes are in <a href={`${repoUrl}/blob/master/conductor/docs/CHANGELOG.md`}>conductor/docs/CHANGELOG.md</a>. They are development history. Where an entry disagrees with the README’s status section, the README is the current claim. This page names the themes of each dated pass so you can find the source entry.
+  </p>
+
+  <h2>2026-11-16 — defect pass</h2>
+  <p>
+    Recorded fixes for <code>sched_yield</code> not scheduling, frame leaks on unmap and compressed pages, <code>munmap</code> not releasing frames, physical memory writes that only required a read capability, fabricated success from <code>link</code> and <code>access</code>, <code>rt_sigreturn</code> clobbering RAX, a constant <code>umask</code>, FAT32 truncate, a missing ZiqaNative plugin, <code>mmap</code> overlapping the kernel heap, non-cryptographic <code>getrandom</code> replaced with RDRAND plus an explicit weak fallback, VFS operations that reported success on failure, IPC channel id 0, snapshot restore of unsupported descriptors, <code>execve</code> errno mapping, and vectored reads. The same entry lists limits that remained: LZ4 store cost, thread-exit reclamation across CPUs, snapshots that drop live resources, and <code>umask</code> absent from the snapshot format.
+  </p>
+
+  <h2>2026-11-16 — display and DRM build</h2>
+  <p>
+    When the kernel compositor owns a display, startup skips a second Orbital from disk. DRM event handling on Linux <code>read</code> and <code>poll</code> compiles only with the <code>drm</code> feature.
+  </p>
+
+  <h2>2026-11-12 — documentation audit and ZDP</h2>
+  <p>
+    A read-only audit corrected syscall, memory, and compositor docs. ZDP landed as <code>src/ipc/zdp.rs</code> and the display scheme, with a demo client and a smoke script. The entry also lists defects that the 16 November pass later closed, so those rows are history rather than an open bug list.
+  </p>
+
+  <h2>2026-07-05 — shell, input, frame pacing</h2>
+  <p>
+    Typed keyboard events, compositor keybindings, newtype ids for surfaces and shared memory, a higher timer rate, damage tracking that survives a composite, and a return to a single framebuffer after a triple-buffer experiment. Cursor shapes and window kinds (floating, tiled, dialog, popup, fullscreen) are described here.
+  </p>
+
+  <h2>2026-06-20 — QEMU input</h2>
+  <p>
+    The shell keeps preemption off while it owns the prompt. The GUI runner moves serial to a TCP port attached with <code>socat</code>. PS/2 polling avoids a double read from IRQ 1. VirtIO GPU reports failure instead of blanking the BGA console.
+  </p>
+
+  <h2>2026-06-17 — Orbital on disk, snapshots</h2>
+  <p>
+    Orbital can be loaded from <code>/fat/bin/orbital.elf</code>. Process snapshots gain the ZSNP image described in the scheduler page. <code>spawnelf</code> reads the whole file.
+  </p>
+
+  <h2>2026-06-13 — boot path</h2>
+  <p>
+    Debug prints were cut, APIC calibration was corrected after a zero-tick bug, self-tests stopped holding interrupts off for the whole run, and the Orbital ELF stopped being embedded unless the feature is on. The entry’s “50 ms to shell” and “41/42 tests” figures are measurements from that week.
+  </p>
+
+  <h2>Earlier notes in the same file</h2>
+  <p>
+    Undated tables below those headings record SMP and ACPI work, the PCI model, PS/2, AHCI, NVMe, FAT32, smoltcp sockets, the eBPF map and helper work, copy-on-write fork, the VMA layer, scheme ports (<code>dtb</code>, <code>memory</code>, <code>user</code>, <code>debug</code>, <code>sys</code>, <code>event</code>), an in-kernel dynamic linker, PTY signals, and the VirtIO GPU compositor opcodes. Read them next to the module they name. Several rows describe intent at the time of writing, and later audit entries narrowed them.
+  </p>
+</Section>

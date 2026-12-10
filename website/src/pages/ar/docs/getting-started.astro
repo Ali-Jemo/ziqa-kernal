@@ -1,0 +1,59 @@
+---
+import Section from '../../../layouts/Section.astro';
+import { cloneCommand, repoUrl } from '../../../data/site';
+---
+
+<Section
+  lang="ar"
+  title="البداية"
+  description="استنسخ ZiqaKernel، ثبّت سلسلة الأدوات، وأقلعها في QEMU بلا شاشة."
+  section="docs"
+  kicker="ابدأ هنا"
+>
+  <p class="dek">
+    تُبنى ZiqaKernel كثنائي Rust للمعالج العاري وتعمل في QEMU. أقصر طريق هو نواة debug مع منفذ تسلسلي. الأهداف الرسومية ومسابير فضاء المستخدم تأتي بعد أن ينجح هذا الإقلاع.
+  </p>
+
+  <h2>1. الاستنساخ</h2>
+  <pre><code>{cloneCommand}
+cd ziqa-kernal</code></pre>
+  <p>
+    المستودع على <a href={repoUrl}>github.com/Ali-Jemo/ziqa-kernal</a>.
+  </p>
+
+  <h2>2. سلسلة الأدوات</h2>
+  <p>
+    تحتاج Rust nightly مع المكوّنين <code>rust-src</code> و<code>llvm-tools-preview</code>، والهدف <code>x86_64-unknown-none</code>، والأداة <code>cargo-bootimage</code>، وQEMU، وGNU make، وZig. مجموعة الميزات الافتراضية تترجم مسارات Zig، فأمر <code>make build</code> يفشل إن غاب <code>zig</code>. التفاصيل في <a href="/docs/toolchain">صفحة سلسلة الأدوات</a>.
+  </p>
+  <pre><code>rustup show
+rustup component add rust-src llvm-tools-preview
+rustup target add x86_64-unknown-none
+cargo install cargo-bootimage</code></pre>
+  <p>
+    إن حجب <code>cargo</code> الخاص بالتوزيعة أداة rustup، ضع <code>$HOME/.cargo/bin</code> في أول <code>PATH</code>. ملف Makefile يفعل ذلك لوصفاته.
+  </p>
+
+  <h2>3. البناء والتشغيل</h2>
+  <pre><code>make build   # نواة debug
+make boot    # صورة إقلاع debug
+make run     # QEMU بلا شاشة، والمنفذ التسلسلي في هذه الطرفية</code></pre>
+  <p>
+    <code>make run</code> يرسل <code>SIGKILL</code> إلى كل عملية <code>qemu-system-x86_64</code> قبل أن يبدأ. على جهاز مشترك يوقف ذلك ضيوفًا لا علاقة لها بالنواة. التشغيل الأول ينشئ <code>disk.img</code> إن كان الملف غائبًا. <code>make fat-disk</code> يحذف الصورة ويعيد إنشاءها.
+  </p>
+  <p>
+    السجل الناجح يصل إلى <code>ZiqaKernel v1.0 ready</code> ثم موجه الصدفة. اكتب <code>help</code>. من أوامر الملفات <code>ls</code> و<code>cat</code> و<code>edit</code>. و<code>meminfo</code> و<code>lsblk</code> و<code>syscalls</code> تعرض حالة النواة.
+  </p>
+
+  <h2>4. الاختبارات الذاتية</h2>
+  <pre><code>make test</code></pre>
+  <p>
+    يبني صورة release، ويشغّل QEMU حتى أربع دقائق، ويشترط سطر <code>[TEST] Results:</code> من دون <code>[TEST] FAIL</code>. هذا أمر اختبار النواة. <code>cargo test</code> لا يربط الصندوق <code>no_std</code> كبرنامج على المضيف.
+  </p>
+
+  <h2>5. بعد الموجه</h2>
+  <ul class="clean">
+    <li><a href="/docs/building">خيارات البناء</a> إن أردت <code>fast-dev</code> أو صورة رسومية.</li>
+    <li><a href="/docs/qemu">أعلام QEMU</a> لـ VNC ومشغّل الواجهة.</li>
+    <li><a href="/ar/architecture">البنية</a> بعد أن تظهر الصدفة.</li>
+  </ul>
+</Section>

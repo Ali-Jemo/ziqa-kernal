@@ -1,0 +1,39 @@
+---
+import Section from '../layouts/Section.astro';
+import { githubUser, repoUrl, xUrl } from '../data/site';
+---
+
+<Section
+  title="About"
+  description="ZiqaKernel is an experimental operating-system kernel by Ali Jemo (JEMO)."
+  kicker="Project"
+>
+  <p class="dek">
+    ZiqaKernel is a personal research kernel. It is written to learn how a modern machine boots, how address spaces and system calls fit together, and how more than one userspace ABI can share a kernel. YOU OS is the name used in the repository for the userspace and desktop experiments around that kernel.
+  </p>
+
+  <h2>Author</h2>
+  <p>
+    Ali Jemo, also JEMO. GitHub <a href={githubUser}>Ali-Jemo</a>. X <a href={xUrl}>@AliJem0</a>. The MIT and Apache license files in the repository name the copyright holder as Ali Hussein Hadi Obais.
+  </p>
+  <p>
+    The kernel repository is <a href={repoUrl}>github.com/Ali-Jemo/ziqa-kernal</a>. This website is the <code>website/</code> directory of that repository. It does not track a live star count; the GitHub page is the place to star or clone the code.
+  </p>
+
+  <h2>What the project is for</h2>
+  <ul class="clean">
+    <li>A readable <code>no_std</code> kernel with the hardware path, the scheduler, and the syscall path in one tree.</li>
+    <li>A place to try a capability check and a scheme name next to a Linux-shaped syscall.</li>
+    <li>A QEMU lab with serial logs and boot-time tests, so a change can be observed without flashing hardware.</li>
+  </ul>
+
+  <h2>What to expect</h2>
+  <p>
+    Interfaces move. Feature flags change which files are compiled. The December 2026 QEMU note is the strongest published boot result, and it is scoped to one configuration. If you are looking for a daily-driver OS, this repository is the wrong artifact. If you are reading kernel code, start at <a href="/docs/getting-started">Getting started</a> and <a href="/architecture">Architecture</a>.
+  </p>
+
+  <h2>Name</h2>
+  <p>
+    The crate name is <code>ziqa-kernel</code>. Logs print ZiqaKernel. The repository directory is spelled <code>ziqa-kernal</code>. This site uses ZiqaKernel for the software and leaves the repository slug as it is on GitHub.
+  </p>
+</Section>

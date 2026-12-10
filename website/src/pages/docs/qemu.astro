@@ -1,0 +1,56 @@
+---
+import Section from '../../layouts/Section.astro';
+---
+
+<Section
+  title="Running in QEMU"
+  description="How ZiqaKernel is launched under QEMU: serial console, VirtIO devices, disk image, GUI, and VNC."
+  section="docs"
+  kicker="QEMU"
+>
+  <p class="dek">
+    The canonical headless command is <code>make run</code>. It matches the <code>package.metadata.bootimage</code> run command, with an explicit 512 MiB of RAM added by the Makefile.
+  </p>
+
+  <h2>Headless</h2>
+  <pre><code>qemu-system-x86_64 \
+  -drive format=raw,file=target/x86_64-unknown-none/debug/bootimage-ziqa-kernel.bin \
+  -drive file=disk.img,if=none,format=raw,id=hdr0 \
+  -device virtio-blk-pci,drive=hdr0 \
+  -m 512M \
+  -serial stdio \
+  -display none \
+  -device virtio-net-pci,netdev=net0 \
+  -netdev user,id=net0</code></pre>
+  <p>
+    Serial stdio is the console. <code>-display none</code> skips a window. VirtIO block is the FAT disk. VirtIO net uses QEMU’s user-mode (SLIRP) network. The shell’s <code>ping</code> help text says ICMP in that mode reaches the gateway, and <code>wget</code> wants IP literals because DNS is limited.
+  </p>
+  <p>
+    <code>make run</code> and the other <code>run*</code> targets call <code>pkill -9 qemu-system-x86_64</code> first. That is intentional, to clear a stale write lock on the disk, and it is process-wide.
+  </p>
+
+  <h2>Disk image</h2>
+  <p>
+    <code>disk.img</code> is a 64 MiB raw MBR disk. Partition 1 is FAT32 starting at 1 MiB, marked LBA. <code>mcopy</code> uses the <code>@@1M</code> offset syntax so the copy does not need root. The image may contain <code>README.TXT</code> and, when the file was staged, <code>bin/orbital.elf</code>. Creating the image only happens when <code>disk.img</code> is missing, except for <code>make fat-disk</code>, which always deletes it first.
+  </p>
+
+  <h2>Window and VNC</h2>
+  <ul class="clean">
+    <li><code>make run-gui</code> runs <code>tools/run-gui.sh</code> after building a release image with self-tests skipped and Orbital embedded.</li>
+    <li><code>make run-vnc</code> uses <code>-vnc :0</code>. A viewer connects to display 0. Serial remains on stdio.</li>
+    <li><code>make run-headless</code> boots that same Orbital-featured release image with <code>-display none</code>.</li>
+  </ul>
+  <p>
+    The documented December 2026 result is the headless default-feature image, not the GUI image. A window opening, or a serial prompt appearing beside it, is the check for a local GUI experiment. Hyprland and Omarchy are not part of these Make targets.
+  </p>
+
+  <h2>Self-test guest</h2>
+  <p>
+    <code>make test</code> copies <code>disk.img</code> to <code>/tmp/ziqa-test-disk.img</code>, runs QEMU with <code>-no-reboot</code> and a 240 second timeout, and writes <code>/tmp/ziqa-test.log</code>. The recipe fails if the results line is missing or if a <code>[TEST] FAIL</code> line is present.
+  </p>
+
+  <h2>Other machines</h2>
+  <p>
+    <code>make run-aarch64</code> uses <code>qemu-system-aarch64 -M virt -cpu cortex-a57 -m 512M -serial stdio -display none -kernel</code> on the ELF, without the x86 bootloader crate. <code>make run-riscv64</code> stops at a build attempt and an inference message. See <a href="/docs/testing">testing</a>.
+  </p>
+</Section>
