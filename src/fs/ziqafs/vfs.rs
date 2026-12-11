@@ -197,12 +197,20 @@ pub fn create_dir_path(path: &str) -> Result<(), AbiError> {
     Ok(())
 }
 
-/// Remove a file or empty directory on the mounted ZiqaFS.
+/// Remove a file on the mounted ZiqaFS (empty directories: see rmdir_path).
 pub fn remove_path(path: &str) -> Result<(), AbiError> {
     let fs = ziqafs()?;
     let mut fs_lock = fs.lock();
     let (parent_id, leaf) = resolve_parent(&mut fs_lock, path)?;
     ZiqaFs::unlink(&mut fs_lock, parent_id, &leaf)
+}
+
+/// Remove an empty directory on the mounted ZiqaFS.
+pub fn rmdir_path(path: &str) -> Result<(), AbiError> {
+    let fs = ziqafs()?;
+    let mut fs_lock = fs.lock();
+    let (parent_id, leaf) = resolve_parent(&mut fs_lock, path)?;
+    ZiqaFs::rmdir(&mut fs_lock, parent_id, &leaf)
 }
 
 /// Rename within the mounted ZiqaFS (both paths must be "/disk/...").

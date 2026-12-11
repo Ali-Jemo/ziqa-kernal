@@ -1114,6 +1114,31 @@ pub fn run_all() -> (u32, u32) {
         }
     );
 
+    // ── FAT32 persistence ──────────────────────────────────────────────────
+    test!("fat32: cross-directory rename persists on disk", {
+        #[cfg(not(feature = "fat32"))]
+        {
+            true
+        }
+        #[cfg(feature = "fat32")]
+        {
+            use crate::fs::fat32;
+            if fat32::FAT32.lock().is_some() {
+                let mut ok = fat32::mkdir_on_disk("/fat/zzmvdir").is_ok();
+                ok = ok && fat32::create_file_on_disk("/fat/zzmv1.txt").is_ok();
+                ok = ok
+                    && fat32::rename_on_disk("/fat/zzmv1.txt", "/fat/zzmvdir/zzmv1.txt").is_ok();
+                // Source path must be gone on disk (renaming it again fails).
+                ok = ok && fat32::rename_on_disk("/fat/zzmv1.txt", "/fat/zzmv2.txt").is_err();
+                ok = ok && fat32::unlink_on_disk("/fat/zzmvdir/zzmv1.txt").is_ok();
+                ok = ok && fat32::rmdir_on_disk("/fat/zzmvdir").is_ok();
+                ok
+            } else {
+                true // no FAT disk in this boot config; nothing to persist to
+            }
+        }
+    });
+
     println!(
         "[TEST] Fixed results: {}/{} passed",
         passed,

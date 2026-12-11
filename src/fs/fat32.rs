@@ -1447,11 +1447,8 @@ pub fn rename_on_disk(old: &str, new: &str) -> Result<(), &'static str> {
     let (old_parent, old_leaf) = resolve_parent_dir(&*fs.disk, &fs.bpb, &fs.mount_point, old)?;
     let (new_parent, new_leaf) = resolve_parent_dir(&*fs.disk, &fs.bpb, &fs.mount_point, new)?;
 
-    if old_parent != new_parent {
-        return Err("Rename across directories not supported yet");
-    }
 
-    let (entry_cluster, entry_offset, _, _) =
+    let (entry_cluster, entry_offset, first_cluster, file_size) =
         find_dir_entry(&*fs.disk, &fs.bpb, old_parent, &old_leaf).ok_or("Old file not found")?;
 
     let new_short_name = to_short_name(&new_leaf).ok_or("Invalid new filename")?;
@@ -1467,6 +1464,7 @@ pub fn rename_on_disk(old: &str, new: &str) -> Result<(), &'static str> {
     fs.disk
         .read_sectors(sector, fs.bpb.sectors_per_cluster as u32, &mut cluster_buf)
         .map_err(|_| "Failed to read directory sector")?;
+    let attr = cluster_buf[entry_offset + 11];
 
     // A preceding LFN would otherwise override the renamed short entry on remount.
     // Refuse an LFN crossing a cluster boundary, which cannot be removed here.
@@ -1485,6 +1483,54 @@ pub fn rename_on_disk(old: &str, new: &str) -> Result<(), &'static str> {
             return Err("Rename long name at cluster boundary unsupported");
         }
     }
+    if old_parent != new_parent {
+        // Cross-directory move: copy the entry into the destination dir
+        // first, then commit the old-entry deletion already marked in
+        // cluster_buf above (LFN chain). A crash between the two writes
+        // leaves a duplicate name, never a lost file.
+        let slot = find_or_allocate_dir_slot(&*fs.disk, &fs.bpb, new_parent)
+            .ok_or("Destination directory full")?;
+        write_dir_entry(
+            &*fs.disk,
+            &fs.bpb,
+            &slot,
+            new_short_name,
+            attr,
+            first_cluster,
+            file_size,
+        )
+        .map_err(|_| "Failed to write new directory entry")?;
+        if attr & ATTR_DIRECTORY != 0 {
+            // The moved dir's ".." must point at its new parent.
+            let mut dotdot_name = [b' '; 11];
+            dotdot_name[0] = b'.';
+            dotdot_name[1] = b'.';
+            let parent_val = if new_parent == fs.bpb.root_cluster {
+                0
+            } else {
+                new_parent
+            };
+            write_dir_entry(
+                &*fs.disk,
+                &fs.bpb,
+                &DirSlot {
+                    cluster: first_cluster,
+                    offset: 32,
+                },
+                dotdot_name,
+                ATTR_DIRECTORY,
+                parent_val,
+                0,
+            )
+            .map_err(|_| "Failed to update .. entry")?;
+        }
+        cluster_buf[entry_offset] = 0xE5;
+        fs.disk
+            .write_sectors(sector, fs.bpb.sectors_per_cluster as u32, &cluster_buf)
+            .map_err(|_| "Failed to write directory sector")?;
+        return Ok(());
+    }
+
     let entry = &mut cluster_buf[entry_offset..entry_offset + 32];
     entry[0..11].copy_from_slice(&new_short_name);
 

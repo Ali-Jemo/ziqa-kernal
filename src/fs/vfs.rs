@@ -725,7 +725,10 @@ impl Vfs {
             }
         }
         if p.starts_with("/disk/") {
-            return Err(AbiError::Other("ZiqaFS VFS rmdir unsupported"));
+            #[cfg(feature = "ziqafs")]
+            crate::fs::ziqafs::rmdir_path(p)?;
+            #[cfg(not(feature = "ziqafs"))]
+            return Err(AbiError::Other("ZiqaFS unavailable"));
         }
         let (parent, leaf) = self.resolve_parent(p)?;
         if p.starts_with("/fat/") {

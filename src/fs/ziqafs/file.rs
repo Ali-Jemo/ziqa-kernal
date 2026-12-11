@@ -364,6 +364,72 @@ pub fn unlink(
     Ok(())
 }
 
+pub fn rmdir(
+    device: &dyn BlockDevice,
+    sb: &mut Superblock,
+    parent_inode: u32,
+    name: &str,
+) -> Result<(), AbiError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(AbiError::Other("Invalid name"));
+    }
+    let parent = read_inode(device, parent_inode)?;
+    if parent.mode != INODE_MODE_DIR {
+        return Err(AbiError::Other("Not a directory"));
+    }
+    let target_id = lookup_in_dir(device, &parent, name)?
+        .ok_or(AbiError::Other("File not found"))?;
+    let mut target = read_inode(device, target_id)?;
+    if target.mode != INODE_MODE_DIR {
+        return Err(AbiError::Other("Not a directory"));
+    }
+    // Refuse non-empty directories ("." / ".." entries, if present, don't count).
+    let total_dir_blocks = (target.size as usize + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    let mut dir_buf = [0u8; BLOCK_SIZE];
+    for logical in 0..total_dir_blocks as u32 {
+        let (phys, _) = inode_get_block(device, &target, logical)?;
+        if phys == 0 {
+            continue;
+        }
+        read_block(device, phys, &mut dir_buf)?;
+        let mut nonempty = false;
+        super::dir::dirent_foreach(&dir_buf, BLOCK_SIZE as u32, |_, n| {
+            if n != "." && n != ".." {
+                nonempty = true;
+            }
+        });
+        if nonempty {
+            return Err(AbiError::Other("Directory not empty"));
+        }
+    }
+    // Remove the parent entry (mirror unlink's scan).
+    let total_parent_blocks = (parent.size as usize + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    let mut found_phys = None;
+    for logical in 0..total_parent_blocks as u32 {
+        let (phys, _) = inode_get_block(device, &parent, logical)?;
+        if phys == 0 {
+            continue;
+        }
+        read_block(device, phys, &mut dir_buf)?;
+        if super::dir::find_entry(&dir_buf, BLOCK_SIZE as u32, name) == Some(target_id) {
+            found_phys = Some(phys);
+            break;
+        }
+    }
+    let found_phys = found_phys.ok_or(AbiError::Other("File not found"))?;
+    super::dir::remove_entry_by_name(&mut dir_buf, name);
+    write_block(device, found_phys, &dir_buf)?;
+    target.nlink = target.nlink.saturating_sub(1);
+    target.ctime = crate::timer::TIMER.lock().uptime_secs() as u32;
+    if target.nlink == 0 {
+        free_inode_blocks(device, sb, &target)?;
+        super::inode::free_inode(device, sb, target_id)?;
+    } else {
+        write_inode(device, target_id, &target)?;
+    }
+    flush_superblock(device, sb)
+}
+
 pub fn rename(
     device: &dyn BlockDevice,
     sb: &mut Superblock,

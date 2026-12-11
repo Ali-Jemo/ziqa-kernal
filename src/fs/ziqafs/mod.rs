@@ -27,6 +27,7 @@ pub use types::{
 };
 pub use vfs::{
     ZIQAFS, ZiqaFsFile, create_dir_path, create_handle, mount_into_vfs, remove_path, rename_path,
+    rmdir_path,
 };
 
 use crate::abi::AbiError;
@@ -231,6 +232,15 @@ impl ZiqaFs {
     ) -> Result<(), AbiError> {
         let dev = fs.device.clone();
         file::unlink(&*dev, &mut fs.sb, parent_inode, name)
+    }
+
+    pub fn rmdir(
+        fs: &mut spin::MutexGuard<ZiqaFs>,
+        parent_inode: u32,
+        name: &str,
+    ) -> Result<(), AbiError> {
+        let dev = fs.device.clone();
+        file::rmdir(&*dev, &mut fs.sb, parent_inode, name)
     }
 
     pub fn rename(
