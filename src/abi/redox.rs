@@ -178,6 +178,7 @@ const ERR_ENOMEM: i64 = 12;
 const ERR_EFAULT: i64 = 14;
 const ERR_EEXIST: i64 = 17;
 const ERR_ENODEV: i64 = 19;
+const ERR_EPERM: i64 = 1;
 const ERR_EINVAL: i64 = 22;
 
 const F_DUPFD: usize = 0;
@@ -791,7 +792,14 @@ fn map_redox_anonymous(ctx: &mut SyscallContext, map: RedoxMap) -> Result<u64, A
     };
     let fixed = map.flags & REDOX_MAP_FIXED != 0;
     let start_hint = if map.address != 0 {
-        crate::memory::VirtAddr::new(map.address as u64)
+        // VirtAddr::new panics on non-canonical input; map.address is
+        // user-controlled, so a Ring3 caller could panic the kernel.
+        // Reject non-canonical / kernel-half hints instead (the FIXED
+        // guard below also checks the range end).
+        match crate::memory::VirtAddr::try_new(map.address as u64) {
+            Ok(a) if (map.address as u64) < crate::memory::USER_ADDR_MAX => a,
+            _ => return Ok(neg_errno(ERR_EINVAL)),
+        }
     } else {
         crate::memory::VirtAddr::new(ctx.process.mmap_bump)
     };
@@ -1089,6 +1097,26 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
         }
     }
 
+    // Physical-FB mapping is raw device access: require DeviceIo (write).
+    // The window-SHM path above is fd-bound and owner/capability-checked
+    // inside SHM attach; the anonymous path checks Memory. Without this
+    // gate any process could fmap any fd and get the whole physical FB
+    // mapped RW into its address space.
+    // ponytail: the ziqa-bga-direct consumer (Orbital) is deleted from the
+    // tree (gui/LIVE_PATH.md); a restored launcher must grant DeviceIo at
+    // spawn (the UL harness in main.rs already does).
+    if !ctx.process.capabilities.has_permission(
+        crate::capability::ResourceKind::DeviceIo,
+        true,
+        false,
+    ) {
+        println!(
+            "[SYS_FMAP] ERROR: pid={} lacks DeviceIo capability for direct FB mapping",
+            ctx.process.pid.0
+        );
+        return Ok(neg_errno(ERR_EPERM));
+    }
+
     // Orbital's ziqa-bga-direct path calls fmap on fd 0.  Treat any
     // non-anonymous fmap as the current display framebuffer until ZiqaKernel
     // has real file-backed mmap support.
@@ -1137,7 +1165,13 @@ fn handle_fmap(ctx: &mut SyscallContext) -> Result<u64, AbiError> {
     } else {
         0x4000_0000_000u64
     };
-    let user_start = x86_64::VirtAddr::new(fb_user_virt);
+    // map.address is user-controlled: VirtAddr::new panics on non-canonical
+    // input (Ring3 → kernel panic), and a kernel-half target must never be
+    // mapped (mirrors map_redox_anonymous's USER_ADDR_MAX guard).
+    let user_start = match x86_64::VirtAddr::try_new(fb_user_virt) {
+        Ok(a) if fb_user_virt < crate::memory::USER_ADDR_MAX => a,
+        _ => return Ok(neg_errno(ERR_EINVAL)),
+    };
 
     use x86_64::structures::paging::{
         Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB,
