@@ -156,11 +156,21 @@ pub static KLOG: Mutex<KernelLog> = Mutex::new(KernelLog::new());
 macro_rules! klog {
     ($level:expr, $($arg:tt)*) => {{
         use $crate::klog::KLOG;
-        let tick = $crate::timer::uptime_ticks();
-        // Format into a fixed buffer without heap
-        let mut buf = [0u8; 128];
-        let s = $crate::klog::fmt_to_buf(&mut buf, format_args!($($arg)*));
-        KLOG.lock().log($level, tick, s);
+        let level = $level;
+        // ponytail: level-check BEFORE uptime_ticks()/formatting. Default
+        // min_level=Info dropped Debug entries only after paying a TIMER
+        // lock + IRQ toggle and a 128B format — pure waste on the
+        // per-syscall path (klog_syscall). log() re-checks under its lock,
+        // so filtering here changes cost, not behavior. Guard drops at the
+        // `keep` statement end — never held across the second lock below.
+        let keep = level <= KLOG.lock().min_level;
+        if keep {
+            let tick = $crate::timer::uptime_ticks();
+            // Format into a fixed buffer without heap
+            let mut buf = [0u8; 128];
+            let s = $crate::klog::fmt_to_buf(&mut buf, format_args!($($arg)*));
+            KLOG.lock().log(level, tick, s);
+        }
     }};
 }
 
