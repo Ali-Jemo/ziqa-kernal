@@ -45,6 +45,25 @@ macro_rules! sdbg {
 
 use alloc::collections::BTreeSet;
 // ...
+/// CFS-style vruntime charge for `elapsed_us` of runtime.
+/// Priority 2 (default) charges ×1 — unchanged behavior; each level below
+/// halves the charge (more urgent, stays ahead in the ready set), each
+/// level above doubles it. Lower priority number = more urgent (see the
+/// FUTEX_LOCK_PI boost in `abi/linux/mod.rs`, which decrements).
+/// ponytail: ×2 steps over the 5 internal levels (0..=4); a real
+/// nice→weight table belongs with a wired `sys_setpriority` (still a
+/// stub). The `tick()` +1 charge is deliberately unweighted: it is a
+/// liveness tie-break, not runtime accounting.
+fn vruntime_charge(priority: u8, elapsed_us: u64) -> u64 {
+    match priority {
+        0 => elapsed_us / 4,
+        1 => elapsed_us / 2,
+        2 => elapsed_us,
+        3 => elapsed_us.saturating_mul(2),
+        _ => elapsed_us.saturating_mul(4),
+    }
+}
+
 /// Ready queue for DWRR scheduler (CFS-style vruntime).
 pub struct ReadySet {
     queues: BTreeSet<(u64, Pid)>,
@@ -98,7 +117,7 @@ impl ReadySet {
 
 #[cfg(test)]
 mod ready_set_host_tests {
-    use super::ReadySet;
+    use super::{ReadySet, vruntime_charge};
     use crate::process::Pid;
 
     #[test]
@@ -111,6 +130,18 @@ mod ready_set_host_tests {
         assert_eq!(rs.pop_lowest(), Some(Pid(2)));
         assert_eq!(rs.pop_lowest(), Some(Pid(3)));
         assert!(rs.is_empty());
+    }
+    #[test]
+    fn vruntime_charge_weights_by_priority() {
+        // Default priority: unchanged accounting.
+        assert_eq!(vruntime_charge(2, 1000), 1000);
+        // More urgent (lower number) charges less, less urgent charges more.
+        assert_eq!(vruntime_charge(0, 1000), 250);
+        assert_eq!(vruntime_charge(1, 1000), 500);
+        assert_eq!(vruntime_charge(3, 1000), 2000);
+        assert_eq!(vruntime_charge(4, 1000), 4000);
+        // Saturating: huge elapsed must not wrap.
+        assert_eq!(vruntime_charge(4, u64::MAX / 2), u64::MAX);
     }
 }
 
@@ -1915,7 +1946,7 @@ impl Scheduler {
                         .max(1);
                     let elapsed_us =
                         (elapsed / cycles_per_us).min(crate::timer::MAX_VRUNTIME_CHARGE_US);
-                    p.vruntime += elapsed_us;
+                    p.vruntime += vruntime_charge(p.priority, elapsed_us);
                     p.last_run_tsc = now;
                     p.state = ProcessState::Running;
                 } else {
@@ -1931,7 +1962,7 @@ impl Scheduler {
                         .max(1);
                     let elapsed_us =
                         (elapsed / cycles_per_us).min(crate::timer::MAX_VRUNTIME_CHARGE_US);
-                    p.vruntime += elapsed_us;
+                    p.vruntime += vruntime_charge(p.priority, elapsed_us);
                     p.last_run_tsc = now;
                     p.state = ProcessState::Running;
                 }
@@ -2139,7 +2170,7 @@ impl Scheduler {
                         .max(1);
                     let elapsed_us =
                         (elapsed / cycles_per_us).min(crate::timer::MAX_VRUNTIME_CHARGE_US);
-                    old_proc.vruntime += elapsed_us;
+                    old_proc.vruntime += vruntime_charge(old_proc.priority, elapsed_us);
 
                     // A task marked Ready by a caller that did not enqueue it
                     // (e.g. SCHED_YIELD) must be put back, or switching away
@@ -2170,7 +2201,7 @@ impl Scheduler {
                         .max(1);
                     let elapsed_us =
                         (elapsed / cycles_per_us).min(crate::timer::MAX_VRUNTIME_CHARGE_US);
-                    old_proc.vruntime += elapsed_us;
+                    old_proc.vruntime += vruntime_charge(old_proc.priority, elapsed_us);
 
                     // A task marked Ready by a caller that did not enqueue it
                     // (e.g. SCHED_YIELD) must be put back, or switching away
