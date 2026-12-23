@@ -1,0 +1,22 @@
+# Linguist overrides for accurate language detection
+
+# Documentation
+*.md linguist-documentation
+docs/** linguist-documentation
+conductor/docs/** linguist-documentation
+
+# Vendored third-party code
+third_party/** linguist-vendored
+userspace/nuklear.h linguist-vendored
+userspace/bash-5.2.tar.gz linguist-vendored
+userspace/busybox-1.36.1.tar.bz2 linguist-vendored
+
+# Generated or binary assets
+assets/** linguist-generated
+bin/** linguist-generated
+*.lz4 linguist-generated
+*.hex linguist-vendored
+
+# Ensure Rust and Zig are detected as primary languages
+*.rs linguist-language=Rust
+*.zig linguist-language=Zig

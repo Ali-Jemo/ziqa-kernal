@@ -1,2 +1,0 @@
-cargo:rerun-if-changed=build.zig
-cargo:rerun-if-changed=build.rs
